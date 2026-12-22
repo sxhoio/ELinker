@@ -1,0 +1,207 @@
+#pragma once
+
+#include <windows.h>
+
+#include <filesystem>
+#include <list>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "ide/project.h"
+#include "ide/records.h"
+#include "main_thread.h"
+
+// 面向工具的读写接口：按名称找页、搜索、替换、整页写入、快照、写入前的工程备份。
+//
+// 怎么用
+//   1. 在工作线程调用一次 project::Enable()，返回空才算启用；没启用时下面的函数都抛 kDisabled。
+//   2. 在主线程的 MainThread 建好之后构造一个 Workspace，整个进程共用。析构前要先让所有调用返回。
+//   3. 所有成员函数都在工作线程调用，绝不能在 IDE 主线程调用，否则会死锁。可以几个线程同时调用；写入自动排队。
+//      它们自己把需要的部分派到主线程，每次只做一页，让 IDE 有机会处理别的消息。
+//   4. 改代码：ReadItem 得到一个声明和它的 hash → ReplaceItem 或 EditItem 带上这个 hash。
+//      只核对这个声明，同一页别处被用户改过不算冲突，也不会丢。EditPage 按内容查找替换，不用 hash。
+//      WritePage 和 RestorePage 覆盖整页，所以核对整页的 hash。
+//   每次写入都先读最新的内容，在它上面改。读和写之间内容又变了，就在新内容上重新核对、重新计算，最多再试 3 次。
+//
+// 文本都是 UTF-8、以 \n 分行，不含 IDE 复制时加的“.版本”和“.支持库”行；行号从 1 数起。
+//
+// 可能抛出的错误，what() 都是给 AI 看的中文（UTF-8）
+//   Workspace::Conflict         hash 对不上，页面没有改动。latest 是最新的内容。
+//   Workspace::Problem          参数不对或做不到，页面没有改动。照说明改参数，不要原样重试。
+//   project::Error              reason 见 project.h：
+//       kBusy                   开着对话框、菜单、预览，正在打开工程或编译，或者用户正在编辑要改的地方。稍后重试。
+//       kReadOnly               工程只读或正在调试，要用户处理。
+//       kNoProject kNotFound kNoText kUnsupported   没有工程；页被删了；窗口设计页没有文本；工程有密码等。
+//       kFailed kDisabled       IDE 执行失败；停用。写入时遇到 kFailed 且说“没能恢复”，要让用户检查这一页。
+//   MainThreadBusy、MainThreadStopped   原样来自 MainThread，工作没有执行。
+//
+// 写入的保证
+//   - 除了上面说的“没能恢复”，只要抛了错误，页面就和写入前完全一样。
+//   - 成功表示重读过，和要求的内容一致，只允许 IDE 重新排版：缩进、空行、声明行末尾的逗号。以返回的 hash 为准。
+//   - 只替换有变化的子程序，整个写入是一步撤销，不切换用户的界面。没有变化时不写，也不产生快照。
+//   - 程序集名称、基类、公开和备注（“.程序集”行）、支持库、常量、图片、声音不能改，会抛 Problem。
+//   - 每次打开工程后的第一次写入之前先备份工程，大工程约占用主线程 0.3 秒。备份不成功就不写。
+//     工程设有密码时不能备份，所以也不能写入。
+class Workspace {
+public:
+    struct Problem : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+
+    // ide_window 是 IDE 主窗口，开着模态框时它会被禁用。备份写到 backup_folder，不存在时创建。
+    Workspace(MainThread& main_thread, HWND ide_window, std::filesystem::path backup_folder)
+        : main_thread_(main_thread), ide_window_(ide_window), backup_folder_(std::move(backup_folder)) {}
+
+    struct PageInfo {
+        std::string name;  // 固定表是“全局变量”“数据类型”“DLL命令”“常量”“图片”“声音”
+        project::PageType type;
+        bool is_class;
+        int lines;         // 窗口设计页没有文本，为 0
+    };
+    struct PageList {
+        std::string project_path;  // 没存过盘时为空
+        std::vector<PageInfo> pages;
+    };
+    // filter 是名称通配符，空串表示全部。
+    PageList ListPages(const std::string& filter);
+
+    struct SearchOptions {
+        std::vector<std::string> patterns;
+        std::string page;  // 名称通配符，空串表示全部
+        bool case_insensitive = false;
+        int context = 0;
+        int offset = 0;
+        int limit = 100;
+    };
+    struct Match {
+        std::string page;
+        int line;
+        std::string sub;  // 所在的子程序，不在子程序里时为空
+        std::vector<int> patterns;         // 命中了哪几个文本，从 0 数起
+        int first_line;                    // lines 里第一行的行号，没有上下文时等于 line
+        std::vector<std::string> lines;
+    };
+    struct SearchResult {
+        std::vector<Match> matches;
+        int total;  // 命中的行数，不受 offset 和 limit 影响
+    };
+    SearchResult Search(const SearchOptions& options);
+
+    struct PageText {
+        std::string name;
+        std::string text;
+        std::string hash;  // 整页的 SHA-256；ReadItem 返回的是这个声明的
+        int total_lines;   // 整页的行数
+        int start_line;    // text 从整页的哪一行开始
+    };
+    struct Conflict : Problem {
+        Conflict(const std::string& message, PageText latest, bool is_item)
+            : Problem(message), latest(std::move(latest)), is_item(is_item) {}
+        const PageText latest;  // 最新的内容。整页太长时只有开头
+        const bool is_item;     // latest 是一个声明，不是整页
+    };
+    PageText ReadPage(const std::string& page, int start_line, int line_count);
+    // 一个完整的声明，例如一个子程序。有重名而没有指定第几个时，抛 Problem 并列出它们的行号。
+    PageText ReadItem(const std::string& page, const std::string& name, std::optional<int> occurrence);
+
+    struct Edit {
+        std::string old_text;
+        std::string new_text;
+        bool replace_all = false;
+    };
+    struct Hunk {
+        int old_line;
+        int new_line;
+        std::vector<std::string> removed;
+        std::vector<std::string> added;
+    };
+    struct WriteResult {
+        std::string hash;         // 写入后整页的 SHA-256；dry_run 时是预计的内容
+        std::string item_hash;    // 只有 ReplaceItem 和 EditItem 有：写入后这个声明的 SHA-256，它被删掉时为空
+        std::vector<Hunk> hunks;  // 和写入前相比的差异。ReplaceItem 和 EditItem 的行号从声明的第一行数起
+        std::string snapshot_id;  // 用它可以恢复到写入前；没有改动或 dry_run 时为空
+        std::string backup;       // 这次写入前新做的工程备份的路径，没有新做时为空
+    };
+    // 一个声明，以及调用者以为它现在的内容。
+    struct ItemRef {
+        std::string page;
+        std::string name;
+        std::optional<int> occurrence;
+        std::string hash;
+    };
+    // 把声明的第 start 到 end 行换成 text，行号从声明的第一行数起。end 是 start - 1 时表示插在第 start 行前面。
+    struct LineEdit {
+        int start;
+        int end;
+        std::string text;  // 末尾的一个换行可有可无；空串表示删除
+    };
+    WriteResult ReplaceItem(const ItemRef& item, const std::string& text, bool dry_run);
+    // 行号都以修改前为准，各组不能重叠。
+    WriteResult EditItem(const ItemRef& item, const std::vector<LineEdit>& edits, bool dry_run);
+    WriteResult EditPage(const std::string& page, const std::vector<Edit>& edits, bool dry_run);
+    WriteResult WritePage(const std::string& page, const std::string& base_hash, const std::string& text, bool dry_run);
+    // snapshot_id 为空时恢复到最近一次写入之前。恢复本身也是一次写入，可以再恢复回来。
+    WriteResult RestorePage(const std::string& page, const std::string& base_hash, const std::string& snapshot_id);
+    // 新建程序集或类；结果里只有 hash 和 backup。
+    WriteResult AddPage(bool is_class, const std::string& name, const std::string& text);
+    // 删除普通程序集或类；base_hash 是整页的 hash。结果里只有 backup。
+    WriteResult DeletePage(const std::string& page, const std::string& base_hash);
+
+    // 常量、图片和声音，见 records.h。改动各是一步撤销，不打开页，不切换界面。
+    // 名称不区分英文大小写。没有名称的常量行和模块带来的常量不会列出，也不会被改动。
+    // hash 对不上，或者改已有的却没有带 hash 时，抛 Conflict，里面是现在的内容和 hash。
+    //
+    // filter 是名称通配符，空串表示全部。full 为 false 时，文本只给开头 100 个字。
+    std::vector<records::Constant> ReadConstants(const std::string& filter, bool full);
+    // 全部成功，或者全部不改。名称不能和图片、声音、模块或支持库的常量相同。
+    // 改名后，IDE 检查过的代码会自动用新名称；刚用工具写入、还没编译过的代码不会，要自己改。
+    // 单独的 \n 会存成 \r\n，原来就只用 \n 换行的除外。
+    records::ConstantsWritten WriteConstants(const std::vector<records::ConstantEdit>& edits);
+    // type 为空表示图片和声音都要。
+    std::vector<records::Resource> ListResources(std::optional<project::PageType> type);
+    // 加入任意文件，最大 64 MB。同名的已经存在时替换它的内容，代码里的引用不受影响。
+    records::ResourceWritten AddResource(const records::ResourceFile& file);
+    // 原样写成新文件，path 要是完整路径。已有同名文件时抛 Problem，不覆盖。
+    records::Resource ExportResource(project::PageType type, const std::string& name, const std::filesystem::path& path);
+    // 返回这次新做的工程备份的路径，没有新做时为空。
+    std::string DeleteResource(project::PageType type, const std::string& name, const std::string& hash);
+
+private:
+    struct Target {
+        project::PageId id;
+        std::string name;
+        bool is_class;
+    };
+    struct Snapshot {
+        std::string id;
+        project::PageId page;
+        std::string text;  // GBK 原文
+    };
+    std::vector<Target> FindPages(const std::string& pattern);
+    Target FindPage(const std::string& name);
+    std::string ReadRaw(const Target& page);
+    void RequireIdle() const;
+    // 由 change(页, 最新的整页内容) 核对并得出新内容，再写入。change 可能调用几次。
+    // written 不为空时，得到写入后的整页内容；dry_run 时是预计的内容。
+    template <class Change>
+    WriteResult Write(const std::string& page, bool dry_run, Change change, std::string* written = nullptr);
+    template <class Change>
+    WriteResult WriteItem(const ItemRef& item, bool dry_run, Change change);
+    void CheckSession();
+    std::string Backup();
+    template <class Plan>
+    std::string ChangeRecords(project::PageType type, Plan plan);
+
+    MainThread& main_thread_;
+    const HWND ide_window_;
+    const std::filesystem::path backup_folder_;
+
+    std::mutex write_mutex_;  // 一次只做一个写入；以下成员只在持有它时使用
+    std::optional<project::Identity> session_;  // 已经备份过的那次打开
+    std::list<Snapshot> snapshots_;             // 旧的在前
+    int next_snapshot_ = 1;
+};

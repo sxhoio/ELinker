@@ -1,0 +1,144 @@
+#include "compile/compile.h"
+
+#include <chrono>
+#include <exception>
+#include <mutex>
+#include <optional>
+#include <utility>
+
+#include "compile/diagnostics.h"
+#include "compile/error.h"
+#include "compile/ide_run.h"
+#include "compile/output_file.h"
+#include "ide/gbk.h"
+#include "text.h"
+
+namespace compile {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+std::mutex g_mutex;  // 保护以下两项
+bool g_running = false;
+Clock::time_point g_begin;
+
+// 独占编译的资格。
+class Turn {
+public:
+    Turn() {
+        const std::lock_guard lock(g_mutex);
+        taken_ = !std::exchange(g_running, true);
+        if (taken_) {
+            g_begin = Clock::now();
+        }
+    }
+    ~Turn() {
+        if (taken_) {
+            const std::lock_guard lock(g_mutex);
+            g_running = false;
+        }
+    }
+    Turn(const Turn&) = delete;
+    Turn& operator=(const Turn&) = delete;
+    bool taken() const { return taken_; }
+
+private:
+    bool taken_;
+};
+
+// IDE 成功写完文件后才会输出“写出可执行文件"路径"成功”（易模块是“写出易模块文件…”）。
+// 只看文件不够：写完程序再写图标和版本信息时出错，留下的文件看起来也是好的。
+bool ReportsSuccess(const std::string& output, const std::string& path) {
+    return output.find('"' + path + '"' + ToGbk(L"成功")) != std::string::npos;
+}
+
+std::string FailureReason(const Result& result) {
+    if (!result.diagnostics.empty()) {
+        return "编译失败：" + result.diagnostics.front().message;
+    }
+    if (!result.prompts.empty()) {
+        return "编译没有完成。IDE 提示：" + result.prompts.back().text;
+    }
+    return "编译失败，原因见 IDE 的输出";
+}
+
+void Compile(const Request& request, const Host& host, Result& result) {
+    std::optional<OutputFile> file;
+    IdeOutcome outcome;
+    std::exception_ptr error;
+    host.on_main_thread([&] {
+        const Clock::time_point begin = Clock::now();
+        try {
+            const Target target = ProjectTarget();
+            if (target == Target::kEcom || request.target == Target::kEcom) {
+                throw Error("暂不支持编译易模块");
+            }
+            if (request.target != Target::kAuto && request.target != target) {
+                throw Error("暂不支持编译成和工程不同的类型，请不要指定 target，或者改用 auto");
+            }
+            const bool static_link = request.static_link.value_or(true);
+            file.emplace(request.output_path, target);
+            outcome = CompileInIde(file->temporary_path(), target, static_link, host);
+            result.target = target;
+            result.static_link = static_link;
+        } catch (...) {
+            error = std::current_exception();  // 不能让异常穿过 IDE 的消息循环
+        }
+        result.main_thread_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin).count());
+    });
+    if (error) {
+        std::rethrow_exception(error);
+    }
+
+    result.output_path = file->path();
+    result.output = GbkToUtf8(outcome.output);
+    const std::string temporary = GbkToUtf8(file->temporary_path());
+    for (std::size_t at = 0; (at = result.output.find(temporary, at)) != std::string::npos;) {
+        result.output.replace(at, temporary.size(), ToUtf8(file->path()));  // 临时文件的路径对调用者没有意义
+    }
+    for (const Prompt& prompt : outcome.prompts) {
+        result.prompts.push_back({GbkToUtf8(prompt.text), prompt.answer});
+    }
+    result.diagnostics = ParseDiagnostics(result.output, outcome.jump);
+    if (!outcome.crash.empty()) {
+        throw Error(outcome.crash);
+    }
+    if (!ReportsSuccess(outcome.output, file->temporary_path())) {
+        throw Error(FailureReason(result));
+    }
+    if (outcome.uncertain) {
+        throw Error("编译中出现了 ELinker 不认识的提示框，已替用户取消，没有使用编译结果。提示框内容：" +
+                    result.prompts.back().text);
+    }
+    result.size = file->Commit();
+    result.ok = true;
+}
+
+}  // namespace
+
+std::string Busy() {
+    const std::lock_guard lock(g_mutex);
+    if (!g_running) {
+        return {};
+    }
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - g_begin).count();
+    return "IDE 正在编译，已经进行了 " + std::to_string(seconds) + " 秒，请等它完成后再试";
+}
+
+Result Run(const Request& request, const Host& host) {
+    Result result;
+    const Turn turn;
+    if (!turn.taken()) {
+        result.error = Busy();
+        return result;
+    }
+    try {
+        Compile(request, host, result);
+    } catch (const std::exception& error) {
+        result.error = error.what();
+    }
+    return result;
+}
+
+}  // namespace compile

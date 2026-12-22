@@ -1,0 +1,4 @@
+CompileFlags:
+  CompilationDatabase: build/debug
+  # clangd 从 cl.exe 的命令行看不出目标是 x86，不加会按 x64 解析。
+  Add: [-m32]

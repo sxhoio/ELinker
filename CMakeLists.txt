@@ -1,0 +1,105 @@
+cmake_minimum_required(VERSION 3.25)
+project(ELinker LANGUAGES C CXX)
+
+# 易语言 IDE 是 32 位进程，只能加载 x86 支持库。
+if(NOT MSVC_TOOLSET_VERSION EQUAL 145 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+    message(FATAL_ERROR "只支持 MSVC v145 的 x86 目标，请用 scripts/build.ps1 构建。")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# Release 优先减小体积，并去掉没用到的代码。
+set(CMAKE_C_FLAGS_RELEASE "/O1 /Gw /DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELEASE "/O1 /Gw /DNDEBUG")
+set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+add_link_options($<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
+
+add_subdirectory(third_party)
+
+add_compile_options(/utf-8 /W4 /WX)
+add_compile_definitions(NOMINMAX)
+add_link_options(/WX)
+
+add_subdirectory(sdk)
+
+# 除支持库入口以外的全部代码，插件和测试共用。
+add_library(core STATIC
+    src/app_data.cpp
+    src/arguments.cpp
+    src/background.cpp
+    src/code_tools.cpp
+    src/command_tool.cpp
+    src/compile/compile.cpp
+    src/compile/diagnostics.cpp
+    src/compile/ide_run.cpp
+    src/compile/link_actions.cpp
+    src/compile/output_file.cpp
+    src/compile/prompts.cpp
+    src/compile_tool.cpp
+    src/http_server.cpp
+    src/ide.cpp
+    src/ide/code_text.cpp
+    src/ide/commands.cpp
+    src/ide/entries.cpp
+    src/ide/gbk.cpp
+    src/ide/guard.cpp
+    src/ide/page_manager.cpp
+    src/ide/page_writer.cpp
+    src/ide/project.cpp
+    src/ide/record_format.cpp
+    src/ide/record_store.cpp
+    src/ide/workspace.cpp
+    src/ide/workspace_pages.cpp
+    src/ide/workspace_records.cpp
+    src/ide_info.cpp
+    src/ide_title.cpp
+    src/main_thread.cpp
+    src/mcp.cpp
+    src/mcp_service.cpp
+    src/page_tool.cpp
+    src/quiet_trees.cpp
+    src/record_tool.cpp
+    src/settings_page.cpp
+    src/settings_tab.cpp
+    src/text.cpp
+    src/tool_support.cpp
+    src/tools.cpp)
+target_include_directories(core PUBLIC src)
+target_link_libraries(core PUBLIC epl_sdk json civetweb PRIVATE bcrypt comctl32 detours imm32)
+
+add_library(ELinker MODULE
+    src/ELinker.def
+    src/lib_info.cpp
+    src/plugin.cpp)
+set_target_properties(ELinker PROPERTIES SUFFIX ".fne")
+target_link_libraries(ELinker PRIVATE core)
+
+enable_testing()
+
+add_executable(core_test
+    tests/core_test.cpp
+    tests/http_test.cpp
+    tests/mcp_test.cpp)
+target_link_libraries(core_test PRIVATE core)
+add_test(NAME core COMMAND core_test)
+
+foreach(name command_tool page_tool record_tool)
+    add_executable(${name}_test tests/${name}_test.cpp)
+    target_link_libraries(${name}_test PRIVATE core)
+    add_test(NAME ${name} COMMAND ${name}_test)
+endforeach()
+
+add_executable(lib_info_test tests/lib_info_test.cpp)
+target_link_libraries(lib_info_test PRIVATE epl_sdk)
+add_test(NAME lib_info COMMAND lib_info_test "$<TARGET_FILE:ELinker>")
+
+add_executable(plugin_test tests/plugin_test.cpp)
+target_link_libraries(plugin_test PRIVATE epl_sdk json civetweb comctl32)
+add_test(NAME plugin COMMAND plugin_test "$<TARGET_FILE:ELinker>")
+
+# 几个测试都会占用 19300 起的端口，不能同时跑。
+set_tests_properties(core plugin PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)

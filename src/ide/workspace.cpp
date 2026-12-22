@@ -1,0 +1,584 @@
+#include "ide/workspace.h"
+
+#include <bcrypt.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <fstream>
+#include <system_error>
+
+#include "ide/code_text.h"
+#include "ide/gbk.h"
+#include "ide/page_writer.h"
+#include "text.h"
+
+using project::PageType;
+
+namespace {
+
+using Problem = Workspace::Problem;
+
+constexpr std::size_t kSnapshotLimit = 2 << 20;  // 全部快照最多占的字节数，最近一份总是保留
+constexpr int kBackupsKept = 10;
+constexpr int kConflictLines = 1000;  // hash 对不上时，最多带上整页开头的这么多行
+constexpr int kRetries = 3;
+
+std::string WithoutReturns(std::string text) {
+    std::erase(text, '\r');
+    return text;
+}
+
+std::string Hash(std::string_view text) {
+    unsigned char hash[32];
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(const_cast<char*>(text.data())),
+                   static_cast<ULONG>(text.size()), hash, sizeof(hash)) != 0) {
+        throw Problem("计算 SHA-256 失败");
+    }
+    std::string hex;
+    for (const unsigned char byte : hash) {
+        constexpr char kDigits[] = "0123456789abcdef";
+        hex += kDigits[byte >> 4];
+        hex += kDigits[byte & 15];
+    }
+    return hex;
+}
+
+std::string Join(const std::vector<std::string_view>& lines, std::size_t first, std::size_t end) {
+    std::string text;
+    for (std::size_t i = first; i < end; ++i) {
+        text += lines[i];
+        text += '\n';
+    }
+    return text;
+}
+
+// 逐行比较，得出一处处差异。
+std::vector<Workspace::Hunk> Diff(std::string_view old_text, std::string_view new_text) {
+    const auto a = code_text::Lines(old_text);
+    const auto b = code_text::Lines(new_text);
+    std::size_t first = 0;
+    std::size_t a_end = a.size();
+    std::size_t b_end = b.size();
+    while (first < a_end && first < b_end && a[first] == b[first]) {
+        ++first;
+    }
+    while (a_end > first && b_end > first && a[a_end - 1] == b[b_end - 1]) {
+        --a_end;
+        --b_end;
+    }
+    // 中间部分求最长公共子序列。太大时不细分，整段算一处差异。
+    const std::size_t rows = a_end - first;
+    const std::size_t columns = b_end - first;
+    std::vector<std::uint16_t> common;
+    const auto at = [&](std::size_t i, std::size_t j) -> std::uint16_t& { return common[i * (columns + 1) + j]; };
+    const bool detailed = (rows + 1) * (columns + 1) <= 1'000'000 && std::min(rows, columns) < 0xFFFF;
+    if (detailed) {
+        common.assign((rows + 1) * (columns + 1), 0);
+        for (std::size_t i = rows; i-- > 0;) {
+            for (std::size_t j = columns; j-- > 0;) {
+                at(i, j) = a[first + i] == b[first + j] ? static_cast<std::uint16_t>(at(i + 1, j + 1) + 1)
+                                                       : std::max(at(i + 1, j), at(i, j + 1));
+            }
+        }
+    }
+    std::vector<Workspace::Hunk> hunks;
+    bool open = false;
+    const auto hunk = [&](std::size_t i, std::size_t j) -> Workspace::Hunk& {
+        if (!open) {
+            hunks.push_back({static_cast<int>(first + i) + 1, static_cast<int>(first + j) + 1, {}, {}});
+            open = true;
+        }
+        return hunks.back();
+    };
+    for (std::size_t i = 0, j = 0; i < rows || j < columns;) {
+        if (detailed && i < rows && j < columns && a[first + i] == b[first + j]) {
+            open = false;
+            ++i;
+            ++j;
+        } else if (i < rows && (j == columns || !detailed || at(i + 1, j) >= at(i, j + 1))) {
+            hunk(i, j).removed.emplace_back(a[first + i]);
+            ++i;
+        } else {
+            hunk(i, j).added.emplace_back(b[first + j]);
+            ++j;
+        }
+    }
+    return hunks;
+}
+
+// 每一处 needle 开始的行号，互不重叠。
+std::vector<int> FindLines(std::string_view text, std::string_view needle) {
+    std::vector<int> lines;
+    int line = 1;
+    std::size_t counted = 0;
+    for (std::size_t i = text.find(needle); i != std::string_view::npos; i = text.find(needle, i + needle.size())) {
+        line += static_cast<int>(std::count(text.begin() + counted, text.begin() + i, '\n'));
+        counted = i;
+        lines.push_back(line);
+    }
+    return lines;
+}
+
+std::string LineList(const std::vector<int>& lines) {
+    std::string text;
+    for (std::size_t i = 0; i < lines.size() && i < 10; ++i) {
+        text += (i ? "、" : "") + std::to_string(lines[i]);
+    }
+    return text + (lines.size() > 10 ? " 等" : "");
+}
+
+std::string ApplyEdits(std::string text, const std::vector<Workspace::Edit>& edits) {
+    if (edits.empty()) {
+        throw Problem("edits 不能为空");
+    }
+    for (std::size_t k = 0; k < edits.size(); ++k) {
+        const std::string which = "第 " + std::to_string(k + 1) + " 组";
+        const std::string old_text = WithoutReturns(edits[k].old_text);
+        const std::string new_text = WithoutReturns(edits[k].new_text);
+        if (old_text.empty()) {
+            throw Problem(which + "的 old_text 是空的。整次修改都没有执行");
+        }
+        const std::vector<int> lines = FindLines(text, old_text);
+        if (lines.empty()) {
+            throw Problem(which + "的 old_text 在页面里找不到，整次修改都没有执行。请和 read_page 的内容核对，"
+                                  "注意缩进、全角标点和左右引号；前面几组的修改已经算在内");
+        }
+        if (lines.size() > 1 && !edits[k].replace_all) {
+            throw Problem(which + "的 old_text 出现了 " + std::to_string(lines.size()) + " 次（第 " + LineList(lines) +
+                          " 行），整次修改都没有执行。请多带几行上下文让它唯一，或者把 replace_all 设为 true");
+        }
+        std::string result;
+        std::size_t from = 0;
+        for (std::size_t i = text.find(old_text); i != std::string::npos; i = text.find(old_text, from)) {
+            result.append(text, from, i - from);
+            result += new_text;
+            from = i + old_text.size();
+        }
+        text = result.append(text, from);
+    }
+    return text;
+}
+
+Workspace::PageText PartOfPage(const std::string& page, std::string_view text, int start_line, int line_count) {
+    const auto lines = code_text::Lines(text);
+    const int total = static_cast<int>(lines.size());
+    if (start_line < 1 || line_count < 1 || start_line > std::max(total, 1)) {
+        throw Problem("行号超出范围：这一页共 " + std::to_string(total) + " 行，start_line 从 1 开始");
+    }
+    const auto first = static_cast<std::size_t>(start_line) - 1;
+    const std::size_t end = std::min(first + static_cast<std::size_t>(line_count), lines.size());
+    return {page, Join(lines, first, end), Hash(text), total, start_line};
+}
+
+void CheckPageHash(const std::string& page, const std::string& text, const std::string& base_hash) {
+    if (Hash(text) != code_text::AsciiLower(base_hash)) {
+        throw Workspace::Conflict("这一页的内容已经变了，没有修改。下面是最新的内容和 hash，请在它上面重新修改",
+                                  PartOfPage(page, text, 1, kConflictLines), false);
+    }
+}
+
+// 按名称找一个声明，不区分英文大小写。
+code_text::Item FindItem(std::string_view text, const std::string& page, const std::string& name,
+                         std::optional<int> occurrence) {
+    const std::string wanted = code_text::AsciiLower(name);
+    std::vector<code_text::Item> found;
+    std::vector<int> first_lines;
+    for (const code_text::Item& item : code_text::Items(text)) {
+        if (code_text::AsciiLower(item.name) == wanted) {
+            found.push_back(item);
+            first_lines.push_back(item.first_line);
+        }
+    }
+    if (found.empty()) {
+        throw Problem("页面“" + page + "”里没有名为“" + name + "”的声明。可以用 search_code 查找它在哪一页");
+    }
+    if (!occurrence && found.size() > 1) {
+        throw Problem("页面“" + page + "”里有 " + std::to_string(found.size()) + " 个“" + name + "”，在第 " +
+                      LineList(first_lines) + " 行。请用 occurrence 指定第几个，从 1 开始");
+    }
+    const int index = occurrence.value_or(1);
+    if (index < 1 || index > static_cast<int>(found.size())) {
+        throw Problem("occurrence 超出范围：这样的声明只有 " + std::to_string(found.size()) + " 个");
+    }
+    return found[static_cast<std::size_t>(index) - 1];
+}
+
+// 一个声明的完整内容。
+Workspace::PageText ItemText(std::string_view text, const std::string& page, const code_text::Item& item) {
+    const auto lines = code_text::Lines(text);
+    const std::string content =
+        Join(lines, static_cast<std::size_t>(item.first_line) - 1, static_cast<std::size_t>(item.last_line));
+    return {page, content, Hash(content), static_cast<int>(lines.size()), item.first_line};
+}
+
+// 按行修改，行号从 1 数起。
+std::string ApplyLineEdits(std::string_view text, std::vector<Workspace::LineEdit> edits) {
+    if (edits.empty()) {
+        throw Problem("lines 不能为空");
+    }
+    const auto lines = code_text::Lines(text);
+    const int count = static_cast<int>(lines.size());
+    const auto name = [](const Workspace::LineEdit& edit) {
+        return "start=" + std::to_string(edit.start) + "、end=" + std::to_string(edit.end) + " 这一组";
+    };
+    // 插入点相同的几组保持给出的先后。
+    std::ranges::stable_sort(edits, [](const auto& a, const auto& b) {
+        return a.start != b.start ? a.start < b.start : a.end < b.end;
+    });
+    std::string result;
+    int next = 1;  // 下一个还没处理的行
+    for (std::size_t i = 0; i < edits.size(); ++i) {
+        const Workspace::LineEdit& edit = edits[i];
+        if (edit.start < 1 || edit.start > count + 1 || edit.end < edit.start - 1 || edit.end > count) {
+            throw Problem(name(edit) + "超出范围：这个声明共 " + std::to_string(count) +
+                          " 行，行号从它的第一行数起为 1；插入时 end 要比 start 小 1");
+        }
+        if (edit.start < next) {
+            throw Problem(name(edit) + "和前一组重叠。行号都以修改前为准，各组不能重叠");
+        }
+        std::string replacement = WithoutReturns(edit.text);
+        if (replacement.empty() && edit.end < edit.start) {
+            throw Problem(name(edit) + "是插入，但 text 是空的");
+        }
+        result += Join(lines, static_cast<std::size_t>(next) - 1, static_cast<std::size_t>(edit.start) - 1);
+        if (!replacement.empty() && !replacement.ends_with('\n')) {
+            replacement += '\n';
+        }
+        result += replacement;
+        next = edit.end + 1;
+    }
+    return result + Join(lines, static_cast<std::size_t>(next) - 1, lines.size());
+}
+
+// 去掉 IDE 复制时会带上的“.版本 2”和它后面的空行。
+std::string WithoutVersion(std::string text) {
+    if (text.starts_with(".版本 ")) {
+        text.erase(0, text.find('\n') == std::string::npos ? text.size() : text.find('\n') + 1);
+        text.erase(0, std::min(text.find_first_not_of('\n'), text.size()));
+    }
+    return text;
+}
+
+std::string LineAt(std::string_view text, int line) {
+    return line == 0 ? "（没有）" : "“" + std::string(code_text::Lines(text)[static_cast<std::size_t>(line) - 1]) + "”";
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- 找页
+
+std::vector<Workspace::Target> Workspace::FindPages(const std::string& pattern) {
+    std::vector<Target> found;
+    for (const project::Page& page : main_thread_.Call(project::ListPages)) {
+        std::string name = page.name.empty() ? project::FixedPageName(page.id.type) : GbkToUtf8(page.name);
+        if (pattern.empty() || code_text::MatchWildcard(pattern, name)) {
+            found.push_back({page.id, std::move(name), page.is_class});
+        }
+    }
+    return found;
+}
+
+Workspace::Target Workspace::FindPage(const std::string& name) {
+    std::vector<Target> found = FindPages({});
+    std::erase_if(found, [&](const Target& page) { return page.name != name; });
+    if (found.empty()) {
+        throw Problem("没有名为“" + name + "”的页面。请用 list_pages 查看全部页面，名称要完全一致");
+    }
+    // 程序集排在前面，所以和窗口或固定表重名时取程序集。
+    if (found.size() > 1 && found[1].id.type == PageType::kCode) {
+        throw Problem("有几个程序集都叫“" + name + "”，无法确定是哪一个。请让用户先改名");
+    }
+    return found.front();
+}
+
+std::string Workspace::ReadRaw(const Target& page) {
+    return main_thread_.Call([&] { return project::ReadPage(page.id); });
+}
+
+// ---------------------------------------------------------------- 读取
+
+Workspace::PageList Workspace::ListPages(const std::string& filter) {
+    PageList list;
+    list.project_path = GbkToUtf8(main_thread_.Call(project::GetState).path);
+    for (const Target& page : FindPages(filter)) {
+        int lines = 0;
+        if (page.id.type != PageType::kForm) {
+            const std::string text = ReadRaw(page);
+            lines = static_cast<int>(code_text::Lines(text).size());
+        }
+        list.pages.push_back({page.name, page.id.type, page.is_class, lines});
+    }
+    return list;
+}
+
+Workspace::SearchResult Workspace::Search(const SearchOptions& options) {
+    std::vector<std::string> patterns = options.patterns;
+    if (patterns.empty() || patterns.size() > 16) {
+        throw Problem("patterns 要有 1 到 16 个文本");
+    }
+    for (std::string& pattern : patterns) {
+        if (pattern.empty() || pattern.find_first_of("\r\n") != std::string::npos) {
+            throw Problem("patterns 里的文本不能为空，也不能跨行");
+        }
+        if (options.case_insensitive) {
+            pattern = code_text::AsciiLower(pattern);
+        }
+    }
+    SearchResult result{{}, 0};
+    for (const Target& page : FindPages(options.page)) {
+        if (page.id.type == PageType::kForm) {
+            continue;
+        }
+        const std::string text = WithoutReturns(GbkToUtf8(ReadRaw(page)));
+        const std::string lowered = options.case_insensitive ? code_text::AsciiLower(text) : std::string();
+        std::map<int, std::vector<int>> hits;  // 行号 → 命中的文本
+        for (std::size_t i = 0; i < patterns.size(); ++i) {
+            for (const int line : FindLines(options.case_insensitive ? lowered : text, patterns[i])) {
+                std::vector<int>& matched = hits[line];
+                if (matched.empty() || matched.back() != static_cast<int>(i)) {
+                    matched.push_back(static_cast<int>(i));
+                }
+            }
+        }
+        if (hits.empty()) {
+            continue;
+        }
+        const auto lines = code_text::Lines(text);
+        const auto items = code_text::Items(text);
+        for (auto& [line, matched] : hits) {
+            const int index = result.total++;
+            if (index < options.offset || index >= options.offset + options.limit) {
+                continue;
+            }
+            Match match{page.name, line, {}, std::move(matched), std::max(line - options.context, 1), {}};
+            const int last = std::min(line + options.context, static_cast<int>(lines.size()));
+            for (int i = match.first_line; i <= last; ++i) {
+                match.lines.emplace_back(lines[static_cast<std::size_t>(i) - 1]);
+            }
+            const auto next = std::ranges::upper_bound(items, line, {}, &code_text::Item::first_line);
+            if (next != items.begin() && std::prev(next)->is_sub) {
+                match.sub = std::prev(next)->name;
+            }
+            result.matches.push_back(std::move(match));
+        }
+    }
+    return result;
+}
+
+Workspace::PageText Workspace::ReadPage(const std::string& page, int start_line, int line_count) {
+    return PartOfPage(page, WithoutReturns(GbkToUtf8(ReadRaw(FindPage(page)))), start_line, line_count);
+}
+
+Workspace::PageText Workspace::ReadItem(const std::string& page, const std::string& name, std::optional<int> occurrence) {
+    const std::string text = WithoutReturns(GbkToUtf8(ReadRaw(FindPage(page))));
+    return ItemText(text, page, FindItem(text, page, name, occurrence));
+}
+
+// ---------------------------------------------------------------- 写入
+
+void Workspace::RequireIdle() const {
+    // 交给主线程的工作在模态框打开时会一直等，写入不等，直接告诉调用者。
+    if (!IsWindowEnabled(ide_window_)) {
+        throw project::Error(project::Error::Reason::kBusy, "IDE 正开着对话框，没有修改。请关掉后重试");
+    }
+}
+
+template <class Change>
+Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run, Change change, std::string* written) {
+    const std::lock_guard lock(write_mutex_);
+    WriteResult result;
+    for (int attempt = 0;; ++attempt) {
+        RequireIdle();
+        CheckSession();
+        const Target page = FindPage(name);
+        const std::string old_raw = ReadRaw(page);
+        const std::string old_text = WithoutReturns(GbkToUtf8(old_raw));
+        const std::string new_text = change(page, old_text);
+
+        project::PageChange plan;
+        if (const std::string problem = code_text::PlanChange(page.id.type, old_text, new_text, plan); !problem.empty()) {
+            throw Problem(problem + "。没有修改");
+        }
+        if (dry_run || (plan.vars.empty() && plan.blocks.empty())) {
+            const std::string& text = dry_run ? new_text : old_text;
+            result.hash = Hash(text);
+            result.hunks = Diff(old_text, text);
+            if (written) {
+                *written = text;
+            }
+            return result;
+        }
+        std::string unused;
+        const std::string wanted = Utf8ToGbk(new_text, unused).value_or(std::string());
+
+        main_thread_.Call([] { return project::CheckWritable(), true; });  // 不能写入时不用做备份
+        if (std::string backup = Backup(); !backup.empty()) {
+            result.backup = std::move(backup);
+        }
+        RequireIdle();
+        project::WriteResult outcome;
+        try {
+            outcome = main_thread_.Call([&] { return project::WritePage(page.id, old_raw, plan, wanted); });
+        } catch (const project::Error& error) {
+            // 读完以后用户又改了这一页。没有写入，在新内容上重来。
+            if (error.reason != project::Error::Reason::kChanged) {
+                throw;
+            }
+            if (attempt == kRetries) {
+                throw project::Error(project::Error::Reason::kBusy, "用户正在不停地修改这一页，没有修改。请稍后再试");
+            }
+            continue;
+        }
+        const std::string actual = WithoutReturns(GbkToUtf8(outcome.text));
+        if (!outcome.matched) {
+            const auto [line, actual_line] = code_text::FirstDifference(new_text, actual);
+            throw Problem("IDE 没有按原样接受这次修改，已经恢复成原来的内容。整页的第 " + std::to_string(line) + " 行应为" +
+                          LineAt(new_text, line) + "，IDE 得到的是" + LineAt(actual, actual_line));
+        }
+        result.hash = Hash(actual);
+        result.hunks = Diff(old_text, actual);
+        result.snapshot_id = std::to_string(next_snapshot_++);
+        snapshots_.push_back({result.snapshot_id, page.id, old_raw});
+        std::size_t bytes = 0;
+        for (const Snapshot& snapshot : snapshots_) {
+            bytes += snapshot.text.size();
+        }
+        while (snapshots_.size() > 1 && bytes > kSnapshotLimit) {
+            bytes -= snapshots_.front().text.size();
+            snapshots_.pop_front();
+        }
+        if (written) {
+            *written = actual;
+        }
+        return result;
+    }
+}
+
+template <class Change>
+Workspace::WriteResult Workspace::WriteItem(const ItemRef& ref, bool dry_run, Change change) {
+    PageText before;
+    std::string page_text;
+    WriteResult result = Write(ref.page, dry_run, [&](const Target&, const std::string& text) {
+        const code_text::Item item = FindItem(text, ref.page, ref.name, ref.occurrence);
+        before = ItemText(text, ref.page, item);
+        if (before.hash != code_text::AsciiLower(ref.hash)) {
+            throw Conflict("“" + ref.name + "”的内容已经变了，没有修改。下面是最新的内容和 item_hash，请在它上面重新修改",
+                           before, true);
+        }
+        const auto lines = code_text::Lines(text);
+        std::string changed = change(before.text);
+        if (!changed.empty() && !changed.ends_with('\n')) {
+            changed += '\n';
+        }
+        return Join(lines, 0, static_cast<std::size_t>(item.first_line) - 1) + changed +
+               Join(lines, static_cast<std::size_t>(item.last_line), lines.size());
+    }, &page_text);
+
+    // 前面的内容没有动，所以改完的声明还从原来那一行开始。改名也没关系。
+    std::string after;
+    for (const code_text::Item& item : code_text::Items(page_text)) {
+        if (item.first_line == before.start_line) {
+            after = ItemText(page_text, ref.page, item).text;
+            result.item_hash = Hash(after);
+        }
+    }
+    // 只有在原处换成一个声明时，行号才能从它的第一行数起；换成几个或者删掉时，给出整页的差异。
+    if (const std::vector<Hunk> hunks = Diff(before.text, after); hunks.size() == result.hunks.size()) {
+        result.hunks = hunks;
+    }
+    return result;
+}
+
+Workspace::WriteResult Workspace::ReplaceItem(const ItemRef& item, const std::string& text, bool dry_run) {
+    return WriteItem(item, dry_run, [&](const std::string&) { return WithoutVersion(WithoutReturns(text)); });
+}
+
+Workspace::WriteResult Workspace::EditItem(const ItemRef& item, const std::vector<LineEdit>& edits, bool dry_run) {
+    return WriteItem(item, dry_run, [&](const std::string& old_text) { return ApplyLineEdits(old_text, edits); });
+}
+
+Workspace::WriteResult Workspace::EditPage(const std::string& page, const std::vector<Edit>& edits, bool dry_run) {
+    return Write(page, dry_run, [&](const Target&, const std::string& old_text) { return ApplyEdits(old_text, edits); });
+}
+
+Workspace::WriteResult Workspace::WritePage(const std::string& page, const std::string& base_hash, const std::string& text,
+                                            bool dry_run) {
+    return Write(page, dry_run, [&](const Target&, const std::string& old_text) {
+        CheckPageHash(page, old_text, base_hash);
+        return WithoutVersion(WithoutReturns(text));
+    });
+}
+
+Workspace::WriteResult Workspace::RestorePage(const std::string& page, const std::string& base_hash,
+                                              const std::string& snapshot_id) {
+    return Write(page, false, [&](const Target& target, const std::string& old_text) {
+        const auto found = std::find_if(snapshots_.rbegin(), snapshots_.rend(), [&](const Snapshot& snapshot) {
+            return snapshot.page == target.id && (snapshot_id.empty() || snapshot.id == snapshot_id);
+        });
+        if (found == snapshots_.rend()) {
+            throw Problem(snapshot_id.empty() ? "这一页没有可以恢复的快照。快照只保存在内存里，重新打开工程或太旧时会丢弃"
+                                              : "这一页没有编号为“" + snapshot_id + "”的快照，它可能已经因为太旧被丢弃");
+        }
+        CheckPageHash(page, old_text, base_hash);
+        return WithoutReturns(GbkToUtf8(found->text));
+    });
+}
+
+// ---------------------------------------------------------------- 工程备份
+
+// 换了工程，或者重新打开过，旧快照就不能再用，也要重新备份。
+void Workspace::CheckSession() {
+    if (session_ && !session_->SameSession(main_thread_.Call(project::GetIdentity))) {
+        session_.reset();
+        snapshots_.clear();
+    }
+}
+
+// 这次打开工程后还没备份过就备份，返回备份文件的路径。失败时抛异常，不能写入。
+std::string Workspace::Backup() {
+    if (session_) {
+        return {};
+    }
+    auto [identity, image] =
+        main_thread_.Call([] { return std::pair(project::GetIdentity(), project::ExportImage()); });
+
+    namespace fs = std::filesystem;
+    std::error_code ignored;
+    fs::create_directories(backup_folder_, ignored);  // 失败时后面写文件也会失败，在那里一起报告
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    wchar_t stamp[32];
+    swprintf_s(stamp, L"%04u%02u%02u-%02u%02u%02u-%03u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
+               now.wSecond, now.wMilliseconds);
+    const std::wstring project_name =
+        identity.path.empty() ? L"未保存的工程" : fs::path(FromUtf8(GbkToUtf8(identity.path))).stem().wstring();
+    const fs::path path = backup_folder_ / (std::wstring(stamp) + L" " + project_name + L".e");
+    const fs::path partial = path.wstring() + L".tmp";
+    {
+        std::ofstream file(partial, std::ios::binary);
+        file.write(image.bytes().data(), static_cast<std::streamsize>(image.bytes().size()));
+        file.close();
+        std::error_code error;
+        if (file) {
+            fs::rename(partial, path, error);
+        }
+        if (!file || error) {
+            fs::remove(partial, error);
+            throw Problem("写入前要先备份工程，但备份没有写成功，所以没有修改。请检查磁盘空间：" +
+                          ToUtf8(backup_folder_.wstring()));
+        }
+    }
+    // 文件名以时间开头，按名称排序就是按时间排序。
+    std::vector<fs::path> backups;
+    for (const auto& entry : fs::directory_iterator(backup_folder_, ignored)) {
+        if (entry.path().extension() == L".e") {
+            backups.push_back(entry.path());
+        }
+    }
+    std::ranges::sort(backups, std::greater());
+    for (std::size_t i = kBackupsKept; i < backups.size(); ++i) {
+        fs::remove(backups[i], ignored);
+    }
+    session_ = std::move(identity);
+    return ToUtf8(path.wstring());
+}

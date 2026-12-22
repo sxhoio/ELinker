@@ -1,0 +1,59 @@
+# 构建和测试
+
+## 环境要求
+
+- Visual Studio 2026，含 C++ 工具集 v145 和 Windows SDK。Ninja 用 VS 自带的，不用另装。
+- CMake 3.25 以上，在 PATH 中。
+- 易语言安装目录里的支持库 SDK（`sdk\cpp\elib`，需要其中的 `lib2.h`、`lang.h` 和 `PublicIDEFunctions.h`）。
+
+只支持 Win32 / x86，静态链接 CRT。第三方库的源码在 `third_party\`，版本和许可证见 `docs/dependencies.md`。
+
+### 官方 SDK 头文件
+
+SDK 的声明只授权“用作开发易语言支持库”，没有说明能否再分发，所以头文件不进仓库，配置时从安装目录读取。
+
+配置时通过 `-SdkDir` 参数或环境变量 `ELINKER_SDK_DIR` 指定路径。路径会记在构建目录的 CMake 缓存里，之后不用重复指定。
+
+`lib2.h` 有几处不合法的默认参数，C++20 编译器会报错。CMake 会去掉它们，把副本写到 `build\<配置>\sdk\include`，不改动安装目录里的原文件。代码里统一包含 `sdk\epl_sdk.h`。
+
+## 编译和测试
+
+一条命令完成配置、编译、测试：
+
+```powershell
+.\scripts\build.ps1                          # Debug
+.\scripts\build.ps1 -Config Release          # Release
+.\scripts\build.ps1 -Config Release -NoTest  # 只编译，平时改代码用
+.\scripts\build.ps1 -Config Release -Clean   # 先删除构建目录
+.\scripts\build.ps1 -SdkDir 'E:\e\sdk\cpp\elib'
+```
+
+编译和测试用低于正常的优先级，最多同时编译 4 个文件。编译和链接警告都按错误处理。Release 按最小体积优化，并去掉没用到的代码。
+
+编译过后只想重跑测试：
+
+```powershell
+ctest --test-dir build\debug --output-on-failure
+```
+
+## 产物
+
+| 路径 | 内容 |
+| --- | --- |
+| `build\debug\ELinker.fne`、`build\release\ELinker.fne` | 支持库 |
+| `build\<配置>\core_test.exe` | 测试协议、HTTP、端口、主线程派发，不需要 `.fne` |
+| `build\<配置>\lib_info_test.exe` | 测试支持库信息，参数是 `.fne` 的路径 |
+| `build\<配置>\plugin_test.exe` | 扮演 IDE 加载 `.fne`，走完整个生命周期，参数是 `.fne` 的路径 |
+| `build\<配置>\compile_commands.json` | 编译数据库，clangd 用 `build\debug` 里的这份 |
+
+构建脚本不会把产物复制到易语言的 `lib` 目录。
+
+这些测试不需要 IDE，会用到 19300 起的端口，设置和日志写在临时目录。
+
+## clangd
+
+先编译一次 Debug，再检查单个文件：
+
+```powershell
+clangd --check=src\lib_info.cpp
+```

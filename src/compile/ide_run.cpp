@@ -1,0 +1,353 @@
+#include "compile/ide_run.h"
+
+#include <epl_sdk.h>
+
+#include <PublicIDEFunctions.h>
+#include <detours.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <utility>
+
+#include "compile/error.h"
+#include "compile/link_actions.h"
+#include "compile/prompts.h"
+#include "ide/entries.h"
+#include "ide/guard.h"
+#include "ide/project.h"
+#include "ide_info.h"
+#include "text.h"
+
+namespace compile {
+namespace {
+
+// ---------------------------------------------------------------- IDE 的数据和入口，依据
+
+template <class T>
+T& At(std::uintptr_t address) {
+    return *reinterpret_cast<T*>(address);
+}
+
+template <class T>
+T& Field(void* object, std::size_t offset) {
+    return *reinterpret_cast<T*>(static_cast<std::byte*>(object) + offset);
+}
+
+constexpr std::uintptr_t kProjectType = 0x6757B8;  // 0 窗口程序，1 控制台，2 动态库，1000 易模块
+constexpr std::uintptr_t kOutputName = 0x675AE4;   // CString：预设的输出文件名，非空时 IDE 不弹保存框
+constexpr std::uintptr_t kNoFileListDialog = 0x6756AC;  // 1 = 编译后不弹“写出支持库文件”对话框，只输出清单
+constexpr std::uintptr_t kStaticCompiling = 0x676190;
+constexpr std::uintptr_t kMainFrame = 0x67602C;    // 主框架对象指针
+constexpr std::uintptr_t kEditors = 0x675B34;      // 已打开的编辑器：指针数组，后面是个数
+constexpr std::uintptr_t kEditorCount = 0x675B38;
+constexpr std::size_t kWindow = 0x1C;              // 窗口对象里的 HWND
+constexpr std::size_t kOutputBar = 0x8B4;          // 主框架里的输出工具条
+constexpr std::size_t kCaretRow = 0x74;            // 编辑器的光标行
+
+// MFC 的 CString，只有一个指针。
+struct CString {
+    char* data;
+};
+const auto CopyString = reinterpret_cast<void(__thiscall*)(CString* self, const CString* source)>(0x5BC196);
+const auto AssignString = reinterpret_cast<void(__thiscall*)(CString* self, const CString* source)>(0x5BC55A);
+const auto SetString = reinterpret_cast<void(__thiscall*)(CString* self, const char* text)>(0x5BC5AA);
+const auto DestroyString = reinterpret_cast<void(__thiscall*)(CString* self)>(0x5BC421);
+
+// 向输出窗口追加文本；text 为空表示清空，newline 非空时保证以换行结尾。
+auto real_append = reinterpret_cast<void(__thiscall*)(void* host, const char* text, const char* newline)>(0x473EC0);
+// 把编辑器的光标移到第 sub 个子程序的 row 行。IDE 报错时用它定位，此时页面已经打开并激活。
+auto real_go_to = reinterpret_cast<int(__thiscall*)(void* editor, int sub, int row, int column, int by_command)>(0x4D0FE0);
+auto real_message_box_a = MessageBoxA;
+auto real_message_box_w = MessageBoxW;
+
+struct Entry {
+    std::uintptr_t address;
+    const char* code;  // 十六进制，?? 不比较
+};
+constexpr Entry kEntries[] = {
+    {0x5BC196, "56 8B F1 8B 4C 24 08 8B 01 83 78 F4 00 7C 0E 89 06"},
+    {0x5BC55A, "56 57 8B 7C 24 0C 8B F1 8B 0E 8B 07 3B C8 74 39"},
+    {0x5BC5AA, "56 57 8B 7C 24 0C 8B F1 85 FF 75 04 33 C0 EB 07 57 FF 15 ?? ?? ?? ?? 57 50 8B CE E8 63 FF FF FF"},
+    {0x5BC421, "56 8B F1 8B 06 8D 48 F4 3B 0D ?? ?? ?? ?? 74 18"},
+    {0x473EC0, "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 08 53 56 57 8B F9 B8 01 00 "
+               "00 00 39 87 04 0A 00 00"},
+    {0x4D0FE0, "51 8B 44 24 08 56 8B F1 33 C9 85 C0 89 4C 24 04 7D 04 33 C0 EB 16 8D 4C 24 04"},
+    // 下面两处不调用，只确认 IDE 确实按上面说的方式使用这两个变量。
+    {0x43105D, "00 00 8B 55 0C 8B 02 8B 48 F8 85 C9 75 0E 8D 8E 04 04 00 00 51 8B CA E8"},
+    {0x475123, "39 3D AC 56 67 00 0F 85 CB 04 00 00"},
+};
+
+int HexDigit(char digit) {
+    return digit <= '9' ? digit - '0' : digit - 'A' + 10;
+}
+
+// 核对上面的入口。开头是跳转说明有别的插件挂了钩子，它和我们的钩子可以共存，不算不符。
+void CheckEntries() {
+    for (const Entry& entry : kEntries) {
+        const auto* code = reinterpret_cast<const BYTE*>(entry.address);
+        constexpr BYTE kJump = 0xE9;
+        constexpr int kJumpSize = 5;
+        for (int i = code[0] == kJump ? kJumpSize : 0; i == 0 || entry.code[i * 3 - 1] != '\0'; ++i) {
+            const char* hex = &entry.code[i * 3];
+            if (hex[0] != '?' && code[i] != HexDigit(hex[0]) * 16 + HexDigit(hex[1])) {
+                char message[100];
+                std::snprintf(message, sizeof(message), "主程序的入口 0x%zX 和预期不同，不能编译", entry.address);
+                throw Error(message);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 类型和功能号
+
+struct TargetInfo {
+    Target target;
+    int project_type;
+    DWORD function;
+    DWORD static_function;  // 0 = 不支持
+    const char* name;
+};
+constexpr TargetInfo kTargets[] = {
+    {Target::kWinExe, 0, FN_COMPILE_WINDOWS_EXE, FN_STATIC_COMPILE_WINDOWS_EXE, "Windows 窗口程序"},
+    {Target::kWinConsoleExe, 1, FN_COMPILE_WINDOWS_CONOLE_EXE, FN_STATIC_COMPILE_WINDOWS_CONOLE_EXE,
+     "Windows 控制台程序"},
+    {Target::kWinDll, 2, FN_COMPILE_WINDOWS_DLL, FN_STATIC_COMPILE_WINDOWS_DLL, "Windows 动态链接库"},
+    {Target::kEcom, 1000, FN_COMPILE_WINDOWS_ECOM, 0, "Windows 易模块"},
+};
+
+HWND MainWindow() {
+    return Field<HWND>(At<void*>(kMainFrame), kWindow);
+}
+
+// 读不到就当作空文件，那样 IDE 也读不到。
+std::string LinkIni() {
+    std::ifstream file(std::filesystem::path(IdePath()).parent_path() / L"tools" / L"link.ini", std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+
+// ---------------------------------------------------------------- 编译期间的接管
+
+class Takeover* g_takeover = nullptr;  // 正在进行的接管；为空时钩子什么都不做
+
+// 从构造到析构，IDE 主线程上的输出、提示框和报错定位都由我们接管。
+class Takeover {
+public:
+    explicit Takeover(const std::string& path);
+    ~Takeover();
+    Takeover(const Takeover&) = delete;
+    Takeover& operator=(const Takeover&) = delete;
+
+    IdeOutcome outcome;
+    void* jumped = nullptr;  // IDE 报错时跳到的编辑器
+
+private:
+    static Takeover* Current() {
+        return g_takeover && GetCurrentThreadId() == g_takeover->thread_ ? g_takeover : nullptr;
+    }
+    static void __fastcall OnAppend(void* host, void*, const char* text, const char* newline);
+    static int __fastcall OnGoTo(void* editor, void*, int sub, int row, int column, int by_command);
+    static int WINAPI OnMessageBoxA(HWND owner, LPCSTR text, LPCSTR caption, UINT type);
+    static int WINAPI OnMessageBoxW(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type);
+    static LRESULT CALLBACK OnDialog(int code, WPARAM wparam, LPARAM lparam);
+    static LONG Hook(bool install);
+
+    int Reply(const std::string& text, UINT type);
+    void Dismiss(HWND dialog);
+
+    const DWORD thread_ = GetCurrentThreadId();
+    const ULONGLONG begin_ = GetTickCount64();
+    const int project_type_ = At<int>(kProjectType);
+    const int no_file_list_dialog_ = At<int>(kNoFileListDialog);
+    CString output_name_{};
+    HHOOK dialog_hook_ = nullptr;
+    std::vector<HWND> dialogs_;  // 编译期间新建、还没处理的对话框
+};
+
+LONG Takeover::Hook(bool install) {
+    const struct {
+        void** real;
+        void* ours;
+    } hooks[] = {
+        {reinterpret_cast<void**>(&real_append), reinterpret_cast<void*>(OnAppend)},
+        {reinterpret_cast<void**>(&real_go_to), reinterpret_cast<void*>(OnGoTo)},
+        {reinterpret_cast<void**>(&real_message_box_a), reinterpret_cast<void*>(OnMessageBoxA)},
+        {reinterpret_cast<void**>(&real_message_box_w), reinterpret_cast<void*>(OnMessageBoxW)},
+    };
+    DetourTransactionBegin();
+    DetourUpdateThread(GetCurrentThread());
+    for (const auto& hook : hooks) {
+        if (install) {
+            DetourAttach(hook.real, hook.ours);
+        } else {
+            DetourDetach(hook.real, hook.ours);
+        }
+    }
+    return DetourTransactionCommit();  // 前面任何一步失败，这里都会全部取消并返回错误
+}
+
+Takeover::Takeover(const std::string& path) {
+    if (Hook(true) != NO_ERROR) {
+        throw Error("不能接管 IDE 的输出，没有开始编译");
+    }
+    g_takeover = this;
+    dialog_hook_ = SetWindowsHookExW(WH_CBT, OnDialog, nullptr, thread_);
+
+    // 这是 IDE 自己的机制：多文件工程（.epr）可以预设输出文件名，有它时不弹保存框，也不记录成上次编译的位置。
+    auto* const output_name = &At<CString>(kOutputName);
+    CopyString(&output_name_, output_name);
+    SetString(output_name, path.c_str());
+    At<int>(kNoFileListDialog) = 1;
+}
+
+Takeover::~Takeover() {
+    AssignString(&At<CString>(kOutputName), &output_name_);
+    DestroyString(&output_name_);
+    At<int>(kNoFileListDialog) = no_file_list_dialog_;
+    // IDE 编译完会自己恢复这两项，只有中途抛出异常时才需要我们来做。
+    At<int>(kProjectType) = project_type_;
+    At<int>(kStaticCompiling) = 0;
+
+    UnhookWindowsHookEx(dialog_hook_);
+    g_takeover = nullptr;
+    Hook(false);
+}
+
+void __fastcall Takeover::OnAppend(void* host, void*, const char* text, const char* newline) {
+    real_append(host, text, newline);
+    if (Takeover* const takeover = Current()) {
+        std::string& output = takeover->outcome.output;
+        if (!text) {
+            output.clear();
+            return;
+        }
+        output += text;
+        if (newline && !output.ends_with('\n')) {
+            output += "\r\n";
+        }
+    }
+}
+
+int __fastcall Takeover::OnGoTo(void* editor, void*, int sub, int row, int column, int by_command) {
+    if (Takeover* const takeover = Current()) {
+        takeover->jumped = editor;
+    }
+    return real_go_to(editor, sub, row, column, by_command);
+}
+
+int Takeover::Reply(const std::string& text, UINT type) {
+    const Answer answer = Decide(text, type, GetTickCount64() - begin_);
+    outcome.prompts.push_back({text, answer.label});
+    outcome.uncertain |= !answer.certain;
+    return answer.button;
+}
+
+int WINAPI Takeover::OnMessageBoxA(HWND owner, LPCSTR text, LPCSTR caption, UINT type) {
+    Takeover* const takeover = Current();
+    return takeover ? takeover->Reply(text ? text : "", type) : real_message_box_a(owner, text, caption, type);
+}
+
+int WINAPI Takeover::OnMessageBoxW(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type) {
+    Takeover* const takeover = Current();
+    return takeover ? takeover->Reply(text ? ToGbk(text) : "", type) : real_message_box_w(owner, text, caption, type);
+}
+
+// 消息框以外的对话框，例如易模块的密码框、支持库自己的窗口。一律取消，并把编译当作失败。
+LRESULT CALLBACK Takeover::OnDialog(int code, WPARAM wparam, LPARAM lparam) {
+    if (Takeover* const takeover = Current()) {
+        const HWND window = reinterpret_cast<HWND>(wparam);
+        std::vector<HWND>& dialogs = takeover->dialogs_;
+        if (code == HCBT_CREATEWND) {
+            const CREATESTRUCTW& create = *reinterpret_cast<const CBT_CREATEWNDW*>(lparam)->lpcs;
+            if (!(create.style & WS_CHILD) && GetClassLongW(window, GCW_ATOM) == 32770) {
+                dialogs.push_back(window);
+            }
+        } else if (code == HCBT_ACTIVATE && std::erase(dialogs, window)) {
+            takeover->Dismiss(window);  // 此时控件都已建好，窗口还没有显示
+        }
+    }
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+void Takeover::Dismiss(HWND dialog) {
+    std::wstring text;
+    const auto append = [&text](HWND window) {
+        wchar_t part[500];
+        if (GetWindowTextW(window, part, static_cast<int>(std::size(part)))) {
+            text += text.empty() ? L"" : L"\n";
+            text += part;
+        }
+    };
+    append(dialog);
+    for (HWND child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        append(child);
+    }
+    outcome.prompts.push_back({ToGbk(text), "取消"});
+    outcome.uncertain = true;
+    PostMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
+}
+
+}  // namespace
+
+Target ProjectTarget() {
+    try {
+        const project::State state = project::GetState();
+        if (state.debugging) {
+            throw Error("IDE 正在调试运行，请先结束调试再编译");
+        }
+        if (state.read_only) {
+            throw Error("工程处于只读状态，不能编译");
+        }
+    } catch (const project::Error& error) {
+        throw Error(error.what());
+    }
+    const int type = At<int>(kProjectType);
+    const auto* const info =
+        std::ranges::find_if(kTargets, [type](const TargetInfo& each) { return each.project_type == type; });
+    if (info == std::end(kTargets)) {
+        throw Error("不支持编译这种工程（类型 " + std::to_string(type) + "），只支持 Windows 程序和易模块");
+    }
+    return info->target;
+}
+
+IdeOutcome CompileInIde(const std::string& path, Target target, bool static_link, const Host& host) {
+    CheckEntries();
+    const TargetInfo& info =
+        *std::ranges::find_if(kTargets, [target](const TargetInfo& each) { return each.target == target; });
+    const DWORD function = static_link ? info.static_function : info.function;
+    if (function == 0) {
+        throw Error("易模块不能静态编译");
+    }
+    if (static_link && StartsTarget(LinkIni())) {
+        throw Error("易语言目录的 tools\\link.ini 设了链接后动作，会启动编译出的程序。ELinker 只编译不运行，"
+                    "请让用户先去掉这个 post_link_action，或者用 static=false 编译");
+    }
+    BOOL enabled = FALSE;
+    host.run_function(FN_IS_FUNC_ENABLED, reinterpret_cast<void*>(function), &enabled);
+    if (!enabled) {
+        throw Error(std::string("IDE 现在不能") + (static_link ? "静态编译" : "编译") + "成" + info.name);
+    }
+
+    IdeOutcome outcome;
+    DWORD exception = 0;
+    void* editor = nullptr;
+    {
+        Takeover takeover(path);
+        exception = guard::Run([&] { host.run_function(function, nullptr, nullptr); });
+        outcome = std::move(takeover.outcome);
+        editor = takeover.jumped;
+    }
+    if (exception) {
+        char message[200];
+        std::snprintf(message, sizeof(message), "编译中 IDE 内部出错（0x%08lX）%s", exception,
+                      exception == guard::kCppException ? "，可能是内存不足" : "。请保存工程并重新启动易语言");
+        outcome.crash = message;
+    } else if (editor) {
+        outcome.jump = host.locate(editor, Field<int>(editor, kCaretRow));
+    }
+    return outcome;
+}
+
+}  // namespace compile

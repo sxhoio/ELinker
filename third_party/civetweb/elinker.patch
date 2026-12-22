@@ -1,0 +1,49 @@
+CivetWeb 停止时会丢掉已接受但还没处理的连接，套接字既不关闭也不断开。
+上游 3309a6ca 和主分支最新版都有这个问题。改动只有下面两处。
+
+diff --git a/src/civetweb.c b/src/civetweb.c
+index 28b040a..25ea786 100644
+--- a/src/civetweb.c
++++ b/src/civetweb.c
+@@ -20179,6 +20179,7 @@ consume_socket(struct mg_context *ctx,
+                int thread_index,
+                int counter_was_preincremented)
+ {
++	int taken = 0; /* ELinker: see elinker.patch */
+ 	(void)thread_index;
+ 
+ 	DEBUG_TRACE("%s", "going idle");
+@@ -20196,10 +20197,11 @@ consume_socket(struct mg_context *ctx,
+ 	}
+ 
+ 	/* If we're stopping, sq_head may be equal to sq_tail. */
+-	if (ctx->sq_head > ctx->sq_tail) {
++	if (STOP_FLAG_IS_ZERO(&ctx->stop_flag) && (ctx->sq_head > ctx->sq_tail)) {
+ 		/* Copy socket from the queue and increment tail */
+ 		*sp = ctx->squeue[ctx->sq_tail % ctx->sq_size];
+ 		ctx->sq_tail++;
++		taken = 1;
+ 
+ 		DEBUG_TRACE("grabbed socket %d, going busy", sp ? sp->sock : -1);
+ 
+@@ -20215,7 +20217,7 @@ consume_socket(struct mg_context *ctx,
+ 	ctx->idle_worker_thread_count--;
+ 	(void)pthread_mutex_unlock(&ctx->thread_mutex);
+ 
+-	return STOP_FLAG_IS_ZERO(&ctx->stop_flag);
++	return taken;
+ }
+ 
+ 
+@@ -20878,6 +20880,11 @@ free_context(struct mg_context *ctx)
+ #else
+ 	(void)pthread_cond_destroy(&ctx->sq_empty);
+ 	(void)pthread_cond_destroy(&ctx->sq_full);
++	/* ELinker: close connections that were accepted but never processed */
++	for (; (ctx->squeue != NULL) && (ctx->sq_tail < ctx->sq_head);
++	     ctx->sq_tail++) {
++		closesocket(ctx->squeue[ctx->sq_tail % ctx->sq_size].sock);
++	}
+ 	mg_free(ctx->squeue);
+ #endif
+ 

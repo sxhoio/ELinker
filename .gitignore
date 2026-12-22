@@ -1,0 +1,6 @@
+/.reference/
+/.tools/
+/build/
+# clangd 索引缓存
+.cache/
+__pycache__/

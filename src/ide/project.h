@@ -1,0 +1,124 @@
+#pragma once
+
+#include <windows.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// 直接访问 IDE 内存里的工程：页列表、页文本、工程状态、内存备份。修改页见 page_writer.h。
+//
+// 这里的函数全程只读：不打开页、不切换界面、不碰剪贴板和撤销记录。
+// 除 Enable 和 Image 外，都只能在 IDE 主线程调用；出错一律抛 Error。
+// 返回的名称、路径和代码都是 IDE 里的原始 GBK 字节，离开主线程后用 GbkToUtf8 转换。
+namespace project {
+
+struct Error : std::runtime_error {
+    enum class Reason {
+        kDisabled,     // 没有通过核对，或者之前发生过内存错误，整体停用
+        kBusy,         // IDE 现在不能访问，稍后可以重试
+        kNoProject,    // 没有打开工程
+        kNotFound,     // 没有这一页，可能已被删除
+        kNoText,       // 这种页没有代码文本
+        kUnsupported,  // 这种工程或这种内容不支持
+        kReadOnly,     // 工程只读或正在调试，不能修改
+        kChanged,      // 页的内容和调用者以为的不同，没有做任何改动
+        kFailed,       // IDE 执行失败
+    };
+    Error(Reason reason, const std::string& message) : std::runtime_error(message), reason(reason) {}
+    const Reason reason;
+};
+
+// 核对主程序的 SHA-256 和用到的每个内部入口，全部一致才启用。返回空表示已启用，否则是停用的原因。
+// 要读磁盘和计算哈希，不要在主线程调用。
+std::string Enable();
+
+// 每次在主线程开始一批工作时调用，记下这次是不是由 IDE 最外层的主循环派发的。不是就说明调用栈下面还压着
+// 一个没做完的操作，例如正在打开工程、编译、显示菜单，工程的数据可能只建好了一半，此时所有访问都抛 kBusy。
+// IDE 的“有工程”标志在打开过程中就已经是 1，不能用来判断。
+// frame 是窗口过程的栈帧，也就是保存的 EBP 所在的位置。
+void NoteCallStack(void* const* frame);
+
+// 数值和官方 FN_GET_ACTIVE_WND_TYPE 的返回值相同。
+enum class PageType : std::uint32_t {
+    kCode = 1,  // 程序集或类
+    kDataType = 2,
+    kGlobalVar = 3,
+    kDllCommand = 4,
+    kForm = 5,  // 窗口设计页，没有文本
+    kConstant = 6,
+    kPicture = 7,
+    kSound = 8,
+};
+
+// 固定的六张表的名称（UTF-8），例如“全局变量”。程序集和窗口返回空串。
+const char* FixedPageName(PageType type);
+
+// 页的标识。object 是程序集或窗口在工程里的编号，改名和移动都不变；其他类型各只有一页，固定为 0。
+struct PageId {
+    PageType type;
+    std::uint32_t object;
+    bool operator==(const PageId&) const = default;
+};
+
+struct Page {
+    PageId id;
+    std::string name;    // 只有程序集、类和窗口有名称，其他类型为空
+    bool is_class;       // 是类，不是普通程序集
+    std::uint32_t peer;  // 窗口程序集对应的窗口编号，或者窗口对应的程序集编号；没有则为 0
+};
+
+// 列出所有页：先是程序集和类，再是窗口，都按工程里的先后；最后是六个固定的页。隐藏的程序集不列出。
+std::vector<Page> ListPages();
+
+// 一页的完整文本，行以 \r\n 分隔，和在 IDE 里全选复制的内容一致，
+// 但不含复制时加在最前面的“.版本”和“.支持库”行。空页返回空串。
+std::string ReadPage(PageId id);
+
+struct State {
+    std::string path;  // 源文件完整路径，还没存过盘时为空
+    bool modified;
+    bool debugging;    // 正在调试运行，或停在断点
+    bool read_only;
+};
+
+// 当前工程的状态。没有工程或 IDE 正忙时抛 Error，所以也用来判断现在能不能访问。
+State GetState();
+
+// 现在能不能修改工程：在 GetState 的基础上，只读和调试时也抛 Error。
+void CheckWritable();
+
+// 用来判断是不是还在同一次打开的工程里。IDE 不通知工程的打开和关闭，所以比较路径、
+// 各程序集对象的地址和撤销记录的长度。偶尔会把同一次误认成新的一次，反过来几乎不可能。
+struct Identity {
+    std::string path;
+    std::map<std::uint32_t, std::uintptr_t> objects;
+    int undo_position;
+    bool SameSession(const Identity& later) const;
+};
+Identity GetIdentity();
+
+// 工程在内存里的完整映像，内容和存盘得到的 .e 文件等价，包含没保存的改动。可以在任意线程使用和销毁。
+class Image {
+public:
+    explicit Image(HGLOBAL memory);  // 接管 memory。内容不是完整的工程时抛 Error
+    ~Image();
+    Image(Image&& other) noexcept;
+    Image(const Image&) = delete;
+    Image& operator=(const Image&) = delete;
+
+    std::string_view bytes() const { return bytes_; }
+
+private:
+    HGLOBAL memory_;
+    std::string_view bytes_;
+};
+
+// 导出当前工程。不改变工程路径和“已修改”状态，也不写磁盘；写文件由调用者在其他线程做。
+Image ExportImage();
+
+}  // namespace project
