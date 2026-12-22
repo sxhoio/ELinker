@@ -48,6 +48,12 @@ void MainThread::Stop() {
     changed_.notify_all();
 }
 
+// 队列里最多放一条我们的消息。每个任务都投一条的话，请求多、机器忙时会积压到系统的上限（一万条），
+// 用户的按键就放不进来，字会丢。
+void MainThread::Wake() {
+    awake_ = awake_ || PostMessageW(window_, kRunJobs, 0, 0);
+}
+
 void MainThread::Run(std::function<void()> work) {
     const auto deadline = std::chrono::steady_clock::now() + timeout_;
     const auto job = std::make_shared<Job>();
@@ -58,7 +64,7 @@ void MainThread::Run(std::function<void()> work) {
         throw MainThreadStopped();
     }
     jobs_.push_back(job);
-    PostMessageW(window_, kRunJobs, 0, 0);
+    Wake();
 
     const auto finished = [&] { return job->state == Job::State::kDone || job->state == Job::State::kCancelled; };
     if (!changed_.wait_until(lock, deadline, finished)) {
@@ -78,18 +84,18 @@ void MainThread::Run(std::function<void()> work) {
 }
 
 void MainThread::RunJobs(void* const* frame) {
+    std::unique_lock lock(mutex_);
+    awake_ = false;
     if (running_) {
-        return;  // 任务自己处理了消息，不能在它中间插入另一个任务
+        return;  // 任务自己处理了消息，不能在它中间插入另一个任务。它做完以后会再看队列
     }
     project::NoteCallStack(frame);
     running_ = true;
-    std::unique_lock lock(mutex_);
-    while (!jobs_.empty() && !after_job_) {
-        if (!IsWindowEnabled(ide_window_)) {
-            // 模态框自己也在处理消息，所以会走到这里。留在队列里，过一会儿再看，直到等待方放弃。
-            SetTimer(window_, kRetryTimer, kRetryInterval, nullptr);
-            break;
-        }
+    // 每次只做一个，剩下的重新排队，让用户的输入先处理。
+    if (!jobs_.empty() && !IsWindowEnabled(ide_window_)) {
+        // 模态框自己也在处理消息，所以会走到这里。留在队列里，过一会儿再看，直到等待方放弃。
+        SetTimer(window_, kRetryTimer, kRetryInterval, nullptr);
+    } else if (!jobs_.empty() && !after_job_) {
         const auto job = jobs_.front();
         jobs_.pop_front();
         job->state = Job::State::kRunning;
@@ -102,6 +108,9 @@ void MainThread::RunJobs(void* const* frame) {
         lock.lock();
         job->state = Job::State::kDone;
         changed_.notify_all();
+        if (!jobs_.empty()) {
+            Wake();
+        }
     }
     running_ = false;
     lock.unlock();

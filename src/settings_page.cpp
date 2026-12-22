@@ -181,6 +181,7 @@ void SettingsPage::CreateAbout() {
     };
     add_component(L"nlohmann/json", L"MIT");
     add_component(L"CivetWeb", L"MIT");
+    add_component(L"Microsoft Detours", L"MIT");
     open_logs_ = Add(kAbout, WC_BUTTONW, L"打开日志文件夹", WS_TABSTOP | BS_PUSHBUTTON);
 }
 

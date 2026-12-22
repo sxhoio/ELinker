@@ -6,7 +6,7 @@ ELinker 直接读写运行中的易语言 IDE，含未保存的修改。
 3. 改一个函数：edit_code_item（带 item_hash）。零散替换、插入新函数：edit_page。整页重写才用 write_page。新建、删除程序集和类：add_page、delete_page。
 4. 被拒绝时页面没改：带最新内容就在它上面改，没带就重读，不要用旧内容重试。说“用户正在编辑”时 5 秒后再试。
 5. 写入成功不代表语法对，改完用 compile 检查（只编译不运行）。
-6. 子程序、变量、数据类型、DLL 命令改名，别处不会自动改：用 search_code 找出来一起改，再编译确认（常量改名后也要搜旧名称）。
+6. edit_code_item 改了声明名称即改名，引用自动更新；只改名（含常量）用 rename_item。edit_page、write_page 不算改名。
 7. 修改不保存工程。常量用 write_constants，图片声音用 add_resource 等；“.程序集”行和支持库不能改。
 8. 命令名和参数不要编：支持库和模块用 search_commands 查，工程子程序用 search_code。
 

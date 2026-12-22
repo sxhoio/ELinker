@@ -5,8 +5,6 @@
 #include "ide/page_writer.h"
 #include "ide/workspace.h"
 
-#include <bcrypt.h>
-
 #include <algorithm>
 #include <climits>
 
@@ -68,18 +66,11 @@ std::string Compose(bool is_class, const std::string& name, std::string text) {
 std::string PageHash(std::string_view gbk) {
     std::string text = GbkToUtf8(gbk);
     std::erase(text, '\r');
-    unsigned char hash[32];
-    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(text.data()),
-                   static_cast<ULONG>(text.size()), hash, sizeof(hash)) != 0) {
+    try {
+        return checks::Sha256(text);
+    } catch (const std::exception&) {
         return {};
     }
-    std::string hex;
-    for (const unsigned char byte : hash) {
-        constexpr char kDigits[] = "0123456789abcdef";
-        hex += kDigits[byte >> 4];
-        hex += kDigits[byte & 15];
-    }
-    return hex;
 }
 
 // 新建或删除中途出了严重错误时，工程可能已经改了。照实说不确定，免得调用者以为没做成而直接重试。

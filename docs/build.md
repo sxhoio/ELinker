@@ -6,7 +6,7 @@
 - CMake 3.25 以上，在 PATH 中。
 - 易语言安装目录里的支持库 SDK（`sdk\cpp\elib`，需要其中的 `lib2.h`、`lang.h` 和 `PublicIDEFunctions.h`）。
 
-只支持 Win32 / x86，静态链接 CRT。第三方库的源码在 `third_party\`，版本和许可证见 `docs/dependencies.md`。
+只支持 Win32 / x86，C++ 运行库静态链接，UCRT 用系统自带的（见“体积”）。第三方库的源码在 `third_party\`，版本和许可证见 `docs/dependencies.md`。
 
 ### 官方 SDK 头文件
 
@@ -15,6 +15,16 @@ SDK 的声明只授权“用作开发易语言支持库”，没有说明能否�
 配置时通过 `-SdkDir` 参数或环境变量 `ELINKER_SDK_DIR` 指定路径。路径会记在构建目录的 CMake 缓存里，之后不用重复指定。
 
 `lib2.h` 有几处不合法的默认参数，C++20 编译器会报错。CMake 会去掉它们，把副本写到 `build\<配置>\sdk\include`，不改动安装目录里的原文件。代码里统一包含 `sdk\epl_sdk.h`。
+
+## 体积
+
+`ELinker.fne` 不能超过 1 MB。为此做了这几项，改 `CMakeLists.txt` 时不要丢掉：
+
+- UCRT 用系统自带的 `ucrtbase.dll`（链接时用 `ucrt.lib` 换掉 `libucrt.lib`），省约 190 KB。`vcruntime` 和 C++ 标准库仍然静态链接，用户不用装运行库。Windows 10 以上自带 UCRT；Windows 7 / 8.1 要装过系统更新 KB2999226。
+- `/GR-` 和 `_HAS_STATIC_RTTI=0`，省约 65 KB。所以代码里不能用 `typeid`、`dynamic_cast` 和 `std::function::target`。
+- 读写整个文件用 `app_data.h` 里的 `ReadFileBytes`、`WriteFileBytes`，不用 `<fstream>`。
+
+查什么占地方：链接时加 `/MAP`，看里面各段和各符号的大小。
 
 ## 编译和测试
 

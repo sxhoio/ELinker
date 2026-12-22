@@ -1,44 +1,23 @@
 #include "ide_info.h"
 
 #include <windows.h>
-#include <bcrypt.h>
-
+#include <cstdint>
 #include <stdexcept>
-#include <vector>
 
+#include "app_data.h"
+#include "ide/checks.h"
 #include "ide_title.h"
 
 namespace {
 
 constexpr char kSupportedIde[] = "368cbbd323d2c5bc00f0c072b116333f75339fc0742e238d3e5e6ff17abe1409";
 
-std::vector<unsigned char> ReadFileBytes(const std::wstring& path) {
-    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return {};
-    }
-    std::vector<unsigned char> data(GetFileSize(file, nullptr));
-    DWORD read = 0;
-    ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read, nullptr);
-    CloseHandle(file);
-    data.resize(read);
-    return data;
-}
-
 std::string Sha256(const std::wstring& path) {
-    std::vector<unsigned char> data = ReadFileBytes(path);
-    unsigned char hash[32];
-    if (data.empty() || BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, data.data(), static_cast<ULONG>(data.size()),
-                                   hash, sizeof(hash)) != 0) {
+    const std::string data = ReadFileBytes(path, SIZE_MAX);
+    if (data.empty()) {
         throw std::runtime_error("cannot hash the IDE executable");
     }
-    std::string text;
-    for (const unsigned char byte : hash) {
-        constexpr char kDigits[] = "0123456789abcdef";
-        text += kDigits[byte >> 4];
-        text += kDigits[byte & 15];
-    }
-    return text;
+    return checks::Sha256(data);
 }
 
 }  // namespace

@@ -18,6 +18,13 @@ set(CMAKE_CXX_FLAGS_RELEASE "/O1 /Gw /DNDEBUG")
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 add_link_options($<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 
+# 下面三项是为了减小体积，说明见 docs/build.md。必须对所有目标生效，所以放在第三方库之前。
+# 不用 RTTI：代码里没有 typeid 和 dynamic_cast，std::function 也不需要报告自己装的是什么类型。
+add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/GR->)
+add_compile_definitions(_HAS_STATIC_RTTI=0)
+# C 运行库里通用的部分（UCRT）用系统自带的 ucrtbase.dll，C++ 运行库仍然静态链接，不需要安装任何运行库。
+add_link_options("$<$<CONFIG:Release>:/NODEFAULTLIB:libucrt.lib;/DEFAULTLIB:ucrt.lib>")
+
 add_subdirectory(third_party)
 
 add_compile_options(/utf-8 /W4 /WX)
@@ -47,19 +54,23 @@ add_library(core STATIC
     src/ide/entries.cpp
     src/ide/gbk.cpp
     src/ide/guard.cpp
+    src/ide/modules.cpp
     src/ide/page_manager.cpp
     src/ide/page_writer.cpp
     src/ide/project.cpp
     src/ide/record_format.cpp
     src/ide/record_store.cpp
+    src/ide/rename.cpp
     src/ide/workspace.cpp
     src/ide/workspace_pages.cpp
     src/ide/workspace_records.cpp
+    src/ide/workspace_rename.cpp
     src/ide_info.cpp
     src/ide_title.cpp
     src/main_thread.cpp
     src/mcp.cpp
     src/mcp_service.cpp
+    src/module_tool.cpp
     src/page_tool.cpp
     src/quiet_trees.cpp
     src/record_tool.cpp
@@ -87,7 +98,7 @@ add_executable(core_test
 target_link_libraries(core_test PRIVATE core detours)
 add_test(NAME core COMMAND core_test)
 
-foreach(name code_text command_tool page_tool record_tool)
+foreach(name code_text command_tool module_tool page_tool record_tool)
     add_executable(${name}_test tests/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE core)
     add_test(NAME ${name} COMMAND ${name}_test)

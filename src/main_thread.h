@@ -55,6 +55,7 @@ private:
     };
 
     void Run(std::function<void()> work);
+    void Wake();  // 让主线程来取任务。要先拿到 mutex_
     void RunJobs(void* const* frame);
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 
@@ -68,4 +69,5 @@ private:
     std::condition_variable changed_;
     std::deque<std::shared_ptr<Job>> jobs_;
     bool stopped_ = false;
+    bool awake_ = false;  // 已经投了消息，主线程还没处理
 };

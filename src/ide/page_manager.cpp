@@ -8,6 +8,7 @@
 #include "ide/access.h"
 #include "ide/code_text.h"
 #include "ide/entries.h"
+#include "ide/page_writer.h"
 #include "text.h"
 
 namespace project {
@@ -175,6 +176,7 @@ AddResult AddPage(const NewPage& page) {
         if (!problem.empty()) {
             return;
         }
+        RestoreBlankLines(*package.get(), page.source);
 
         touched = true;
         const int undo_position = UndoPosition();

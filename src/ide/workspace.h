@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <mutex>
 #include <optional>
@@ -13,6 +14,7 @@
 
 #include "ide/project.h"
 #include "ide/records.h"
+#include "ide/rename.h"
 #include "main_thread.h"
 
 // 面向工具的读写接口：按名称找页、搜索、替换、整页写入、快照、写入前的工程备份。
@@ -25,6 +27,7 @@
 //   4. 改代码：ReadItem 得到一个声明和它的 hash → ReplaceItem 或 EditItem 带上这个 hash。
 //      只核对这个声明，同一页别处被用户改过不算冲突，也不会丢。EditPage 按内容查找替换，不用 hash。
 //      WritePage 和 RestorePage 覆盖整页，所以核对整页的 hash。
+//   5. 改名用 Rename，所有用到的地方一起变。ReplaceItem 和 EditItem 的内容里声明的名称变了，也当作改名处理。
 //   每次写入都先读最新的内容，在它上面改。读和写之间内容又变了，就在新内容上重新核对、重新计算，最多再试 3 次。
 //
 // 文本都是 UTF-8、以 \n 分行，不含 IDE 复制时加的“.版本”和“.支持库”行；行号从 1 数起。
@@ -41,7 +44,7 @@
 //
 // 写入的保证
 //   - 除了上面说的“没能恢复”，只要抛了错误，页面就和写入前完全一样。
-//   - 成功表示重读过，和要求的内容一致，只允许 IDE 重新排版：缩进、空行、声明行末尾的逗号。以返回的 hash 为准。
+//   - 成功表示重读过，和要求的内容一致，只允许 IDE 重新排版：缩进、分隔用的空行、声明行末尾的逗号。以返回的 hash 为准。
 //   - 只替换有变化的子程序，整个写入是一步撤销，不切换用户的界面。没有变化时不写，也不产生快照。
 //   - 程序集名称、基类、公开和备注（“.程序集”行）、支持库、常量、图片、声音不能改，会抛 Problem。
 //   - 每次打开工程后的第一次写入之前先备份工程，大工程约占用主线程 0.3 秒。备份不成功就不写。
@@ -119,12 +122,32 @@ public:
         std::vector<std::string> removed;
         std::vector<std::string> added;
     };
+    struct Renamed {
+        struct Page {
+            std::string name;
+            int count;  // 改了几处，包括声明自己
+        };
+        struct Mention {
+            std::string page;
+            int line;
+            std::string text;
+        };
+        std::string page;                // 改名后声明所在的页，改程序集的名称时和原来的不同
+        std::string item_hash;           // 改名后这个声明的 SHA-256
+        std::vector<Page> pages;
+        std::vector<Mention> mentions;   // 文本、注释和备注里还有旧名称的行，没有改，只给开头几处
+        int mentions_total = 0;
+        std::vector<std::string> unclear;  // 本来就有错、看不出指向谁的语句，没有改
+        std::vector<std::string> notes;    // 改名带来的影响，例如事件不再触发
+        std::string backup;
+    };
     struct WriteResult {
         std::string hash;         // 写入后整页的 SHA-256；dry_run 时是预计的内容
         std::string item_hash;    // 只有 ReplaceItem 和 EditItem 有：写入后这个声明的 SHA-256，它被删掉时为空
         std::vector<Hunk> hunks;  // 和写入前相比的差异。ReplaceItem 和 EditItem 的行号从声明的第一行数起
         std::string snapshot_id;  // 用它可以恢复到写入前；没有改动或 dry_run 时为空
         std::string backup;       // 这次写入前新做的工程备份的路径，没有新做时为空
+        std::optional<Renamed> renamed;  // 声明的名称变了，同时更新了别处的引用。这时没有 snapshot_id
     };
     // 一个声明，以及调用者以为它现在的内容。
     struct ItemRef {
@@ -146,10 +169,23 @@ public:
     WriteResult WritePage(const std::string& page, const std::string& base_hash, const std::string& text, bool dry_run);
     // snapshot_id 为空时恢复到最近一次写入之前。恢复本身也是一次写入，可以再恢复回来。
     WriteResult RestorePage(const std::string& page, const std::string& base_hash, const std::string& snapshot_id);
+    // 要改名的声明。member 不为空时，改它的参数、局部变量或成员。hash 不为空时先核对，和 ReadItem 返回的一样。
+    struct NameRef {
+        std::string page;
+        std::string name;
+        std::string member;
+        std::string hash;
+    };
+    // 改名，所有用到的地方一起变，是一步撤销。不能全部更新、重名、不合法或会改变别处的含义时抛错误，工程没有改动。
+    Renamed Rename(const NameRef& what, const std::string& new_name, bool dry_run);
     // 新建程序集或类；结果里只有 hash 和 backup。
     WriteResult AddPage(bool is_class, const std::string& name, const std::string& text);
     // 删除普通程序集或类；base_hash 是整页的 hash。结果里只有 backup。
     WriteResult DeletePage(const std::string& page, const std::string& base_hash);
+
+    // 别的模块要改工程时（例如导入模块）走这里：和上面的写入排队，检查能不能写、没备份过就先备份，再调用 work。
+    // work 在调用线程执行。返回这次新做的工程备份的路径，没有新做时为空。
+    std::string Modify(const std::function<void()>& work);
 
     // 常量、图片和声音，见 records.h。改动各是一步撤销，不打开页，不切换界面。
     // 名称不区分英文大小写。没有名称的常量行和模块带来的常量不会列出，也不会被改动。
@@ -187,10 +223,27 @@ private:
     void RequireIdle() const;
     // 由 change(页, 最新的整页内容) 核对并得出新内容，再写入。change 可能调用几次。
     // written 不为空时，得到写入后的整页内容；dry_run 时是预计的内容。
+    // 换掉一个声明时，它的名称或成员的名称变了。
+    struct ItemEdit {
+        int first_line = 0;  // 声明在原来那一页的行，含首尾
+        int last_line = 0;
+        std::string text;    // 新的内容
+        std::vector<project::NameChange> changes;
+    };
     template <class Change>
-    WriteResult Write(const std::string& page, bool dry_run, Change change, std::string* written = nullptr);
+    WriteResult Write(const std::string& page, bool dry_run, Change change, std::string* written = nullptr,
+                      const ItemEdit* item = nullptr);
     template <class Change>
     WriteResult WriteItem(const ItemRef& item, bool dry_run, Change change);
+    // 以下几个在 workspace_rename.cpp。
+    // 找出一个声明改了哪些名称。只有它自己用的（参数和局部变量）直接在 edit.text 里改好，其余的放进 edit.changes。
+    void FindRenames(const Target& page, const std::string& page_text, ItemEdit& edit);
+    struct PreparedRename;
+    PreparedRename PrepareRename(std::vector<project::NameChange> changes, bool dry_run, bool keep_dll_entry);
+    Renamed Summarize(const PreparedRename& prepared, const project::RenameOutcome& outcome, const Target& page);
+    // 改名，再写入声明的其他改动，合成一步撤销。读完以后工程又变了就返回 false，没有改动。
+    bool WriteRenamed(const Target& page, const std::string& old_raw, const ItemEdit& edit, bool dry_run, WriteResult& result,
+                      std::string& written);
     void CheckSession();
     std::string Backup();
     template <class Plan>

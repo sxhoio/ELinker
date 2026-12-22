@@ -1,12 +1,11 @@
 #include "ide/workspace.h"
 
-#include <bcrypt.h>
-
 #include <algorithm>
 #include <cstdint>
-#include <fstream>
 #include <system_error>
 
+#include "app_data.h"
+#include "ide/checks.h"
 #include "ide/code_text.h"
 #include "ide/gbk.h"
 #include "ide/page_writer.h"
@@ -26,21 +25,6 @@ constexpr int kRetries = 3;
 std::string WithoutReturns(std::string text) {
     std::erase(text, '\r');
     return text;
-}
-
-std::string Hash(std::string_view text) {
-    unsigned char hash[32];
-    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(const_cast<char*>(text.data())),
-                   static_cast<ULONG>(text.size()), hash, sizeof(hash)) != 0) {
-        throw Problem("计算 SHA-256 失败");
-    }
-    std::string hex;
-    for (const unsigned char byte : hash) {
-        constexpr char kDigits[] = "0123456789abcdef";
-        hex += kDigits[byte >> 4];
-        hex += kDigits[byte & 15];
-    }
-    return hex;
 }
 
 std::string Join(const std::vector<std::string_view>& lines, std::size_t first, std::size_t end) {
@@ -167,11 +151,11 @@ Workspace::PageText PartOfPage(const std::string& page, std::string_view text, i
     }
     const auto first = static_cast<std::size_t>(start_line) - 1;
     const std::size_t end = std::min(first + static_cast<std::size_t>(line_count), lines.size());
-    return {page, Join(lines, first, end), Hash(text), total, start_line};
+    return {page, Join(lines, first, end), checks::Sha256(text), total, start_line};
 }
 
 void CheckPageHash(const std::string& page, const std::string& text, const std::string& base_hash) {
-    if (Hash(text) != code_text::AsciiLower(base_hash)) {
+    if (checks::Sha256(text) != code_text::AsciiLower(base_hash)) {
         throw Workspace::Conflict("这一页的内容已经变了，没有修改。下面是最新的内容和 hash，请在它上面重新修改",
                                   PartOfPage(page, text, 1, kConflictLines), false);
     }
@@ -208,7 +192,7 @@ Workspace::PageText ItemText(std::string_view text, const std::string& page, con
     const auto lines = code_text::Lines(text);
     const std::string content =
         Join(lines, static_cast<std::size_t>(item.first_line) - 1, static_cast<std::size_t>(item.last_line));
-    return {page, content, Hash(content), static_cast<int>(lines.size()), item.first_line};
+    return {page, content, checks::Sha256(content), static_cast<int>(lines.size()), item.first_line};
 }
 
 // 按行修改，行号从 1 数起。
@@ -403,7 +387,8 @@ void Workspace::RequireIdle() const {
 }
 
 template <class Change>
-Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run, Change change, std::string* written) {
+Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run, Change change, std::string* written,
+                                        const ItemEdit* item) {
     const std::lock_guard lock(write_mutex_);
     WriteResult result;
     for (int attempt = 0;; ++attempt) {
@@ -413,6 +398,17 @@ Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run, C
         const std::string old_raw = ReadRaw(page);
         const std::string old_text = WithoutReturns(GbkToUtf8(old_raw));
         const std::string new_text = change(page, old_text);
+        if (item && !item->changes.empty()) {
+            if (WriteRenamed(page, old_raw, *item, dry_run, result, *written)) {
+                result.hash = checks::Sha256(*written);
+                result.hunks = Diff(old_text, *written);
+                return result;
+            }
+            if (attempt == kRetries) {
+                throw project::Error(project::Error::Reason::kBusy, "用户正在不停地修改工程，没有修改。请稍后再试");
+            }
+            continue;
+        }
 
         project::PageChange plan;
         if (const std::string problem = code_text::PlanChange(page.id.type, old_text, new_text, plan); !problem.empty()) {
@@ -420,7 +416,7 @@ Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run, C
         }
         if (dry_run || (plan.vars.empty() && plan.blocks.empty())) {
             const std::string& text = dry_run ? new_text : old_text;
-            result.hash = Hash(text);
+            result.hash = checks::Sha256(text);
             result.hunks = Diff(old_text, text);
             if (written) {
                 *written = text;
@@ -454,7 +450,7 @@ Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run, C
             throw Problem("IDE 没有按原样接受这次修改，已经恢复成原来的内容。整页的第 " + std::to_string(line) + " 行应为" +
                           LineAt(new_text, line) + "，IDE 得到的是" + LineAt(actual, actual_line));
         }
-        result.hash = Hash(actual);
+        result.hash = checks::Sha256(actual);
         result.hunks = Diff(old_text, actual);
         result.snapshot_id = std::to_string(next_snapshot_++);
         snapshots_.push_back({result.snapshot_id, page.id, old_raw});
@@ -477,7 +473,8 @@ template <class Change>
 Workspace::WriteResult Workspace::WriteItem(const ItemRef& ref, bool dry_run, Change change) {
     PageText before;
     std::string page_text;
-    WriteResult result = Write(ref.page, dry_run, [&](const Target&, const std::string& text) {
+    ItemEdit edit;
+    WriteResult result = Write(ref.page, dry_run, [&](const Target& page, const std::string& text) {
         const code_text::Item item = FindItem(text, ref.page, ref.name, ref.occurrence);
         before = ItemText(text, ref.page, item);
         if (before.hash != code_text::AsciiLower(ref.hash)) {
@@ -489,20 +486,35 @@ Workspace::WriteResult Workspace::WriteItem(const ItemRef& ref, bool dry_run, Ch
         if (!changed.empty() && !changed.ends_with('\n')) {
             changed += '\n';
         }
-        return Join(lines, 0, static_cast<std::size_t>(item.first_line) - 1) + changed +
-               Join(lines, static_cast<std::size_t>(item.last_line), lines.size());
-    }, &page_text);
+        edit = {item.first_line, item.last_line, std::move(changed), {}};
+        FindRenames(page, text, edit);
+        auto begin = static_cast<std::size_t>(item.first_line) - 1;
+        auto end = static_cast<std::size_t>(item.last_line);
+        if (edit.text.empty()) {
+            // 整个删掉时，后面的空行也一起去掉，否则会变成前一个子程序末尾的空行。
+            const auto blank = [&](std::size_t i) { return lines[i].find_first_not_of(' ') == std::string_view::npos; };
+            while (end < lines.size() && blank(end)) {
+                ++end;
+            }
+            if (end == lines.size() && begin > 0 && blank(begin - 1)) {
+                --begin;  // 删的是最后一个，和前一个之间的分隔也不要了
+            }
+        }
+        return Join(lines, 0, begin) + edit.text + Join(lines, end, lines.size());
+    }, &page_text, &edit);
 
     // 前面的内容没有动，所以改完的声明还从原来那一行开始。改名也没关系。
     std::string after;
+    // 删掉时，下一个声明会挪到这一行上，不能把它当成改完的结果。
     for (const code_text::Item& item : code_text::Items(page_text)) {
-        if (item.first_line == before.start_line) {
+        if (!edit.text.empty() && item.first_line == before.start_line) {
             after = ItemText(page_text, ref.page, item).text;
-            result.item_hash = Hash(after);
+            result.item_hash = checks::Sha256(after);
         }
     }
     // 只有在原处换成一个声明时，行号才能从它的第一行数起；换成几个或者删掉时，给出整页的差异。
-    if (const std::vector<Hunk> hunks = Diff(before.text, after); hunks.size() == result.hunks.size()) {
+    // 改名时同一页别处的引用也会变，那些在 renamed 里说明。
+    if (const std::vector<Hunk> hunks = Diff(before.text, after); result.renamed || hunks.size() == result.hunks.size()) {
         result.hunks = hunks;
     }
     return result;
@@ -543,6 +555,17 @@ Workspace::WriteResult Workspace::RestorePage(const std::string& page, const std
     });
 }
 
+std::string Workspace::Modify(const std::function<void()>& work) {
+    const std::lock_guard lock(write_mutex_);
+    RequireIdle();
+    CheckSession();
+    main_thread_.Call([] { return project::CheckWritable(), true; });  // 不能写入时不用做备份
+    std::string backup = Backup();
+    RequireIdle();
+    work();
+    return backup;
+}
+
 // ---------------------------------------------------------------- 工程备份
 
 // 换了工程，或者重新打开过，旧快照就不能再用，也要重新备份。
@@ -574,14 +597,12 @@ std::string Workspace::Backup() {
     const fs::path path = backup_folder_ / (std::wstring(stamp) + L" " + project_name + L".e");
     const fs::path partial = path.wstring() + L".tmp";
     {
-        std::ofstream file(partial, std::ios::binary);
-        file.write(image.bytes().data(), static_cast<std::streamsize>(image.bytes().size()));
-        file.close();
+        const bool written = WriteFileBytes(partial.wstring(), image.bytes());
         std::error_code error;
-        if (file) {
+        if (written) {
             fs::rename(partial, path, error);
         }
-        if (!file || error) {
+        if (!written || error) {
             fs::remove(partial, error);
             throw Problem("写入前要先备份工程，但备份没有写成功，所以没有修改。请检查磁盘空间：" +
                           ToUtf8(backup_folder_.wstring()));

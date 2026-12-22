@@ -24,5 +24,11 @@ int main() {
     // 换过的写法和原来的算同一段代码，也能认出是屏蔽的语句。
     CHECK(code_text::SameCode(".判断开始断 (甲)", show(".判断开始断 (甲)")));
     CHECK(code_text::Unmask(show(".判断开始断 (甲)")) == ".判断开始 (甲)");
+    // 子程序里的空行是内容，分隔用的和 IDE 一定要有的不算。更多用例在 offline_test.cpp。
+    const std::string sub = ".子程序 甲\n\n乙\n";
+    CHECK(!code_text::SameCode(sub, sub + "\n"));
+    CHECK(!code_text::SameCode(sub, ".子程序 甲\n\n\n乙\n"));
+    CHECK(code_text::SameCode(sub, ".子程序 甲\n乙\n"));
+    CHECK(code_text::SameCode(sub + ".如果真 (丙)\n.如果真结束\n", sub + ".如果真 (丙)\n.如果真结束\n\n"));
     return Failures();
 }

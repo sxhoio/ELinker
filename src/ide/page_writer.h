@@ -1,14 +1,43 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ide/project.h"
 
-// 修改 IDE 里的一页，等同于用户选中几个声明块、删掉、再粘贴新的，但不经过剪贴板，也不切换界面。
-// 只替换有变化的声明块，其他子程序的编号、断点和其他页对它们的引用都不受影响。
+namespace entries {
+struct Buffer;
+struct Package;
+}
+
+// 修改 IDE 里的一页，不经过剪贴板，也不切换界面。只动有变化的地方：
+//   只改了语句的子程序，在原处换掉那几条语句，子程序和变量的编号不变；
+//   名称、参数或局部变量有变化的子程序，等同于用户选中它、删掉、再粘贴新的，没改的语句沿用原来的数据；
+//   其他子程序、断点和别处对它们的引用都不受影响。
 //工具层不要直接用它，用 workspace.h。
 namespace project {
+
+// 要写入的子程序里的一行语句。
+struct CodeLine {
+    int source_sub = -1;   // 和去掉的第几个子程序
+    int source_line = -1;  // 的第几行语句相同，可以沿用它的数据。都从 0 数，-1 表示是新写的
+    bool blank = false;
+    bool masked = false;   // 被屏蔽的流程语句
+};
+
+// 要写入的一个子程序。
+struct SubChange {
+    int old = -1;            // 由去掉的第几个改来，-1 表示是新加的
+    int old_lines = 0;       // 原来有几行语句
+    bool in_place = false;   // 声明、参数和局部变量都没有变，只要换语句
+    bool unchanged = false;  // 完全没有变，只是夹在有变化的子程序中间
+    std::vector<CodeLine> lines;
+    std::size_t text_begin = 0;  // 在 BlockChange::text 里的位置
+    std::size_t text_size = 0;
+};
 
 // 一处替换：从第 first 个（从 0 数）开始去掉 removed 个声明，换成 text 里的 added 个。
 struct BlockChange {
@@ -19,6 +48,8 @@ struct BlockChange {
     // IDE 的解析器不认被屏蔽的流程语句，所以 text 里写成没屏蔽的，写入后再屏蔽。
     // 这里是它们在 text 的全部流程语句里排第几，从 0 数起。
     std::vector<int> masked;
+    std::vector<SubChange> subs;                  // 代码页：text 里的每个子程序
+    std::vector<std::pair<int, int>> by_address;  // 数据类型：第几个类型的第几个成员是“传址”，IDE 的解析器会丢掉它
     bool empty() const { return removed == 0 && added == 0; }
 };
 
@@ -41,5 +72,24 @@ struct WriteResult {
 // 整个修改是一步撤销，提交后工程变为“已修改”。没打开的页不会被打开，打开着的页保持光标和滚动位置。
 // 用户正在里面打字的声明不能换，抛 kBusy；同一页的其他声明可以。他停下几秒没有新动作，就不再算在打字。
 WriteResult WritePage(PageId id, const std::string& expected, const PageChange& change, const std::string& wanted);
+
+// IDE 的解析器会丢掉子程序开头和结尾的空行。按 source（解析前的文本，GBK）给文本包 package 里的子程序补上。
+// 要在并入工程之前、在 guard::Run 里调用。
+void RestoreBlankLines(entries::Package& package, const std::string& source);
+
+// 以下几个给同样要修改工程的模块用，都要在 guard::Run 里调用。
+
+// ELinker 的每一步撤销里都有这样一条没有内容的记录，用来和用户自己改的区分开。
+inline constexpr std::uint16_t kOwnMark = 0x7E17;
+// 开始一步撤销并留下记号。view 是编辑器的视图状态，可以为空。
+void BeginOwnStep(entries::Buffer* view);
+// 撤销到 position，并去掉留下的“重做”。
+void UndoTo(int position);
+// 用户正在里面打字的编辑器，没有时为空。
+void* TypingEditor();
+// ELinker 刚改了别处。用户没有新动作，不要因此当成他停下了。
+void KeepTyping(void* editor);
+// 编辑器里的一行，和读取时的写法相同，不带行首行尾的空格。
+std::string RowText(void* editor, int row);
 
 }  // namespace project

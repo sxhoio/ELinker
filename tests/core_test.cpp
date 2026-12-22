@@ -1,15 +1,18 @@
-// 不依赖 IDE 的部分：标题解析、主线程派发、端口选择。协议和 HTTP 在另外两个文件里。
+// 不依赖 IDE 的部分：标题解析、设置和日志、主线程派发、端口选择。协议和 HTTP 在另外两个文件里。
 #include "http_client.h"
 
+#include <algorithm>
 #include <atomic>
 #include <set>
 #include <thread>
 
+#include "app_data.h"
 #include "check.h"
 #include "background.h"
 #include "ide_title.h"
 #include "main_thread.h"
 #include "mcp_service.h"
+#include "text.h"
 
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
@@ -46,6 +49,57 @@ void TestTitle() {
     CHECK(parse(L"易语言-加密狗版 - Windows窗口程序 - [起始页]") == L"-");
     CHECK(parse(LR"(易语言 - D:\已删除.e [无编译条件] - Windows窗口程序)") == L"-");
     CHECK(parse(L"") == L"-");
+}
+
+// 设置的读写、日志的内容和大小限制。用户名是中文时 %LOCALAPPDATA% 里就有中文。
+void TestAppData(const std::filesystem::path& root) {
+    const std::filesystem::path local = root / L"中文 目录";
+    std::filesystem::create_directories(local);
+    SetEnvironmentVariableW(L"LOCALAPPDATA", local.c_str());
+    const std::wstring config = (local / L"ELinker" / L"config.json").wstring();
+
+    CHECK(LoadConfig().allow_connections);  // 没有文件时用默认值
+    SaveConfig({false});
+    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":false})");
+    CHECK(!LoadConfig().allow_connections);
+    SaveConfig({true});  // 覆盖，不留下旧内容
+    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":true})");
+    for (const char* bad : {"", "{", "[false]", R"({"allow_connections":"false"})", R"({"allow_connections":0})"}) {
+        CHECK(WriteFileBytes(config, bad) && LoadConfig().allow_connections);
+    }
+
+    // 读写整个文件：任意字节、超过一次读取的大小、追加、限制长度、打不开。
+    const std::wstring file = (local / L"数据.bin").wstring();
+    std::string bytes;
+    for (int i = 0; i < 10000; ++i) bytes += static_cast<char>(i % 256);
+    CHECK(WriteFileBytes(file, bytes) && ReadFileBytes(file, 1 << 20) == bytes);
+    CHECK(ReadFileBytes(file, 8) == bytes.substr(0, 8) && ReadFileBytes(file, 5000) == bytes.substr(0, 5000));
+    CHECK(WriteFileBytes(file, "tail", true) && ReadFileBytes(file, 1 << 20) == bytes + "tail");
+    CHECK(WriteFileBytes(file, "") && ReadFileBytes(file, 8).empty());
+    CHECK(ReadFileBytes((local / L"没有.bin").wstring(), 8).empty());
+    CHECK(!WriteFileBytes((local / L"没有" / L"a.bin").wstring(), "a"));
+
+    // 日志：一条一行，控制字符换成空格，过长的截到 1000 个字符。
+    const std::wstring log = LogFolder() + L"\\ELinker.log";
+    const std::wstring old_log = LogFolder() + L"\\ELinker.old.log";
+    DeleteFileW(log.c_str());
+    Log(L"中文\r\n伪造\t行");
+    Log(std::wstring(5000, L'长'));
+    const std::string text = ReadFileBytes(log, 1 << 20);
+    const std::string process = " [" + std::to_string(GetCurrentProcessId()) + "] ";
+    const size_t first_end = text.find("\r\n");
+    CHECK(std::ranges::count(text, '\n') == 2 && text.ends_with("\r\n"));
+    CHECK(text.substr(0, first_end).ends_with(process + ToUtf8(L"中文  伪造 行")));
+    CHECK(text.substr(first_end + 2).find(process + ToUtf8(std::wstring(1000, L'长')) + "\r\n") == 23);
+
+    // 超过 1 MiB 就换一个文件，旧的只留一份。
+    CHECK(WriteFileBytes(log, std::string(1024 * 1024 + 1, 'a')));
+    CHECK(WriteFileBytes(old_log, "older"));
+    Log(L"换文件");
+    CHECK(ReadFileBytes(old_log, 4 << 20).size() == 1024 * 1024 + 1);
+    CHECK(ReadFileBytes(log, 4096).ends_with(ToUtf8(L"换文件") + "\r\n") && ReadFileBytes(log, 4096).size() < 100);
+
+    SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str());
 }
 
 struct Outcome {
@@ -139,6 +193,51 @@ void TestMainThread(HWND window) {
     Pump([&] { return done.load(); });
     thrower.join();
     CHECK(caught == "boom");
+
+    // 大量排队：我们的消息最多一条，每次只做一个任务，中间先处理别的消息；任务按排队的先后全部做完。
+    {
+        constexpr int kJobs = 50;
+        std::vector<int> order;
+        std::vector<std::thread> workers;
+        std::atomic<int> entered = 0, returned = 0;
+        MainThread busy(window, 10s);
+        for (int i = 0; i < kJobs; ++i) {
+            workers.emplace_back([&, i] {
+                ++entered;
+                busy.Call([&, i] { order.push_back(i); return 0; });
+                ++returned;
+            });
+            while (entered <= i) Sleep(1);
+            Sleep(10);  // 让它们依次排进去，主线程这时不处理消息
+        }
+        CHECK(order.empty());
+        int most = 0;      // 队列里我们的消息最多有几条
+        int batch = 0;     // 处理一条消息做了几个任务，最多的一次
+        int waited = 0;    // 用户的消息排在几个任务后面
+        constexpr UINT kInput = WM_APP + 100;
+        PostThreadMessageW(GetCurrentThreadId(), kInput, 0, 0);
+        const auto deadline = Clock::now() + 10s;
+        while (returned < kJobs && Clock::now() < deadline) {
+            std::vector<MSG> queue;
+            MSG message;
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) queue.push_back(message);
+            most = std::max(most, static_cast<int>(std::ranges::count(queue, WM_APP + 0u, &MSG::message)));
+            for (const MSG& each : queue) {
+                const std::size_t before = order.size();
+                if (each.message == kInput) {
+                    waited = static_cast<int>(before);
+                } else {
+                    DispatchMessageW(&each);
+                }
+                batch = std::max(batch, static_cast<int>(order.size() - before));
+            }
+        }
+        for (std::thread& each : workers) each.join();
+        CHECK(most == 1);
+        CHECK(batch == 1);
+        CHECK(waited <= 1);
+        CHECK(order.size() == kJobs && std::ranges::is_sorted(order));
+    }
 
     // 停止时，等待中的调用立即返回，不需要主线程处理消息。
     Outcome waiting;
@@ -250,6 +349,7 @@ int main() {
     const WinsockScope winsock;
     const HWND window = CreateWindowW(L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     TestTitle();
+    TestAppData(data.path);
     TestMcp();
     TestMainThread(window);
     TestBackground();

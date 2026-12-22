@@ -1,5 +1,6 @@
 #include "ide/project.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -267,6 +268,25 @@ int CountRows(PageId id) {
     return rows;
 }
 
+namespace {
+
+// 窗口设计器没有正常关掉（只销毁了里面的视图窗口）时，IDE 的属性表仍然指着它，已经是失效指针，
+// 下次刷新全部页时会用到，运气不好就出错。用户点关闭按钮时 IDE 会自己清空，这里是以防万一。
+// 指着的设计器不在打开的页里，就清空属性表。
+void DropClosedDesigner() {
+    constexpr std::size_t kPropertyPane = 0x594;     // 主框架里的属性表窗口对象
+    constexpr std::size_t kCurrentDesigner = 0x8A8;  // 主框架里，属性表正在显示哪个设计器
+    char* const frame = At<char*>(kMainFrame);
+    void* const shown = Field<void*>(frame, kCurrentDesigner);
+    void* const* const editors = At<void* const*>(0x675B34);
+    const int count = At<int>(0x675B38);
+    if (shown && std::find(editors, editors + count, shown) == editors + count) {
+        entries::RefreshPropertyPane(frame + kPropertyPane, nullptr, 0);
+    }
+}
+
+}  // namespace
+
 void CheckWritable() {
     CheckAccess();
     if (Field<int>(kProject, kDebugState) != 0) {
@@ -275,6 +295,7 @@ void CheckWritable() {
     if (Field<int>(kProject, kReadOnly) == 1) {
         throw Error(Reason::kReadOnly, "工程处于只读状态，请让用户在 IDE 里取消只读后再修改");
     }
+    Protect("清理属性表", DropClosedDesigner);
 }
 
 State GetState() {

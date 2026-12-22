@@ -7,7 +7,7 @@
 #include "ide/page_writer.h"
 
 // 对页文本的纯文字处理，不接触 IDE，可以在任意线程使用。
-// 除了 SameCode 和 Unmask，文本都是 UTF-8、以 \n 分行；行号从 1 数起。
+// 除了注明两种编码都可以的，文本都是 UTF-8、以 \n 分行；行号从 1 数起。
 namespace code_text {
 
 // 一个声明：子程序、程序集、程序集变量、数据类型、DLL 命令、全局变量、常量、图片或声音。
@@ -28,8 +28,14 @@ bool MatchWildcard(std::string_view pattern, std::string_view name);
 // 英文字母转成小写，其他字符不变，长度也不变。
 std::string AsciiLower(std::string_view text);
 
-// 两段代码是不是同一回事。行首行尾的空格、空行、声明行里逗号旁的空格由 IDE 重新排版，不算差异；
+// 两段代码是不是同一回事。行首行尾的空格、声明行里逗号旁的空格由 IDE 重新排版，不算差异；
 // 屏蔽的“判断开始”IDE 会输出成“.判断开始断 (…)”，和“.' 判断开始 (…)”也算相同。
+// 子程序的语句里，空行也是内容，多一行少一行都算差异。只有这些空行不算：
+//   1. 变量和语句之间、子程序和子程序之间各一个，这是分隔，写不写都行；
+//   2. 声明、参数、变量、数据类型成员之间的，IDE 输出文本时没有这些空行；
+//   3. IDE 规定必须有的：没有语句的子程序里，“如果”和“否则”、“否则”和“如果结束”、“判断”和下一个分支、
+//      “默认”和“判断结束”之间，“如果结束”“如果真结束”“判断结束”后面直接是外层的下一个分支、结束或子程序结尾时。
+//      少写了 IDE 会补上。
 // 对 UTF-8 和 GBK 都适用，换行是 \n 或 \r\n 都行。
 bool SameCode(std::string_view a, std::string_view b);
 // 第一处不同在两段代码里的行号，用来说明差异。没有对应的行时是 0。
@@ -38,6 +44,14 @@ struct Difference {
     int line_b = 0;
 };
 Difference FirstDifference(std::string_view a, std::string_view b);
+
+// 一行语句，去掉了换行符、缩进和行尾空格，空行是空串。line 是它在整段文本里的行号。
+struct BodyLine {
+    std::string text;
+    int line = 0;
+};
+// 每个子程序的语句行，不含分隔用的空行。complete 为真时补上 IDE 规定必须有的空行。
+std::vector<std::vector<BodyLine>> Bodies(std::string_view text, bool complete);
 
 // IDE 把屏蔽的“判断开始”输出成“.判断开始断 (…)”，换成正常的“.' 判断开始 (…)”。只换缩进后以它开头的行，
 // 也就是语句行；注释和文本常量里的同样文字不动。行数、缩进和换行符不变。UTF-8 和 GBK 都可以。

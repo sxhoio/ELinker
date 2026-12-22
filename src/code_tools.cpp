@@ -8,6 +8,7 @@
 #include "app_data.h"
 #include "ide.h"
 #include "ide/workspace.h"
+#include "module_tool.h"
 #include "page_tool.h"
 #include "record_tool.h"
 #include "tool_support.h"
@@ -52,8 +53,32 @@ std::string JoinLines(const std::vector<std::string>& lines) {
     return text;
 }
 
+// 改名的结果。没有的项不写。
+json RenamedJson(const Workspace::Renamed& renamed) {
+    json pages = json::array();
+    int total = 0;
+    for (const Workspace::Renamed::Page& page : renamed.pages) {
+        pages.push_back({{"page", page.name}, {"count", page.count}});
+        total += page.count;
+    }
+    json result = {{"pages", std::move(pages)}, {"total", total}};
+    for (const Workspace::Renamed::Mention& mention : renamed.mentions) {
+        result["mentions"].push_back({{"page", mention.page}, {"line", mention.line}, {"text", mention.text}});
+    }
+    if (renamed.mentions_total > 0) {
+        result["mentions_total"] = renamed.mentions_total;
+    }
+    if (!renamed.unclear.empty()) {
+        result["unclear"] = renamed.unclear;
+    }
+    if (!renamed.notes.empty()) {
+        result["notes"] = renamed.notes;
+    }
+    return result;
+}
+
 json Written(const std::string& page, const Workspace::WriteResult& written, bool dry_run) {
-    return {{"page", page},
+    json result = {{"page", page},
             {"dry_run", dry_run},
             {"changed", !written.hunks.empty()},
             {"hash", written.hash},
@@ -61,6 +86,14 @@ json Written(const std::string& page, const Workspace::WriteResult& written, boo
             {"diff", DiffText(written.hunks)},
             {"snapshot_id", OrNull(written.snapshot_id)},
             {"backup", OrNull(written.backup)}};
+    if (written.renamed) {
+        result["renamed"] = RenamedJson(*written.renamed);
+        result["page"] = written.renamed->page;
+        if (dry_run) {
+            result["hash"] = nullptr;  // 同一页别处的引用也会变，预计不了
+        }
+    }
+    return result;
 }
 
 json ListPages(Workspace& workspace, const json& arguments) {
@@ -159,6 +192,21 @@ json EditCodeItem(Workspace& workspace, const json& arguments) {
         edits.push_back({edit.at("start"), edit.at("end"), edit.at("text")});
     }
     return Written(item.page, workspace.EditItem(item, edits, dry_run), dry_run);
+}
+
+json RenameItem(Workspace& workspace, const json& arguments) {
+    const std::string new_name = arguments.at("new_name");
+    const bool dry_run = arguments.value("dry_run", false);
+    const Workspace::Renamed renamed = workspace.Rename(
+        {arguments.at("page"), arguments.at("name"), arguments.value("member", ""), arguments.value("item_hash", "")}, new_name,
+        dry_run);
+    json result = RenamedJson(renamed);
+    result["page"] = renamed.page;
+    result["name"] = arguments.contains("member") ? arguments["name"] : json(new_name);
+    result["dry_run"] = dry_run;
+    result["item_hash"] = OrNull(renamed.item_hash);
+    result["backup"] = OrNull(renamed.backup);
+    return result;
 }
 
 json EditPage(Workspace& workspace, const json& arguments) {
@@ -272,8 +320,9 @@ std::vector<Tool> MakeCodeTools(MainThread& main_thread) {
          "用 text 整个替换，或者用 lines 按行替换、插入、删除。只核对这个声明有没有变，同一页别处被用户改过不受影响，也不会丢。"
          "对不上时不会修改，错误里直接带有最新的内容和 item_hash。写入后会重新读取核对，IDE 没有按原样接受时自动恢复原文并报错。"
          "返回新的 item_hash（删掉时为 null）和差异 diff，行号从声明的第一行数起；snapshot_id 可以交给 restore_page 恢复整页。"
-         "改名不会更新别处的引用，要用 search_code 找出来一起改。"
-         "只修改 IDE 里的内容，不保存工程文件，用户可以撤销。IDE 会重新排版，写入后子程序末尾的空行数量可能变化，这不算失败。",
+         "内容里声明的名称变了就当作改名，整个工程里用到它的地方一起更新，和这次修改合成一步撤销，不用再自己改别处；"
+         "这时结果里有 renamed，说明见 rename_item。"
+         "只修改 IDE 里的内容，不保存工程文件，用户可以撤销。IDE 会重新排版缩进等，空行按你给的内容保留。",
          on_workspace(EditCodeItem, true),
          Object({{"page", page},
                  {"name", name},
@@ -288,10 +337,26 @@ std::vector<Tool> MakeCodeTools(MainThread& main_thread) {
                  {"dry_run", dry_run}},
                 {"page", "name", "item_hash"}),
          kWrites},
+        {"rename_item", "改名",
+         "给子程序、类方法、程序集变量、全局变量、数据类型、DLL 命令、常量、程序集或类改名，所有用到的地方一起变，不用自己找。"
+         "给了 member 时改的是它里面的参数、局部变量或成员。只改真正指向它的名称，文本、注释和别处的同名变量不动。"
+         "整个改名是一步撤销；重名、不合法或会改变别处含义时拒绝，工程没有改动。"
+         "返回改了哪些页、各几处（pages、total，含声明自己）；mentions 是文本和注释里还有旧名称的行，由你决定改不改；"
+         "unclear 是本来就有错、看不出指向谁的语句，没有改；notes 是改名带来的影响，例如事件不再触发，要告诉用户。"
+         "只是改名时用它，同时要改内容时直接用 edit_code_item。",
+         on_workspace(RenameItem, true),
+         Object({{"page", page},
+                 {"name", Text("现在的名称。给程序集或类改名时就是页面名称")},
+                 {"new_name", Text("新名称。以汉字、字母或下划线开头，只能有汉字、字母、数字和下划线")},
+                 {"member", Text("要改名的参数、局部变量或数据类型成员。省略时给 name 自己改名")},
+                 {"item_hash", Text("可选，read_code_item 返回的 item_hash。给了就先核对；页面里有同名的声明时必须给")},
+                 {"dry_run", Flag("为 true 时只检查并返回会改几处，不写入。默认 false")}},
+                {"page", "name", "new_name"}),
+         kWrites},
         {"edit_page", "查找替换",
          "在一页的最新内容里查找替换，适合改几处零散的地方，不需要 hash。edits 按顺序执行，后一组看到的是前一组改过的内容；"
          "old_text 默认必须恰好出现一次，任何一组不符合就全部不执行。核对、恢复和返回的内容同 edit_code_item，"
-         "diff 的行号是整页的。改名不会更新别处的引用，要自己找出来改；写入后子程序末尾的空行数量可能变化。"
+         "diff 的行号是整页的。它不会更新别处的引用，改名用 rename_item。"
          "常量用 write_constants 改，图片和声音用 add_resource；窗口界面不能修改。",
          on_workspace(EditPage, true),
          Object({{"page", page},
@@ -306,14 +371,14 @@ std::vector<Tool> MakeCodeTools(MainThread& main_thread) {
         {"write_page", "写入整页",
          "用新的内容替换整页，会覆盖整页，所以要核对整页的 hash。只在大范围重写时用，平时用 edit_code_item 和 edit_page。"
          "text 要包含完整的一页，格式和 read_page 返回的一致；程序集和类的“.程序集”那一行不能改。"
-         "对不上时错误里带有最新的内容。改名不会更新别处的引用；写入后子程序末尾的空行数量可能变化。其他同 edit_page。",
+         "对不上时错误里带有最新的内容。它不会更新别处的引用，改名用 rename_item。其他同 edit_page。",
          on_workspace(WritePage, true),
          Object({{"page", page}, {"base_hash", base_hash}, {"text", Text("整页的新内容")}, {"dry_run", dry_run}},
                 {"page", "base_hash", "text"}),
          kWrites},
         {"restore_page", "恢复页面",
          "把一页恢复到 ELinker 某次写入之前的内容。恢复本身也是一次写入，还可以再恢复回来。"
-         "快照只保存在内存里，重新打开工程后就没有了。",
+         "快照只保存在内存里，重新打开工程后就没有了。恢复到改名之前时，别处的引用不会跟着改回。",
          on_workspace(RestorePage, true),
          Object({{"page", page},
                  {"base_hash", base_hash},
@@ -323,5 +388,6 @@ std::vector<Tool> MakeCodeTools(MainThread& main_thread) {
     };
     std::ranges::move(MakePageTools(main_thread, workspace), std::back_inserter(tools));
     std::ranges::move(MakeRecordTools(main_thread, workspace), std::back_inserter(tools));
+    std::ranges::move(MakeModuleTools(main_thread, workspace), std::back_inserter(tools));
     return tools;
 }

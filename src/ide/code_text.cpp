@@ -1,7 +1,12 @@
 #include "ide/code_text.h"
 
 #include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <functional>
+#include <iterator>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 
 #include "ide/gbk.h"
@@ -70,34 +75,164 @@ std::string Normalize(std::string_view line) {
     return result;
 }
 
-// 依次给出不是空行的行。
-class CodeLines {
-public:
-    explicit CodeLines(std::string_view text) : lines_(Lines(text)) { Next(); }
-    void Next() {
-        do {
-            ++index_;
-            current_ = done() ? std::string() : Normalize(lines_[index_ - 1]);
-        } while (!done() && current_.empty());
-    }
-    bool done() const { return index_ > lines_.size(); }
-    const std::string& current() const { return current_; }
-    int line() const { return done() ? 0 : static_cast<int>(index_); }
+// ---------------------------------------------------------------- 子程序的语句行
 
-private:
-    const std::vector<std::string_view> lines_;
-    std::size_t index_ = 0;
-    std::string current_;
+// 会影响空行的几种行。被屏蔽的和没屏蔽的一样。
+enum class Word { kOther, kSub, kVar, kIf, kElse, kEndIf, kEndIfTrue, kSwitch, kCase, kDefault, kEndSwitch, kEndLoop };
+
+Word WordOf(std::string_view line) {
+    struct Keyword {
+        std::string utf8;
+        std::string gbk;
+        Word word;
+    };
+    static const std::vector<Keyword> kKeywords = [] {
+        std::vector<Keyword> keywords;
+        for (const auto& [text, word] : std::initializer_list<std::pair<const wchar_t*, Word>>{
+                 {L".子程序", Word::kSub},           {L".参数", Word::kVar},             {L".局部变量", Word::kVar},
+                 {L".如果", Word::kIf},              {L".否则", Word::kElse},            {L".如果结束", Word::kEndIf},
+                 {L".如果真结束", Word::kEndIfTrue}, {L".判断开始", Word::kSwitch},      {L".判断", Word::kCase},
+                 {L".默认", Word::kDefault},         {L".判断结束", Word::kEndSwitch},   {L".判断循环尾", Word::kEndLoop},
+                 {L".循环判断尾", Word::kEndLoop},   {L".计次循环尾", Word::kEndLoop},   {L".变量循环尾", Word::kEndLoop}}) {
+            keywords.push_back({ToUtf8(text), ToGbk(text), word});
+        }
+        return keywords;
+    }();
+    if (!line.starts_with('.')) {
+        return Word::kOther;
+    }
+    const std::string unmasked = Unmask(line);
+    const std::string_view plain = unmasked.empty() ? line : std::string_view(unmasked);
+    for (const Keyword& keyword : kKeywords) {
+        for (const std::string& name : {std::cref(keyword.utf8), std::cref(keyword.gbk)}) {
+            if (plain.starts_with(name) &&
+                (plain.size() == name.size() || plain[name.size()] == ' ' || plain[name.size()] == '(')) {
+                return keyword.word;
+            }
+        }
+    }
+    return Word::kOther;
+}
+
+// 一个子程序的行，换行符和缩进已经去掉。
+struct Sub {
+    std::vector<BodyLine> head;  // 声明、参数和局部变量
+    std::vector<BodyLine> body;  // 语句，空行也是一行
 };
+
+// 整页的行。没有子程序的页，全部在 before 里。
+struct Page {
+    std::vector<BodyLine> before;  // 第一个子程序之前的，不含空行
+    std::vector<Sub> subs;
+};
+
+// 从“.子程序”那一行开始的全部行分成两部分。IDE 在变量和语句之间、子程序和子程序之间各输出一个空行，
+// 这两个只是分隔；其余的空行都是语句。last 表示后面没有别的子程序了，这时没有末尾的分隔。
+Sub SplitSub(std::vector<BodyLine> lines, bool last) {
+    if (!last && lines.size() > 1 && lines.back().text.empty()) {
+        lines.pop_back();
+    }
+    std::size_t end = 1;
+    for (std::size_t i = 1; i < lines.size() && (lines[i].text.empty() || WordOf(lines[i].text) == Word::kVar); ++i) {
+        if (!lines[i].text.empty()) {
+            end = i + 1;
+        }
+    }
+    Sub sub;
+    for (std::size_t i = 0; i < end; ++i) {
+        if (!lines[i].text.empty()) {  // 变量之间的空行 IDE 不会输出，不算内容
+            sub.head.push_back(std::move(lines[i]));
+        }
+    }
+    if (end < lines.size() && lines[end].text.empty()) {
+        ++end;
+    }
+    sub.body.assign(std::make_move_iterator(lines.begin() + static_cast<std::ptrdiff_t>(end)),
+                    std::make_move_iterator(lines.end()));
+    return sub;
+}
+
+Page ParsePage(std::string_view text) {
+    Page page;
+    std::vector<BodyLine> sub;
+    int number = 0;
+    for (const std::string_view line : Lines(text)) {
+        BodyLine current{Normalize(line), ++number};
+        if (WordOf(current.text) == Word::kSub) {
+            if (!sub.empty()) {
+                page.subs.push_back(SplitSub(std::move(sub), false));
+            }
+            sub = {std::move(current)};
+        } else if (!sub.empty()) {
+            sub.push_back(std::move(current));
+        } else if (!current.text.empty()) {
+            page.before.push_back(std::move(current));
+        }
+    }
+    if (!sub.empty()) {
+        page.subs.push_back(SplitSub(std::move(sub), true));
+    }
+    return page;
+}
+
+// IDE 是不是一定要在这两行之间有一条语句，哪怕是空行。next 为空表示后面没有了。
+// 依据是解析器 0x4D78F0 的末尾一段。
+bool NeedsBlank(const std::string* previous, const std::string* next) {
+    if (!previous) {
+        return !next;  // 一条语句都没有的子程序
+    }
+    const Word after = next ? WordOf(*next) : Word::kOther;
+    switch (WordOf(*previous)) {
+        case Word::kIf: return after == Word::kElse;
+        case Word::kElse: return after == Word::kEndIf;
+        case Word::kSwitch:
+        case Word::kCase: return after == Word::kCase || after == Word::kDefault;
+        case Word::kDefault: return after == Word::kEndSwitch;
+        case Word::kEndIf:
+        case Word::kEndIfTrue:
+        case Word::kEndSwitch:
+            return !next || after == Word::kElse || after == Word::kEndIf || after == Word::kEndIfTrue ||
+                   after == Word::kCase || after == Word::kDefault || after == Word::kEndSwitch || after == Word::kEndLoop;
+        default: return false;
+    }
+}
+
+// 子程序的语句行，补上 IDE 一定要有的空行。
+std::vector<BodyLine> CompleteBody(const Sub& sub) {
+    const std::vector<BodyLine>& body = sub.body;
+    std::vector<BodyLine> result;
+    for (std::size_t i = 0; i <= body.size(); ++i) {
+        if (NeedsBlank(i > 0 ? &body[i - 1].text : nullptr, i < body.size() ? &body[i].text : nullptr)) {
+            result.push_back({{}, i > 0 ? body[i - 1].line : sub.head.back().line});
+        }
+        if (i < body.size()) {
+            result.push_back(body[i]);
+        }
+    }
+    return result;
+}
+
+// 整页要比较的行，依次排开。
+std::vector<BodyLine> Flatten(Page page) {
+    std::vector<BodyLine> lines = std::move(page.before);
+    for (Sub& sub : page.subs) {
+        std::vector<BodyLine> body = CompleteBody(sub);
+        std::ranges::move(sub.head, std::back_inserter(lines));
+        std::ranges::move(body, std::back_inserter(lines));
+    }
+    return lines;
+}
 
 // ---------------------------------------------------------------- 切分声明块
 
 struct Block {
-    std::vector<std::string_view> lines;  // 不含用来分隔下一个声明的那个空行
+    std::vector<std::string_view> lines;  // 子程序包括它和下一个子程序之间的空行
     int first_line = 0;
+    std::vector<BodyLine> content;  // 不是子程序的声明：去掉排版差异和空行后的内容
+    Sub sub;                        // 子程序的内容
 };
 
-struct Page {
+struct Declarations {
     std::string_view head;       // “.程序集”那一行，只有代码页有
     std::vector<Block> vars;     // 程序集变量，每个一行
     std::vector<Block> blocks;
@@ -113,7 +248,7 @@ std::string_view KeywordOf(project::PageType type) {
     }
 }
 
-std::string Split(project::PageType type, std::string_view text, Page& page) {
+std::string Split(project::PageType type, std::string_view text, Declarations& page) {
     const std::string_view keyword = KeywordOf(type);
     const bool is_code = type == project::PageType::kCode;
     int number = 0;
@@ -139,22 +274,36 @@ std::string Split(project::PageType type, std::string_view text, Page& page) {
     if (is_code && page.head.empty()) {
         return "缺少“.程序集”行，请保留它原来的内容";
     }
-    // 声明之间的一个空行是分隔；再多的空行是子程序末尾的空语句，要保留。
-    for (std::size_t i = 0; i + 1 < page.blocks.size(); ++i) {
-        std::vector<std::string_view>& lines = page.blocks[i].lines;
-        if (lines.size() > 1 && lines.back().empty()) {
-            lines.pop_back();
+    for (std::vector<Block>* blocks : {&page.vars, &page.blocks}) {
+        for (Block& block : *blocks) {
+            std::vector<BodyLine> lines;
+            int line = block.first_line;
+            for (const std::string_view each : block.lines) {
+                lines.push_back({Normalize(each), line++});
+            }
+            if (is_code && blocks == &page.blocks) {
+                block.sub = SplitSub(std::move(lines), &block == &blocks->back());
+            } else {
+                std::erase_if(lines, [](const BodyLine& each) { return each.text.empty(); });
+                block.content = std::move(lines);
+            }
         }
     }
     return {};
 }
 
-// ---------------------------------------------------------------- 生成改动
+// ---------------------------------------------------------------- 找出改动
+
+bool SameText(const std::vector<BodyLine>& a, const std::vector<BodyLine>& b) {
+    return std::ranges::equal(a, b, {}, &BodyLine::text, &BodyLine::text);
+}
 
 // 去掉两头相同的部分。whole_item 表示不能只插入，至少要连带换掉相邻的一项。
 void Compare(const std::vector<Block>& before, const std::vector<Block>& after, bool whole_item,
              project::BlockChange& change) {
-    const auto same = [](const Block& a, const Block& b) { return a.lines == b.lines; };
+    const auto same = [](const Block& a, const Block& b) {
+        return SameText(a.content, b.content) && SameText(a.sub.head, b.sub.head) && SameText(a.sub.body, b.sub.body);
+    };
     int first = 0;
     int old_end = static_cast<int>(before.size());
     int new_end = static_cast<int>(after.size());
@@ -178,6 +327,175 @@ void Compare(const std::vector<Block>& before, const std::vector<Block>& after, 
     change.added = new_end - first;
 }
 
+// 按先后顺序配对两列文字，尽量多配上。返回 b 的每一项对应 a 的第几项，没有对应的是 -1。
+std::vector<int> Match(const std::vector<std::string_view>& a, const std::vector<std::string_view>& b) {
+    std::vector<int> result(b.size(), -1);
+    std::size_t first = 0;
+    std::size_t a_end = a.size();
+    std::size_t b_end = b.size();
+    while (first < a_end && first < b_end && a[first] == b[first]) {
+        result[first] = static_cast<int>(first);
+        ++first;
+    }
+    while (a_end > first && b_end > first && a[a_end - 1] == b[b_end - 1]) {
+        result[--b_end] = static_cast<int>(--a_end);
+    }
+    const std::size_t rows = a_end - first;
+    const std::size_t columns = b_end - first;
+    constexpr std::size_t kLimit = 1'000'000;  // 再多就不找最好的配法了，配不上的只是当成新写的
+    if (rows == 0 || columns == 0 || rows * columns > kLimit) {
+        return result;
+    }
+    // length(i, j) 是 a 从 i 起、b 从 j 起的最长公共子序列的长度。
+    std::vector<std::uint16_t> table((rows + 1) * (columns + 1));
+    const auto length = [&](std::size_t i, std::size_t j) -> std::uint16_t& { return table[i * (columns + 1) + j]; };
+    for (std::size_t i = rows; i-- > 0;) {
+        for (std::size_t j = columns; j-- > 0;) {
+            length(i, j) = a[first + i] == b[first + j] ? static_cast<std::uint16_t>(length(i + 1, j + 1) + 1)
+                                                        : std::max(length(i + 1, j), length(i, j + 1));
+        }
+    }
+    for (std::size_t i = 0, j = 0; i < rows && j < columns;) {
+        if (a[first + i] == b[first + j]) {
+            result[first + j++] = static_cast<int>(first + i++);
+        } else if (length(i + 1, j) >= length(i, j + 1)) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+    return result;
+}
+
+// 声明行里的名称。
+std::string_view NameOf(std::string_view line) {
+    const std::string_view rest = line.substr(std::min(line.find(' '), line.size()));
+    return Trim(rest.substr(0, rest.find(',')));
+}
+
+std::vector<std::string_view> Texts(const std::vector<BodyLine>& lines) {
+    std::vector<std::string_view> texts;
+    for (const BodyLine& line : lines) {
+        texts.push_back(line.text);
+    }
+    return texts;
+}
+
+// 逐行对照一个子程序的语句，相同的沿用原来的。
+void PlanLines(const Sub& before, const Sub& after, project::SubChange& change) {
+    // 新加的参数或局部变量可能和别处的变量、常量同名，提到这个名称的语句意思就变了，要重新认一遍。
+    std::vector<std::string_view> added;
+    if (!change.in_place) {
+        for (const BodyLine& line : after.head) {
+            const std::string_view name = NameOf(line.text);
+            if (&line != &after.head.front() && !name.empty() &&
+                std::ranges::none_of(before.head, [&](const BodyLine& old) { return NameOf(old.text) == name; })) {
+                added.push_back(name);
+            }
+        }
+    }
+    const auto reusable = [&](const std::string& text) {
+        return std::ranges::none_of(added, [&](std::string_view name) { return text.find(name) != std::string::npos; });
+    };
+
+    std::unordered_map<std::string_view, int> places;  // 挪到别处的语句也沿用
+    for (std::size_t i = before.body.size(); i-- > 0;) {
+        places[before.body[i].text] = static_cast<int>(i);
+    }
+    const std::vector<int> matched = Match(Texts(before.body), Texts(after.body));
+    const int old_count = static_cast<int>(before.body.size());
+    for (std::size_t i = 0; i <= after.body.size(); ++i) {
+        const std::string* const previous = i > 0 ? &after.body[i - 1].text : nullptr;
+        const std::string* const next = i < after.body.size() ? &after.body[i].text : nullptr;
+        // 原来就挨着的两行不管，照原样。
+        const int old_previous = i > 0 ? matched[i - 1] : -1;
+        const int old_next = next ? matched[i] : old_count;
+        if (NeedsBlank(previous, next) && !(i > 0 && old_previous >= 0 && old_next == old_previous + 1)) {
+            const int old_blank = old_previous + 1;
+            const bool existed = old_blank < old_count && (i == 0 || old_previous >= 0) &&
+                                 before.body[static_cast<std::size_t>(old_blank)].text.empty();
+            change.lines.push_back({0, existed ? old_blank : -1, true, false});
+        }
+        if (!next) {
+            break;
+        }
+        project::CodeLine line{0, matched[i], next->empty(), !Unmask(*next).empty()};
+        if (line.source_line < 0 && !line.blank) {
+            const auto place = places.find(*next);
+            line.source_line = place == places.end() ? -1 : place->second;
+        }
+        if (!line.masked && !reusable(*next)) {
+            line.source_line = -1;
+        }
+        change.lines.push_back(line);
+    }
+    for (project::CodeLine& line : change.lines) {
+        line.source_sub = line.source_line < 0 ? -1 : change.old;
+    }
+    change.old_lines = old_count;
+    change.unchanged = change.in_place && static_cast<int>(change.lines.size()) == old_count;
+    for (int i = 0; change.unchanged && i < old_count; ++i) {
+        change.unchanged = change.lines[static_cast<std::size_t>(i)].source_line == i;
+    }
+}
+
+// 找出每个要写入的子程序是由原来的哪一个改来的。
+void PlanSubs(const std::vector<Block>& before, const std::vector<Block>& after, project::BlockChange& change) {
+    const auto old_sub = [&](int i) -> const Sub& { return before[static_cast<std::size_t>(change.first + i)].sub; };
+    const auto new_sub = [&](int i) -> const Sub& { return after[static_cast<std::size_t>(change.first + i)].sub; };
+    std::vector<std::string_view> old_names;
+    std::vector<std::string_view> new_names;
+    for (int i = 0; i < change.removed; ++i) {
+        old_names.push_back(NameOf(old_sub(i).head.front().text));
+    }
+    for (int i = 0; i < change.added; ++i) {
+        new_names.push_back(NameOf(new_sub(i).head.front().text));
+    }
+    change.subs.resize(static_cast<std::size_t>(change.added));
+    std::vector<bool> used(old_names.size());
+    const auto pair = [&](int new_index, int old_index) {
+        change.subs[static_cast<std::size_t>(new_index)].old = old_index;
+        used[static_cast<std::size_t>(old_index)] = true;
+    };
+    const std::vector<int> matched = Match(old_names, new_names);
+    for (int i = 0; i < change.added; ++i) {
+        if (const int old = matched[static_cast<std::size_t>(i)]; old >= 0) {
+            pair(i, old);
+            change.subs[static_cast<std::size_t>(i)].in_place = SameText(old_sub(old).head, new_sub(i).head);
+        }
+    }
+    for (int i = 0; i < change.added; ++i) {  // 挪了位置的
+        for (int old = 0; old < change.removed && change.subs[static_cast<std::size_t>(i)].old < 0; ++old) {
+            if (!used[static_cast<std::size_t>(old)] &&
+                old_names[static_cast<std::size_t>(old)] == new_names[static_cast<std::size_t>(i)]) {
+                pair(i, old);
+            }
+        }
+    }
+    int next = 0;
+    for (int i = 0; i < change.added; ++i) {  // 改了名的，按先后顺序对上
+        if (change.subs[static_cast<std::size_t>(i)].old >= 0) {
+            continue;
+        }
+        while (next < change.removed && used[static_cast<std::size_t>(next)]) {
+            ++next;
+        }
+        if (next < change.removed) {
+            pair(i, next);
+        }
+    }
+    static const Sub kNothing;
+    for (int i = 0; i < change.added; ++i) {
+        project::SubChange& sub = change.subs[static_cast<std::size_t>(i)];
+        PlanLines(sub.old >= 0 ? old_sub(sub.old) : kNothing, new_sub(i), sub);
+    }
+    if (change.removed == change.added && std::ranges::all_of(change.subs, &project::SubChange::unchanged)) {
+        change = {};  // 只是少写了 IDE 一定会有的空行
+    }
+}
+
+// ---------------------------------------------------------------- 生成要写入的文本
+
 // 流程语句以点开头，但这些只是标记，不是单独的语句。
 bool IsFlow(std::string_view line) {
     if (!line.starts_with('.')) {
@@ -187,15 +505,30 @@ bool IsFlow(std::string_view line) {
     return std::ranges::none_of(kNotFlow, [&](auto word) { return IsDeclaration(line, word); });
 }
 
+// 这一行成员有没有“传址”。名称、类型后面的第三格。
+bool IsByAddress(std::string_view line) {
+    for (int i = 0; i < 2; ++i) {
+        const auto comma = line.find(',');
+        if (comma == std::string_view::npos) {
+            return false;
+        }
+        line.remove_prefix(comma + 1);
+    }
+    return Trim(line.substr(0, line.find(','))) == "传址";
+}
+
 // 把要写入的声明块转成 GBK。
-std::string Encode(const std::vector<Block>& blocks, project::BlockChange& change) {
+std::string Encode(project::PageType type, const std::vector<Block>& blocks, project::BlockChange& change) {
+    const bool is_code = type == project::PageType::kCode;
     int flows = 0;
     for (int i = change.first; i < change.first + change.added; ++i) {
-        if (i > change.first && blocks[i].lines.size() + blocks[i - 1].lines.size() > 2) {
-            change.text += "\r\n";  // 声明块之间空一行；只有一行的变量之间不空，否则会多出空语句
-        }
-        int number = blocks[i].first_line;
-        for (const std::string_view line : blocks[i].lines) {
+        const Block& block = blocks[static_cast<std::size_t>(i)];
+        const std::size_t begin = change.text.size();
+        int members = 0;
+        // 语句从哪一行开始，前面的空行都不写：变量之间的空行会变成没有名字的变量，IDE 又不输出它。
+        const int body_line = block.sub.body.empty() ? INT_MAX : block.sub.body.front().line;
+        int number = block.first_line;
+        for (const std::string_view line : block.lines) {
             for (const char c : line) {
                 if (c == '\t') {
                     return At(number) + "有制表符，IDE 会把它改掉。请换成空格";
@@ -205,11 +538,24 @@ std::string Encode(const std::vector<Block>& blocks, project::BlockChange& chang
                 }
             }
             const std::string_view statement = Trim(line);
+            if (number == body_line) {
+                change.text += "\r\n";
+            }
+            if (statement.empty() && number < body_line) {
+                ++number;
+                continue;
+            }
             const std::string unmasked = Unmask(statement);
             if (!unmasked.empty()) {
                 change.masked.push_back(flows);
             }
             flows += IsFlow(statement) ? 1 : 0;
+            if (type == project::PageType::kDataType && IsDeclaration(statement, ".成员")) {
+                if (IsByAddress(statement)) {
+                    change.by_address.emplace_back(i - change.first, members);
+                }
+                ++members;
+            }
             std::string bad;
             const std::optional<std::string> gbk = Utf8ToGbk(unmasked.empty() ? line : std::string_view(unmasked), bad);
             if (!gbk) {
@@ -218,6 +564,11 @@ std::string Encode(const std::vector<Block>& blocks, project::BlockChange& chang
             change.text += *gbk;
             change.text += "\r\n";
             ++number;
+        }
+        if (is_code && !change.subs.empty()) {
+            project::SubChange& sub = change.subs[static_cast<std::size_t>(i - change.first)];
+            sub.text_begin = begin;
+            sub.text_size = change.text.size() - begin;
         }
     }
     return {};
@@ -330,18 +681,25 @@ bool MatchWildcard(std::string_view pattern, std::string_view name) {
 }
 
 Difference FirstDifference(std::string_view a, std::string_view b) {
-    CodeLines x(a);
-    CodeLines y(b);
-    while (!x.done() && !y.done() && x.current() == y.current()) {
-        x.Next();
-        y.Next();
+    const std::vector<BodyLine> x = Flatten(ParsePage(a));
+    const std::vector<BodyLine> y = Flatten(ParsePage(b));
+    std::size_t i = 0;
+    while (i < x.size() && i < y.size() && x[i].text == y[i].text) {
+        ++i;
     }
-    return {x.line(), y.line()};
+    return {i < x.size() ? x[i].line : 0, i < y.size() ? y[i].line : 0};
 }
 
 bool SameCode(std::string_view a, std::string_view b) {
-    const Difference difference = FirstDifference(a, b);
-    return difference.line_a == 0 && difference.line_b == 0;
+    return SameText(Flatten(ParsePage(a)), Flatten(ParsePage(b)));
+}
+
+std::vector<std::vector<BodyLine>> Bodies(std::string_view text, bool complete) {
+    std::vector<std::vector<BodyLine>> bodies;
+    for (Sub& sub : ParsePage(text).subs) {
+        bodies.push_back(complete ? CompleteBody(sub) : std::move(sub.body));
+    }
+    return bodies;
 }
 
 std::string PlanChange(project::PageType type, std::string_view old_text, std::string_view new_text,
@@ -349,8 +707,8 @@ std::string PlanChange(project::PageType type, std::string_view old_text, std::s
     if (KeywordOf(type).empty()) {
         return "这一页不能修改。目前只能修改程序集、类、全局变量、数据类型和 DLL 命令";
     }
-    Page before;
-    Page after;
+    Declarations before;
+    Declarations after;
     if (!Split(type, old_text, before).empty()) {
         return "这一页现在的内容不能按声明切分，没有修改";
     }
@@ -365,8 +723,11 @@ std::string PlanChange(project::PageType type, std::string_view old_text, std::s
     Compare(before.vars, after.vars, false, change.vars);
     const bool whole_item = type == project::PageType::kDataType || type == project::PageType::kDllCommand;
     Compare(before.blocks, after.blocks, whole_item, change.blocks);
-    std::string problem = Encode(after.vars, change.vars);
-    return problem.empty() ? Encode(after.blocks, change.blocks) : problem;
+    if (type == project::PageType::kCode && change.blocks.added > 0) {
+        PlanSubs(before.blocks, after.blocks, change.blocks);
+    }
+    std::string problem = Encode(project::PageType::kGlobalVar, after.vars, change.vars);
+    return problem.empty() ? Encode(type, after.blocks, change.blocks) : problem;
 }
 
 }  // namespace code_text

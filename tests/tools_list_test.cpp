@@ -28,6 +28,7 @@ constexpr Expected kTools[] = {
     {"read_page", "line_count page* start_line", 'r'},
     {"read_code_item", "items*[name* occurrence page*]", 'r'},
     {"edit_code_item", "dry_run item_hash* lines[end* start* text*] name* occurrence page* text", 'w'},
+    {"rename_item", "dry_run item_hash member name* new_name* page*", 'w'},
     {"edit_page", "dry_run edits*[new_text* old_text* replace_all] page*", 'w'},
     {"write_page", "base_hash* dry_run page* text*", 'w'},
     {"restore_page", "base_hash* page* snapshot_id", 'w'},
@@ -39,6 +40,10 @@ constexpr Expected kTools[] = {
     {"add_resource", "comment file_path* item_hash name* public type*", 'w'},
     {"export_resource", "file_path* name* type*", 'w'},
     {"delete_resource", "item_hash* name* type*", 'd'},
+    {"list_modules", "", 'r'},
+    {"add_module", "file_path*", 'w'},
+    {"remove_module", "file_path name", 'd'},
+    {"check_support_library", "name*", 'r'},
     {"compile", "output_path* static target", 'w'},
     {"search_commands", "library limit query*", 'r'},
 };
@@ -114,7 +119,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!matches) std::printf("     %s: %s %s\n", name.c_str(), parameters.c_str(), annotations.dump().c_str());
         CHECK(matches);
         // 两个不带参数的信息工具在文档里是单独的小节，其余的在表格里，参数名要逐个写到。
-        if (parameters.empty()) {
+        if (parameters.empty() && name != "list_modules") {
             CHECK(service.find("### `" + name + "`") != std::string::npos);
             continue;
         }

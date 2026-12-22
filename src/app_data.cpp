@@ -29,33 +29,6 @@ std::wstring ConfigPath() {
     return DataFolder() + L"\\config.json";
 }
 
-// 整个写入一次完成。append 为真时追加，多个 IDE 同时追加同一个文件也不会互相覆盖。
-bool WriteText(const std::wstring& path, const std::string& text, bool append) {
-    const HANDLE file = CreateFileW(path.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                    append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-    DWORD written = 0;
-    const BOOL ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
-    CloseHandle(file);
-    return ok != FALSE;
-}
-
-std::string ReadText(const std::wstring& path) {
-    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                    nullptr, OPEN_EXISTING, 0, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return {};
-    }
-    char buffer[4096];  // 设置只有几十个字节
-    DWORD read = 0;
-    ReadFile(file, buffer, sizeof(buffer), &read, nullptr);
-    CloseHandle(file);
-    return {buffer, read};
-}
-
 void AppendLog(std::wstring message) {
     // 内容可能来自外部请求，不能让它伪造日志行或撑大文件。
     message.resize(std::min(message.size(), kMaxMessageLength));
@@ -73,14 +46,46 @@ void AppendLog(std::wstring message) {
     wchar_t prefix[64];
     swprintf_s(prefix, L"%04d-%02d-%02d %02d:%02d:%02d.%03d [%lu] ", now.wYear, now.wMonth, now.wDay, now.wHour,
                now.wMinute, now.wSecond, now.wMilliseconds, GetCurrentProcessId());
-    WriteText(path, ToUtf8(prefix + message + L"\r\n"), true);
+    WriteFileBytes(path, ToUtf8(prefix + message + L"\r\n"), true);
 }
 
 }  // namespace
 
+std::string ReadFileBytes(const std::wstring& path, size_t limit) {
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    std::string bytes;
+    char buffer[4096];
+    DWORD read = 0;
+    while (bytes.size() < limit &&
+           ReadFile(file, buffer, static_cast<DWORD>(std::min(sizeof(buffer), limit - bytes.size())), &read, nullptr) &&
+           read > 0) {
+        bytes.append(buffer, read);
+    }
+    CloseHandle(file);
+    return bytes;
+}
+
+bool WriteFileBytes(const std::wstring& path, std::string_view data, bool append) {
+    const HANDLE file = CreateFileW(path.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    const BOOL ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
+    CloseHandle(file);
+    return ok != FALSE && written == data.size();
+}
+
 Config LoadConfig() {
     Config config;
-    const auto json = nlohmann::json::parse(ReadText(ConfigPath()), nullptr, false);
+    // 设置只有几十个字节。
+    const auto json = nlohmann::json::parse(ReadFileBytes(ConfigPath(), 4096), nullptr, false);
     const auto allow = json.is_object() ? json.find("allow_connections") : json.end();
     if (allow != json.end() && allow->is_boolean()) {
         config.allow_connections = allow->get<bool>();
@@ -90,7 +95,7 @@ Config LoadConfig() {
 
 void SaveConfig(const Config& config) {
     const nlohmann::json json = {{"allow_connections", config.allow_connections}};
-    if (!WriteText(ConfigPath(), json.dump(), false)) {
+    if (!WriteFileBytes(ConfigPath(), json.dump())) {
         Log(L"保存设置失败");
     }
 }

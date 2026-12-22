@@ -99,6 +99,43 @@ inline const auto GetStatementSize = reinterpret_cast<int(__cdecl*)(const void* 
 inline const auto ReplaceStatement =
     reinterpret_cast<void(__cdecl*)(std::uint32_t sub_id, void* sub, int offset, Buffer* statement)>(0x4CEB70);
 
+// ---------------------------------------------------------------- 改名
+
+// IDE 的 CString，对象本身就是一个指针。text 要以 0 结尾。
+inline const auto InitString = reinterpret_cast<void*(__thiscall*)(void* string, const char* text)>(0x5BC48F);
+inline const auto FreeString = reinterpret_cast<void(__thiscall*)(void* string)>(0x5BC421);
+inline const auto AssignString = reinterpret_cast<void*(__thiscall*)(void* string, const void* source)>(0x5BC55A);
+// 用户在界面上改完一格以后，IDE 用下面两个函数写入名称，编号不变，并记入撤销。cell 是格子的编号。
+// 改对象的名称。常量也用它，这时 object 是记录集合。
+inline const auto SetObjectName =
+    reinterpret_cast<void(__cdecl*)(int cell, void* object, std::uint32_t id, const void* name)>(0x50CA50);
+// 改记录集合里一个变量、参数或成员的名称。owner 是它所在的声明的编号。
+inline const auto SetVarName = reinterpret_cast<void(__cdecl*)(int cell, void* records, std::uint32_t owner, std::uint32_t id,
+                                                               const void* name)>(0x50CE90);
+// 改“失效编号 → 名称”对照表里的名称，并记入撤销。place 是四个指针，最后一个指向工程，其余不用。
+inline const auto SetLostName =
+    reinterpret_cast<void(__thiscall*)(const void* const* place, std::uint32_t id, const char* name)>(0x50D8A0);
+// 这两个和上面的一样，但不记撤销。
+inline const auto SetRecordName =
+    reinterpret_cast<int(__thiscall*)(void* records, std::uint32_t id, const char* name)>(0x4E6BA0);
+inline const auto SetLostNameQuietly =
+    reinterpret_cast<void(__thiscall*)(void* table, std::uint32_t id, const char* name)>(0x4F1080);
+// IDE 接不接受这个名称。
+inline const auto IsValidName =
+    reinterpret_cast<int(__cdecl*)(const char* name, const char** end, int, int, int, int)>(0x503860);
+// 检查写在子程序里的一条语句。parsed 不为空时只把结果放进去，不改动工程；quiet 为 1 时出错不提示。返回 0 表示有错。
+inline const auto CheckText = reinterpret_cast<int(__cdecl*)(std::uint32_t sub_id, void* sub, int offset, const char* text, int quiet,
+                                                             Buffer* parsed, void* error, void* formatted, int, int, int, int,
+                                                             int)>(0x4D0290);
+// 子程序代码里 offset 处的语句的文字，写入一个 CString。
+inline const auto GetStatementText = reinterpret_cast<int(__thiscall*)(void* sub, int offset, void* text)>(0x4ECD90);
+// 让打开着的页重算布局并重画。type 是只刷新哪种页，0 表示全部。
+inline const auto RefreshEditors = reinterpret_cast<void(__thiscall*)(void* host, int type, void* object, int, int)>(0x4097E0);
+// 刷新主框架里的属性表。designer 是要显示的设计器，为空时清空。
+inline const auto RefreshPropertyPane = reinterpret_cast<void(__thiscall*)(void* pane, void* designer, int)>(0x523C70);
+// 程序树等空闲时重建。
+inline const auto MarkTreeChanged = reinterpret_cast<void(__thiscall*)(void* host)>(0x469AD0);
+
 // ---------------------------------------------------------------- 撤销
 
 inline void* const kUndo = reinterpret_cast<void*>(0x676258);

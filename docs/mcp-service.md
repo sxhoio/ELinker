@@ -112,15 +112,81 @@ http://127.0.0.1:<端口>/mcp
 | `export_resource` | `type`、`name`、`file_path` | 原样导出成文件，不覆盖已有文件 |
 | `delete_resource` | `type`、`name`、`item_hash` | 是否已删除。标注 `destructiveHint` |
 
-### 第二批
+### 1.2 版
 
-- 模块：`list_imported_modules`、`add_module_to_project`、`remove_module_from_project`
-- 支持库：`add_support_library_to_project`
+**改名自动更新引用。** 和在 IDE 里手动改名一样，所有用到的地方一起变，编译能直接通过。
+
+- `edit_code_item` 改的内容里声明的名称变了，就当作改名处理，引用自动更新，结果里多一个 `renamed`，不用另外调用工具。`edit_page`、`write_page` 不当作改名。
+- 只改名用 `rename_item`。覆盖子程序、类方法、参数、局部变量、程序集变量、全局变量、数据类型及成员、DLL 命令及参数、程序集和类的名称、常量。
+- 还没编译过的语句里只有文字没有引用，也要一起改；只改真正指向它的名称，不改文本、注释里的同名文字和别处的同名局部变量。
+- 整个改名是一步撤销。做不到全部更新时整体不改，并说明原因。
+
+**保留空行。** 改函数时，没有要求改的空行一行都不能少。
+
+**数据类型成员的“传址”** 能写入。
+
+新增的工具：
+
+| 工具 | 参数 | 结果 |
+| --- | --- | --- |
+| `rename_item` | `page`、`name`、`new_name`，可选 `member`（参数、局部变量、数据类型的成员、DLL 命令的参数）、`item_hash`、`dry_run` | 改名，所有用到的地方一起变。改了哪些页、各几处（`pages`、`total`）；`mentions` 是文本和注释里还有旧名称的行；`unclear` 是本来就有错、看不出指向谁的语句；`notes` 是带来的影响，例如事件不再触发 |
+| `list_modules` | 无 | 已导入的易模块：名称、路径、文件是否存在；工程引用的支持库：文件名、名称、是否已加载 |
+| `add_module` | `file_path` | 导入后的名称；已导入或文件无效时说明 |
+| `remove_module` | `file_path` 或 `name` | 是否已移除；代码里还在用它的地方 |
+| `check_support_library` | `name` | 这个支持库是否已安装、已勾选、可用。勾选是用户的全局设置，工具不改；没勾选时返回手动勾选的步骤，由 AI 转告用户 |
+
+### 1.3 版：窗口界面
+
+| 工具 | 参数 | 结果 |
+| --- | --- | --- |
+| `read_form` | `form`，可选 `components`（只看这几个组件、菜单或窗口自己）、`depth`、`detail`（`outline`、`normal`、`full`）、`offset`、`limit`（默认 200） | `text`、`form_hash`、`total`、`detail`，有窗口程序集时带 `assembly`，没列完时带 `next_offset`。不用打开设计器 |
+| `edit_form` | `form`、`form_hash`、`edits`（见下），可选 `dry_run` | 新的 `form_hash`、`changed`（改过和新增的组件的现在内容），以及用得上的 `removed`、`new_subs`、`kept_subs`、`renamed`、`notes`、`backup` |
+| `add_form` | `name`，可选 `like`（照着已有窗口复制界面，不复制代码）、`text`（下面的格式） | 窗口名、`form_hash`、`assembly`；`text` 里有照搬不了的内容时列在 `skipped` |
+| `delete_form` | `form`、`form_hash` | 连同窗口程序集一起删除。标注 `destructiveHint` |
+
+**`text` 的格式。** 每个组件一行：`类型 名称 左边,顶边,宽度,高度 属性=值 … 事件:已绑定的事件`。缩进两格表示层级，选择夹的子组件写在 `[子夹 N "标题"]` 下面（从 1 数起）。窗口菜单写在 `菜单` 下面，一项一行，缩进表示下一级。
+
+```text
+窗口 启动窗口 50,50,725,467 标题="示例" 事件:创建完毕
+  菜单
+    文件菜单 "文件(&F)"
+      退出菜单 "退出" 快捷键=Ctrl+Q 事件:被选择
+  分组框 分组框1 16,216,112,88
+    按钮 按钮2 16,24,80,48 标题="确定" 事件:被单击
+  选择夹 选择夹1 296,200,232,80 子夹管理=["夹1", "夹2"]
+    [子夹 1 "夹1"]
+      标签 标签3 16,32,48,24 标题="说明"
+  按钮 按钮1 208,88,72,40 标题="退出" 禁止=真
+```
+
+- 值的写法就是修改时的写法：文本加引号（`\"`、`\\`、`\r`、`\n`、`\t` 转义），逻辑 `真`、`假`（JSON 里也可以用 `true`、`false`），颜色 `#RRGGBB`，字体 `"宋体, 9, 粗体"`，列表 `["甲", "乙"]`。
+- `normal` 只写和默认值不同的属性；支持库自己格式的数据不写。`outline` 只有类型、名称、位置、标题和事件。`full` 写全部属性，并在下一行列出能绑定的事件。
+- 默认：指名了 `components` 时为 `full`；组件超过 120 个时为 `outline`；否则 `normal`。
+- 和固定属性重名的支持库属性写成 `可视@0`。
+- 图片等二进制内容写成 `（N字节）`；太长的值写成 `（太长，共N字节）`。这两种都不能写回。
+- 分批或限层时，为看清层级带上的上级标 `（续）`，没展开的子组件标 `（含 N 个子组件）`；这样的文本不能交给 `add_form`。
+- 组件超过 40 个时，`changed` 只给前 40 个，另给 `changed_total`。写入成功后万一读不出新内容，改给 `changed_names`，不报失败。`dry_run` 只给 `changed_names`。
+
+**`edits`。** 按顺序执行，后面的可以用前面刚新增、刚改名的组件；全部成功或全部不改，是一步撤销。名称写窗口名表示窗口自己。写法不对时指出是第几个操作、哪个字段、应该怎么写。
+
+| `op` | 字段 |
+| --- | --- |
+| `set` | `component`、`properties`（只写要改的），可选 `rect`；`copy_from` 加 `copy` 从同类组件复制指定的属性 |
+| `add` | `type`（`like` 给了可以不写）、`rect`，可选 `name`、`parent`、`tab`、`properties`、`like` |
+| `delete` | `component`。子组件一起删；事件子程序保留，列在 `kept_subs` |
+| `move` | `component`，加 `parent`（空文本是窗口）、`tab`、`above`、`to_top`、`to_bottom` 中的至少一个。改坐标用 `set` |
+| `rename` | `component`、`new_name`。代码里的引用和事件子程序一起改 |
+| `bind` | `component`、`event`。新建参数正确的空子程序，再用 `edit_code_item` 填内容 |
+| `unbind` | `component`、`event`，可选 `new_name`。给了就把子程序改名；不给只删空的子程序 |
+| `menu` | `text`，整个菜单（和读出来的菜单部分同样的写法，改菜单名加 `原名=旧名称`）。空文本表示去掉菜单 |
+
+- `form_hash` 对不上时，只有要改的组件真的变了才拒绝；拒绝时返回最新的 `form_hash`。
+- 图片属性给文件的完整路径。第三方组件的自定义数据（皮肤等）不能直接写，用 `copy_from` 从同类组件复制；有些选择夹的子夹不能改。
+- 要求和代码一样：写后核对、失败恢复、能撤销、标记已修改、不丢没保存的内容；不自动保存工程。
+
+### 以后
+
 - 查看其他 `.e`、`.ec` 文件的代码，只读，用 e-packager 解包
-
-### 第三批
-
-- 窗口界面的读取和修改（对应 `write_window`）
 
 ### 不做
 

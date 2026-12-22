@@ -8,10 +8,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <utility>
 
+#include "app_data.h"
 #include "compile/error.h"
 #include "compile/link_actions.h"
 #include "compile/prompts.h"
@@ -124,8 +123,8 @@ HWND MainWindow() {
 
 // 读不到就当作空文件，那样 IDE 也读不到。
 std::string LinkIni() {
-    std::ifstream file(std::filesystem::path(IdePath()).parent_path() / L"tools" / L"link.ini", std::ios::binary);
-    return {std::istreambuf_iterator<char>(file), {}};
+    const auto path = std::filesystem::path(IdePath()).parent_path() / L"tools" / L"link.ini";
+    return ReadFileBytes(path.wstring(), 1024 * 1024);
 }
 
 // ---------------------------------------------------------------- 编译期间的接管
@@ -300,6 +299,7 @@ Target ProjectTarget() {
         if (state.read_only) {
             throw Error("工程处于只读状态，不能编译");
         }
+        project::CheckWritable();  // 编译会刷新页面，所以和修改一样，先清掉失效的设计器指针
     } catch (const project::Error& error) {
         throw Error(error.what());
     }
