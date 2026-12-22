@@ -44,6 +44,10 @@ constexpr Expected kTools[] = {
     {"add_module", "file_path*", 'w'},
     {"remove_module", "file_path name", 'd'},
     {"check_support_library", "name*", 'r'},
+    {"read_form", "components depth detail form* limit offset", 'r'},
+    {"edit_form", "dry_run edits* form* form_hash*", 'w'},
+    {"add_form", "like name* text", 'w'},
+    {"delete_form", "form* form_hash*", 'd'},
     {"compile", "output_path* static target", 'w'},
     {"search_commands", "library limit query*", 'r'},
 };

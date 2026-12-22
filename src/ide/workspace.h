@@ -7,15 +7,21 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "ide/form_writer.h"
 #include "ide/project.h"
 #include "ide/records.h"
 #include "ide/rename.h"
 #include "main_thread.h"
+
+namespace project {
+struct FormServices;
+}
 
 // 面向工具的读写接口：按名称找页、搜索、替换、整页写入、快照、写入前的工程备份。
 //
@@ -206,6 +212,18 @@ public:
     // 返回这次新做的工程备份的路径，没有新做时为空。
     std::string DeleteResource(project::PageType type, const std::string& name, const std::string& hash);
 
+    // 窗口界面，用法、错误和保证见 form_writer.h。
+    //
+    // components 是只要哪几个组件自己的属性，连同它们的上级，空表示全部；组件的位置、层级和事件总是全部给出。
+    // 组件多时，时间都花在读自己的属性上，所以只要几个时要指名。没有的名称不理会。
+    forms::View ReadForm(const std::string& form, const std::vector<std::string>& components);
+    forms::Written EditForm(const std::string& form, const std::string& hash, const std::vector<forms::Edit>& edits, bool dry_run);
+    forms::Written AddForm(const forms::NewForm& form);
+    // 和在 IDE 里删除一样，窗口程序集保留下来，变成普通程序集。
+    forms::Written DeleteForm(const std::string& form, const std::string& hash);
+    std::vector<forms::Event> ListFormEvents(std::uint32_t type);
+    std::string HotKeyText(std::uint32_t hot_key);
+
 private:
     struct Target {
         project::PageId id;
@@ -244,6 +262,13 @@ private:
     // 改名，再写入声明的其他改动，合成一步撤销。读完以后工程又变了就返回 false，没有改动。
     bool WriteRenamed(const Target& page, const std::string& old_raw, const ItemEdit& edit, bool dry_run, WriteResult& result,
                       std::string& written);
+    // 以下几个在 workspace_forms.cpp。
+    Target FindForm(const std::string& name);
+    void Remember(forms::Version version);
+    // hash 对不上，而且 used 里的组件变了时抛 Conflict。used 为空指针时整个窗口都不能变。
+    void CheckFormConflict(const std::string& hash, const forms::Version& latest, const project::FormData& data,
+                           const std::set<std::uint32_t>* used);
+    project::FormServices FormServicesOf();
     void CheckSession();
     std::string Backup();
     template <class Plan>
@@ -257,4 +282,7 @@ private:
     std::optional<project::Identity> session_;  // 已经备份过的那次打开
     std::list<Snapshot> snapshots_;             // 旧的在前
     int next_snapshot_ = 1;
+
+    std::mutex forms_mutex_;
+    std::list<forms::Version> form_versions_;  // 最近读过的窗口，旧的在前
 };

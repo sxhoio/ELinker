@@ -1,0 +1,117 @@
+#include "ide/form_units.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace project::units {
+
+using access::LibraryText;
+
+namespace {
+
+constexpr int kFixedProperties = FIXED_WIN_UNIT_PROPERTY_COUNT;
+constexpr int kMaxProperties = 500;
+constexpr int kLargestValue = 64 << 20;
+
+// 数据源、数据列这几种，lib2.h 只在注释里提到，没有给出宏。值都是文本。
+constexpr short kFirstDatabaseText = 1018;
+constexpr short kLastDatabaseText = 1022;
+
+// 以空串结尾的若干个字符串。
+std::vector<std::string> Choices(const char* text) {
+    std::vector<std::string> choices;
+    while (reinterpret_cast<std::uintptr_t>(text) >= 0x10000 && *text && choices.size() < 1000) {
+        choices.push_back(LibraryText(text));
+        text += std::strlen(text) + 1;
+    }
+    return choices;
+}
+
+PropertyValue Convert(short type, const UNIT_PROPERTY_VALUE& raw) {
+    PropertyValue value;
+    value.known = true;
+    if (IsText(type)) {
+        if (raw.m_szText) {
+            value.bytes = raw.m_szText;
+        }
+        return value;
+    }
+    switch (type) {
+        case UD_DOUBLE:
+        case UD_DATE_TIME:
+            value.real = raw.m_double;
+            break;
+        case UD_PIC:
+        case UD_ICON:
+        case UD_CURSOR:
+        case UD_MUSIC:
+        case UD_FONT:
+        case UD_IMAGE_LIST:
+        case UD_CUSTOMIZE:
+            if (raw.m_data.m_pData && raw.m_data.m_nDataSize > 0 && raw.m_data.m_nDataSize <= kLargestValue) {
+                value.bytes.assign(reinterpret_cast<const char*>(raw.m_data.m_pData),
+                                   static_cast<std::size_t>(raw.m_data.m_nDataSize));
+            }
+            break;
+        default:
+            value.number = raw.m_int;
+            break;
+    }
+    return value;
+}
+
+}  // namespace
+
+bool IsText(short type) {
+    return type == UD_TEXT || type == UD_PICK_TEXT || type == UD_EDIT_PICK_TEXT || type == UD_FILE_NAME ||
+           (type >= kFirstDatabaseText && type <= kLastDatabaseText);
+}
+
+std::vector<PropertyInfo> Describe(const LIB_DATA_TYPE_INFO& type) {
+    std::vector<PropertyInfo> properties;
+    for (int i = kFixedProperties; type.m_pPropertyBegin && i < std::min(type.m_nPropertyCount, kMaxProperties); ++i) {
+        const UNIT_PROPERTY& property = type.m_pPropertyBegin[i];
+        const bool has_choices = property.m_shtType == UD_PICK_INT || property.m_shtType == UD_PICK_TEXT ||
+                                 property.m_shtType == UD_EDIT_PICK_TEXT || property.m_shtType == UD_PICK_SPEC_INT;
+        properties.push_back({i - kFixedProperties, LibraryText(property.m_szName), property.m_shtType, property.m_wState,
+                              has_choices ? Choices(property.m_szzPickStr) : std::vector<std::string>()});
+    }
+    return properties;
+}
+
+std::vector<PropertyValue> ReadValues(const LIB_DATA_TYPE_INFO& type, const std::vector<PropertyInfo>& properties, HUNIT unit) {
+    const auto get = Interface<PFN_GET_PROPERTY_DATA>(type, ITF_GET_PROPERTY_DATA);
+    std::vector<PropertyValue> values(properties.size());
+    for (std::size_t i = 0; get && i < properties.size(); ++i) {
+        UNIT_PROPERTY_VALUE raw;
+        // 返回的指针归支持库，IDE 也是用完不释放。
+        if (!(properties[i].state & UW_ONLY_READ) && get(unit, properties[i].index, &raw)) {
+            values[i] = Convert(properties[i].type, raw);
+        }
+    }
+    return values;
+}
+
+Host::~Host() {
+    if (window_) {
+        DestroyWindow(window_);
+    }
+}
+
+HUNIT Host::Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::uint32_t form, std::uint32_t id, int width,
+                   int height) {
+    const auto create = Interface<PFN_CREATE_UNIT>(type, ITF_CREATE_UNIT);
+    if (!window_) {
+        window_ = CreateWindowExW(0, L"STATIC", nullptr, WS_POPUP, 0, 0, 800, 600, nullptr, nullptr, nullptr, nullptr);
+    }
+    if (!window_ || !create) {
+        return 0;
+    }
+    // 支持库不会修改这份数据，参数只是没写 const。
+    auto* const bytes = data.empty() ? nullptr : reinterpret_cast<LPBYTE>(const_cast<char*>(data.data()));
+    next_id_ += 50;  // 和 IDE 一样每个组件留出一段控件编号
+    return create(bytes, static_cast<INT>(data.size()), 0, window_, next_id_, nullptr, 0, 0, width, height, form, id, window_,
+                  TRUE);
+}
+
+}  // namespace project::units

@@ -22,6 +22,7 @@ SDK 的声明只授权“用作开发易语言支持库”，没有说明能否�
 
 - UCRT 用系统自带的 `ucrtbase.dll`（链接时用 `ucrt.lib` 换掉 `libucrt.lib`），省约 190 KB。`vcruntime` 和 C++ 标准库仍然静态链接，用户不用装运行库。Windows 10 以上自带 UCRT；Windows 7 / 8.1 要装过系统更新 KB2999226。
 - `/GR-` 和 `_HAS_STATIC_RTTI=0`，省约 65 KB。所以代码里不能用 `typeid`、`dynamic_cast` 和 `std::function::target`。
+- `_USE_STD_VECTOR_ALGORITHMS=0`，不链接标准库的向量化算法，省约 27 KB。8 MB 文本上实测：子串查找 0.38 → 0.66 毫秒，反向查找 0.09 → 1.5 毫秒，数换行 0.08 → 3 毫秒。
 - 读写整个文件用 `app_data.h` 里的 `ReadFileBytes`、`WriteFileBytes`，不用 `<fstream>`。
 
 查什么占地方：链接时加 `/MAP`，看里面各段和各符号的大小。

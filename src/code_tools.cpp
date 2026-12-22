@@ -6,6 +6,7 @@
 #include <optional>
 
 #include "app_data.h"
+#include "form_tool.h"
 #include "ide.h"
 #include "ide/workspace.h"
 #include "module_tool.h"
@@ -389,5 +390,6 @@ std::vector<Tool> MakeCodeTools(MainThread& main_thread) {
     std::ranges::move(MakePageTools(main_thread, workspace), std::back_inserter(tools));
     std::ranges::move(MakeRecordTools(main_thread, workspace), std::back_inserter(tools));
     std::ranges::move(MakeModuleTools(main_thread, workspace), std::back_inserter(tools));
+    std::ranges::move(MakeFormTools(main_thread, workspace), std::back_inserter(tools));
     return tools;
 }

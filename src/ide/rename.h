@@ -29,6 +29,8 @@ enum class NameKind {
     kDllCommand,
     kDllParameter,
     kConstant,
+    kComponent,  // 窗口里的组件或菜单。page 是窗口，按名称找，index 和 member 不用
+    kForm,       // 窗口自己。只改窗口的名称，它的程序集不变
 };
 
 // 名称都是 GBK。index 是它在页文本里排第几个同类声明，从 0 数起；程序集固定为 0。

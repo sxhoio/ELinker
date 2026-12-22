@@ -22,6 +22,8 @@ add_link_options($<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 # 不用 RTTI：代码里没有 typeid 和 dynamic_cast，std::function 也不需要报告自己装的是什么类型。
 add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/GR->)
 add_compile_definitions(_HAS_STATIC_RTTI=0)
+# 标准库的向量化查找算法占约 27 KB，关掉后在几 MB 的文本上只慢几毫秒以内。
+add_compile_definitions(_USE_STD_VECTOR_ALGORITHMS=0)
 # C 运行库里通用的部分（UCRT）用系统自带的 ucrtbase.dll，C++ 运行库仍然静态链接，不需要安装任何运行库。
 add_link_options("$<$<CONFIG:Release>:/NODEFAULTLIB:libucrt.lib;/DEFAULTLIB:ucrt.lib>")
 
@@ -47,11 +49,22 @@ add_library(core STATIC
     src/compile/output_file.cpp
     src/compile/prompts.cpp
     src/compile_tool.cpp
+    src/form_tool.cpp
+    src/form_tool_edit.cpp
+    src/form_tool_text.cpp
+    src/form_tool_workspace.cpp
     src/http_server.cpp
     src/ide.cpp
     src/ide/code_text.cpp
     src/ide/commands.cpp
     src/ide/entries.cpp
+    src/ide/form_edit.cpp
+    src/ide/form_format.cpp
+    src/ide/form_plan.cpp
+    src/ide/form_properties.cpp
+    src/ide/form_reader.cpp
+    src/ide/form_units.cpp
+    src/ide/form_values.cpp
     src/ide/gbk.cpp
     src/ide/guard.cpp
     src/ide/modules.cpp
@@ -62,6 +75,7 @@ add_library(core STATIC
     src/ide/record_store.cpp
     src/ide/rename.cpp
     src/ide/workspace.cpp
+    src/ide/workspace_forms.cpp
     src/ide/workspace_pages.cpp
     src/ide/workspace_records.cpp
     src/ide/workspace_rename.cpp
@@ -98,7 +112,7 @@ add_executable(core_test
 target_link_libraries(core_test PRIVATE core detours)
 add_test(NAME core COMMAND core_test)
 
-foreach(name code_text command_tool module_tool page_tool record_tool)
+foreach(name code_text command_tool form_tool module_tool page_tool record_tool)
     add_executable(${name}_test tests/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE core)
     add_test(NAME ${name} COMMAND ${name}_test)

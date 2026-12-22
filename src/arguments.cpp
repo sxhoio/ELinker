@@ -30,7 +30,7 @@ std::string CheckValue(const json& schema, const json& value, const std::string&
     if (!HasType(value, type)) {
         return "参数 " + path + " 必须是" + TypeName(type);
     }
-    if (type == "object") {
+    if (type == "object" && schema.contains("properties")) {
         return CheckObject(schema, value, path + ".");
     }
     if (const auto choices = schema.find("enum"); choices != schema.end() && std::ranges::find(*choices, value) == choices->end()) {

@@ -289,6 +289,16 @@ using Reason = Error::Reason;
 
 namespace {
 
+// 窗口对象里的偏移，和 form_access.h 相同。
+constexpr std::size_t kFormAssembly = 0x08;
+constexpr std::size_t kFormName = 0x0C;
+constexpr std::size_t kFormRecords = 0x14;
+// 改组件或窗口的名称，并记入撤销。id 为 0 表示窗口自己，what 为 0 表示名称。
+const auto SetFormName = reinterpret_cast<void(__stdcall*)(void* form, std::uint32_t form_id, std::uint32_t id, const void* name,
+                                                           int what)>(0x510E10);
+// 为 1 时，上面的函数会顺带把“_旧名_”开头的子程序也改名，但不改代码里的引用。用户可以在“系统配置”里改这个开关。
+constexpr std::uintptr_t kRenameEventSubs = 0x675550;
+
 constexpr std::size_t kLostNames = 0x2F4;  // 工程里的“失效编号 → 名称”对照表
 
 template <class Result, class... Arguments>
@@ -400,8 +410,13 @@ bool IsClass(std::uint32_t assembly) {
     return assembly >> 28 == 4;  // 普通程序集是 0，窗口程序集是 1
 }
 
+// 各个窗口程序集里的事件子程序可以同名，例如几个窗口都有“_按钮1_被单击”。
+bool AreEventTwins(std::uint32_t assembly, std::uint32_t other, std::string_view name) {
+    return assembly != other && assembly >> 28 == 1 && other >> 28 == 1 && name.starts_with('_');
+}
+
 // 按名称关联时能互相代替的归为一组，例如删掉 DLL 命令后又建了同名的子程序。
-enum class Group { kNone, kCall, kVariable, kMember, kType, kConstant };
+enum class Group { kNone, kCall, kVariable, kMember, kType, kConstant, kComponent, kForm };
 Group GroupOf(std::uint32_t id) {
     switch (id >> 24 & 0x0F) {
         case 0x04:
@@ -410,6 +425,8 @@ Group GroupOf(std::uint32_t id) {
         case 0x01: return Group::kType;
         case 0x09: return IsClass(id) ? Group::kType : Group::kNone;
         case 0x08: return Group::kConstant;
+        case 0x06: return Group::kComponent;
+        case 0x02: return Group::kForm;
         default: return Group::kNone;
     }
 }
@@ -426,9 +443,11 @@ struct Target {
     bool is_call() const { return kind() == NameKind::kSub || kind() == NameKind::kDllCommand; }
     bool is_method() const { return kind() == NameKind::kSub && IsClass(owner); }
     bool is_local() const { return kind() == NameKind::kLocal || kind() == NameKind::kParameter; }
+    bool is_component() const { return kind() == NameKind::kComponent; }
     bool is_variable() const { return is_local() || kind() == NameKind::kAssemblyVar || kind() == NameKind::kGlobalVar; }
     bool in_records() const {
-        return is_variable() || kind() == NameKind::kMember || kind() == NameKind::kDllParameter || kind() == NameKind::kConstant;
+        return is_variable() || kind() == NameKind::kMember || kind() == NameKind::kDllParameter || kind() == NameKind::kConstant ||
+               is_component();
     }
     // 在子程序里单独写出来就能指向它的写法。
     std::string expression() const { return change->new_name + (is_call() ? " ()" : ""); }
@@ -534,6 +553,23 @@ Target Resolve(const NameChange& change) {
                 enter(0x10, change.member);
             }
             break;
+        case PageType::kForm: {
+            void* const form = Table(Part(kForms)).find(change.page.object);
+            if (!form) {
+                break;
+            }
+            target.owner = Field<std::uint32_t>(form, kFormAssembly);
+            if (kind == NameKind::kForm) {
+                target.id = change.page.object;
+                target.object = Inside(form, kFormName);
+                break;
+            }
+            target.object = Inside(form, kFormRecords);
+            ForEachRecord(target.object, [&](std::uint32_t id, std::string_view name, int) {
+                target.id = !name.empty() && name == change.old_name ? id : target.id;
+            });
+            break;
+        }
         default: break;
     }
     // 确认找到的就是调用者说的那一个。
@@ -699,7 +735,8 @@ std::vector<Sub> Renamer::ScopeOf(const Target& target) const {
         if (target.is_local()) {
             return sub.id == target.owner;
         }
-        return !(target.kind() == NameKind::kAssemblyVar || target.is_method()) || sub.owner() == target.owner;
+        return !(target.kind() == NameKind::kAssemblyVar || target.is_method() || target.is_component()) ||
+               sub.owner() == target.owner;
     });
     return scope;
 }
@@ -866,10 +903,21 @@ std::vector<Sub> Renamer::Samples(const Target& target) const {
 
 // 新名称在用得到它的地方，改名前应当什么都不是，改名后应当正好指向它。这样既不会挡住别的东西，也不会被别的东西挡住。
 void Renamer::CheckMeaning(const Target& target, bool renamed) const {
-    if (!target.is_variable() && !target.is_call()) {
+    if (!target.is_variable() && !target.is_call() && !target.is_component()) {
         return;
     }
     const std::string name = Fold(target.change->new_name);
+    // 别的窗口也有同名的事件子程序时，检查过的语句按编号引用，不受影响；还是原文的语句编译时 IDE 会弹框问是哪一个。
+    if (target.kind() == NameKind::kSub && std::ranges::any_of(subs_, [&](const Sub& sub) {
+            return AreEventTwins(sub.owner(), target.owner, target.change->new_name) && SameName(sub.name(), name);
+        })) {
+        const auto called = std::ranges::find_if(loose_, [](const Loose& loose) { return loose.count > 0; });
+        if (called == loose_.end()) {
+            return;
+        }
+        throw Problem{Reason::kUnsupported, Place(called->sub) + "里直接调用了" + target.shown_old() + "，而别的窗口也有" + target.shown_new() +
+                                                "，编译时分不清是哪一个，没有修改。请先编译一次再改，或者换一个名称"};
+    }
     const auto fail = [&](const Sub& sub, const std::string& what) {
         throw Problem{Reason::kUnsupported, "在" + Place(sub) + "里，" + target.shown_new() + what + "，没有修改。请换一个名称"};
     };
@@ -880,8 +928,11 @@ void Renamer::CheckMeaning(const Target& target, bool renamed) const {
                 throw Problem{Reason::kUnsupported, "名称" + target.shown_new() + "是运算符，没有修改。请换一个名称"};
             }
         }
-        if (target.is_variable()) {
+        if (target.is_variable() || target.is_component()) {
             for (const Sub& sub : ScopeOf(target)) {
+                if (target.is_component() && !Uses(sub, target)) {
+                    continue;  // 局部变量挡住了组件，但它没有用到这个组件，不要紧
+                }
                 if (CountName(Inside(sub.object, 0x38), name, target.id) + CountName(Inside(sub.object, 0x18), name, target.id) > 0) {
                     fail(sub, "已经是参数或局部变量的名称");
                 }
@@ -965,7 +1016,8 @@ void Renamer::CheckDuplicate(const Target& target) const {
         case NameKind::kDllCommand:
             for (const Sub& sub : subs_) {
                 const bool same_scope = target.is_method() ? sub.owner() == target.owner : !IsClass(sub.owner());
-                if (sub.id != target.id && same_scope && SameName(sub.name(), name)) {
+                if (sub.id != target.id && same_scope && SameName(sub.name(), name) &&
+                    !AreEventTwins(sub.owner(), target.owner, target.change->new_name)) {
                     fail(target.is_method() ? "方法" : "子程序");
                 }
             }
@@ -998,6 +1050,11 @@ void Renamer::CheckDuplicate(const Target& target) const {
         case NameKind::kMember: in_records(target.object, "成员"); break;
         case NameKind::kDllParameter: in_records(target.object, "参数"); break;
         case NameKind::kConstant: in_records(target.object, "常量、图片或声音"); break;
+        case NameKind::kComponent: in_records(target.object, "组件或菜单"); break;
+        case NameKind::kForm:
+            in_table(kForms, kFormName, "窗口", any);
+            in_table(kAssemblies, 0, "程序集或类", any);
+            break;
     }
 }
 
@@ -1044,6 +1101,13 @@ bool Renamer::Affected(PageId page) const {
 void Renamer::Write() const {
     for (const Target& target : targets_) {
         String name(target.change->new_name);
+        if (target.is_component() || target.kind() == NameKind::kForm) {
+            const int saved = std::exchange(At<int>(kRenameEventSubs), 0);  // 事件子程序由调用者另外改，那样引用也会更新
+            const std::uint32_t form_id = target.change->page.object;
+            SetFormName(Table(Part(kForms)).find(form_id), form_id, target.is_component() ? target.id : 0, name.get(), 0);
+            At<int>(kRenameEventSubs) = saved;
+            continue;
+        }
         const int cell = CellOf(target.kind());
         if (fills_entry_) {
             entries::SetObjectName(kDllEntryCell, target.object, target.id, String(target.change->old_name).get());
