@@ -58,6 +58,10 @@ struct Result {
     std::vector<std::string> unreadable;  // 信息不规范、没能查完的支持库
 };
 
+// 支持库里一个数据类型的事件名称（UTF-8），隐藏的不算。events 是 count 个 EVENT_INFO 或 EVENT_INFO2 组成的数组，
+// 两种大小不同，按每项的 EV_IS_VER2 标志区分。
+std::vector<std::string> EventNames(const void* events, int count);
+
 // 在工作线程调用，不能在 IDE 主线程调用。要先 project::Enable()。没有打开工程时只查支持库。
 // 参数不对抛 Workspace::Problem；IDE 正忙抛 project::Error(kBusy)；MainThread 的异常原样抛出。
 Result Search(MainThread& main_thread, const Query& query);

@@ -60,7 +60,7 @@ public:
         std::string name;  // 固定表是“全局变量”“数据类型”“DLL命令”“常量”“图片”“声音”
         project::PageType type;
         bool is_class;
-        int lines;         // 窗口设计页没有文本，为 0
+        int rows;          // IDE 编辑器里的行数，和文本行数不同。窗口设计页没有，为 0
     };
     struct PageList {
         std::string project_path;  // 没存过盘时为空
@@ -163,7 +163,7 @@ public:
     records::ConstantsWritten WriteConstants(const std::vector<records::ConstantEdit>& edits);
     // type 为空表示图片和声音都要。
     std::vector<records::Resource> ListResources(std::optional<project::PageType> type);
-    // 加入任意文件，最大 64 MB。同名的已经存在时替换它的内容，代码里的引用不受影响。
+    // 加入任意文件，单个最大 64 MB，图片、声音和常量合计最大 128 MB。同名的已经存在时替换它的内容，代码里的引用不受影响。
     records::ResourceWritten AddResource(const records::ResourceFile& file);
     // 原样写成新文件，path 要是完整路径。已有同名文件时抛 Problem，不覆盖。
     records::Resource ExportResource(project::PageType type, const std::string& name, const std::filesystem::path& path);

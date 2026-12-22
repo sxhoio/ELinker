@@ -2,6 +2,9 @@
 #include "http_client.h"
 #include "http_server.h"
 
+#include <detours.h>
+
+#include <atomic>
 #include <chrono>
 
 #include "check.h"
@@ -111,6 +114,64 @@ void TestStalled(int port) {
     CHECK(header < 7 && body < 7 && rejected < 7 && chunked < 12);
 }
 
+std::atomic<bool> g_frozen = false;
+FILETIME g_file_time;
+LARGE_INTEGER g_ticks;
+decltype(&GetSystemTimeAsFileTime) g_read_file_time = GetSystemTimeAsFileTime;
+decltype(&QueryPerformanceCounter) g_read_ticks = QueryPerformanceCounter;
+
+void WINAPI FrozenFileTime(LPFILETIME time) {
+    if (g_frozen) *time = g_file_time;
+    else g_read_file_time(time);
+}
+
+BOOL WINAPI FrozenTicks(LARGE_INTEGER* ticks) {
+    if (!g_frozen) return g_read_ticks(ticks);
+    *ticks = g_ticks;
+    return TRUE;
+}
+
+// 发一部分就不动了，看服务端会不会在 limit_ms 毫秒内放弃这个连接。
+bool GivesUp(int port, const std::string& data, DWORD limit_ms) {
+    const SOCKET socket = Stall(port, data);
+    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&limit_ms), sizeof(limit_ms));
+    char buffer[1024];
+    int size;
+    while ((size = recv(socket, buffer, sizeof(buffer), 0)) > 0) {
+    }
+    const bool gave_up = size == 0 || WSAGetLastError() != WSAETIMEDOUT;
+    closesocket(socket);
+    return gave_up;
+}
+
+// Windows 的计时有十几毫秒的误差，超时到点时时钟读数可能还没走满。这时不能再等一整个超时。
+// 让 CivetWeb 读到的两个时钟停住，把这种偶发情况变成必然。
+void TestEarlyTimeout(int port) {
+    DetourTransactionBegin();
+    DetourAttach(&g_read_file_time, FrozenFileTime);
+    DetourAttach(&g_read_ticks, FrozenTicks);
+    CHECK(DetourTransactionCommit() == NO_ERROR);
+    g_read_file_time(&g_file_time);
+    g_read_ticks(&g_ticks);
+    g_frozen = true;
+
+    const std::string start = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                              "\r\nContent-Type: application/json\r\n";
+    const bool header = GivesUp(port, start, 8000);
+    const bool body = GivesUp(port, start + "Content-Length: 5000\r\n\r\n{", 8000);
+    // 分块请求要超时两次：读这一块一次，再读一次发现确实没有了。
+    const bool chunked = GivesUp(port, start + "Transfer-Encoding: chunked\r\n\r\n5000\r\n{", 13000);
+
+    g_frozen = false;
+    DetourTransactionBegin();
+    DetourDetach(&g_read_file_time, FrozenFileTime);
+    DetourDetach(&g_read_ticks, FrozenTicks);
+    DetourTransactionCommit();
+    CHECK(header);
+    CHECK(body);
+    CHECK(chunked);
+}
+
 }  // namespace
 
 void TestHttp() {
@@ -126,6 +187,7 @@ void TestHttp() {
     TestSecurity(port, handled);
     TestSize(port, handled, last_body);
     TestStalled(port);
+    TestEarlyTimeout(port);
 
     HttpServer second([](const HttpRequest&) { return HttpResponse{}; });
     CHECK(!second.Listen(port));  // 独占

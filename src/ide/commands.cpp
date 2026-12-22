@@ -212,7 +212,7 @@ std::string ProjectTypeName(DATA_TYPE type) {
 struct Library {
     const LIB_INFO* info;
     std::string file;
-    HMODULE module;  // 增加过引用计数，防止查找期间被卸载
+    HMODULE module;  // 增加过引用计数，防止查找期间被卸载。信息是 IDE 现生成的就没有模块，为空
 };
 
 struct Hit {
@@ -273,8 +273,24 @@ void FindInLibrary(const Library& library, const Needle& needle, std::vector<Hit
     }
 }
 
+// 换行、制表符这类看不见的字符写出名字，例如“（回车）（换行）”。
 std::string Quoted(const char* text) {
-    return "“" + Utf8(Str(text, 500)) + "”";
+    std::string shown = "“";
+    for (const char c : Utf8(Str(text, 500))) {
+        const auto code = static_cast<unsigned char>(c);
+        if (code >= 0x20 && code != 0x7F) {
+            shown += c;
+        } else if (c == '\r') {
+            shown += "（回车）";
+        } else if (c == '\n') {
+            shown += "（换行）";
+        } else if (c == '\t') {
+            shown += "（制表符）";
+        } else {
+            shown += "（字符 " + std::to_string(code) + "）";
+        }
+    }
+    return shown + "”";
 }
 
 std::string DefaultValue(const ARG_INFO& argument) {
@@ -327,9 +343,7 @@ void Describe(const LIB_DATA_TYPE_INFO& info, const LIB_INFO* library, const LIB
                 command.properties.push_back(Utf8(Str(info.m_pPropertyBegin[i].m_szName)));
             }
         }
-        for (int i = 0; Sane(info.m_nEventCount, kMaxMembers) && info.m_pEventBegin && i < info.m_nEventCount; ++i) {
-            command.events.push_back(Utf8(Str(info.m_pEventBegin[i].m_szName)));
-        }
+        command.events = EventNames(info.m_pEventBegin, info.m_nEventCount);
     }
     for (int i = 0; Sane(info.m_nCmdCount, kMaxMembers) && info.m_pnCmdsIndex && i < info.m_nCmdCount; ++i) {
         const int index = info.m_pnCmdsIndex[i];
@@ -392,10 +406,11 @@ void PinLibraries(std::vector<Library>& libraries) {
     const LIB_INFO* const* infos = count ? At<const LIB_INFO* const*>(kLoadedLibraries) : nullptr;
     for (std::uint32_t i = 0; i < count; ++i) {
         Library library{infos[i], Utf8(Text(At<const void*>(kLoadedLibraryFiles), i * 4)), nullptr};
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<const char*>(library.info->m_pfnNotify),
-                               &library.module)) {
-            libraries.push_back(std::move(library));
-        }
+        // OCX 包装成的库（例如 Windows 媒体播放器）整个在堆上，取不到模块，照样要查。万一查找中途被卸载，
+        // 下面读它时有异常保护。
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<const char*>(library.info->m_pfnNotify),
+                           &library.module);
+        libraries.push_back(std::move(library));
     }
 }
 
@@ -465,6 +480,9 @@ void FindInModules(const Needle& needle, int limit, FromMain& result) {
 
 Needle Prepare(const std::string& text) {
     Needle needle{};
+    if (text.find('#') != std::string::npos && text.find_first_not_of("# \t") == std::string::npos) {
+        throw Workspace::Problem("只给“#”查不了。常量要连名称里的词一起查，例如“#换行”");
+    }
     std::string bad;
     const std::optional<std::string> gbk = Utf8ToGbk(text, bad);
     if (!gbk) {
@@ -486,6 +504,11 @@ Needle Prepare(const std::string& text) {
         }
     }
     finish();
+    // 结果里数据类型写成“数据类型 名称”，照着查也要能查到。
+    if (needle.words.size() > 1 && needle.words.front() == Utf8ToGbk("数据类型", bad)) {
+        needle.joined.erase(0, needle.words.front().size());
+        needle.words.erase(needle.words.begin());
+    }
     if (needle.words.empty() || text.size() > 300) {
         throw Workspace::Problem("query 不能为空，也不能超过 300 个字节");
     }
@@ -493,14 +516,40 @@ Needle Prepare(const std::string& text) {
     return needle;
 }
 
+// 支持库名称和文件名去掉空格，和同样去掉空格的 library 参数比较。
+std::string Squash(std::string_view text) {
+    std::string squashed;
+    for (std::size_t i = 0; i < text.size(); i += Width(text, i)) {
+        const std::string_view c = text.substr(i, Width(text, i));
+        if (c != " " && c != "\t" && c != "\xA1\xA1" && c != "#") {
+            squashed += c;
+        }
+    }
+    return squashed;
+}
+
 }  // namespace
+
+std::vector<std::string> EventNames(const void* events, int count) {
+    std::vector<std::string> names;
+    const char* next = static_cast<const char*>(events);
+    for (int i = 0; next && Sane(count, kMaxMembers) && i < count; ++i) {
+        // 两种结构开头的名称、说明和状态位置相同。
+        const EVENT_INFO& event = *reinterpret_cast<const EVENT_INFO*>(next);
+        if (!(event.m_dwState & EV_IS_HIDED)) {
+            names.push_back(Utf8(Str(event.m_szName)));
+        }
+        next += event.m_dwState & static_cast<DWORD>(EV_IS_VER2) ? sizeof(EVENT_INFO2) : sizeof(EVENT_INFO);
+    }
+    return names;
+}
 
 Result Search(MainThread& main_thread, const Query& query) {
     const Needle needle = Prepare(query.text);
     const Needle filter = query.library.empty() ? Needle{} : Prepare(query.library);
     const int limit = std::clamp(query.limit, 1, 100);
     const auto wanted = [&](std::string_view name) {
-        return filter.words.empty() || Contains(name, filter.joined);
+        return filter.words.empty() || Contains(Squash(name), filter.joined);
     };
     std::string unused;
     const bool with_modules = wanted(*Utf8ToGbk(kModule, unused));
@@ -552,6 +601,8 @@ Result Search(MainThread& main_thread, const Query& query) {
         Command command;
         if (guard::Run([&] { command = Describe(hits[i], core); }) == 0) {
             all.emplace_back(hits[i].order, std::move(command));
+        } else if (!std::ranges::count(result.unreadable, hits[i].library->file)) {
+            result.unreadable.push_back(hits[i].library->file);
         }
     }
     std::ranges::stable_sort(all, [](const auto& a, const auto& b) {
@@ -561,7 +612,9 @@ Result Search(MainThread& main_thread, const Query& query) {
         result.found.push_back(std::move(all[i].second));
     }
     for (const Library& library : main.libraries) {
-        FreeLibrary(library.module);
+        if (library.module) {
+            FreeLibrary(library.module);
+        }
     }
     return result;
 }

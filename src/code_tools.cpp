@@ -69,7 +69,7 @@ json ListPages(Workspace& workspace, const json& arguments) {
         const bool has_text = page.type != project::PageType::kForm;
         json item = {{"name", page.name},
                      {"type", PageTypeName(static_cast<int>(page.type))},
-                     {"lines", has_text ? json(page.lines) : json(nullptr)}};
+                     {"rows", has_text ? json(page.rows) : json(nullptr)}};
         if (page.is_class) {
             item["is_class"] = true;
         }
@@ -231,7 +231,8 @@ std::vector<Tool> MakeCodeTools(MainThread& main_thread) {
     std::vector<Tool> tools = {
         {"list_pages", "列出页面",
          "列出当前工程的全部页面：程序集、类、窗口，以及“全局变量”“数据类型”“DLL命令”“常量”“图片”“声音”几张固定的表。"
-         "每页给出名称、类型和行数；is_class 为 true 的是类。窗口（form）是设计界面，没有代码，lines 为 null，"
+         "每页给出名称、类型和 rows；is_class 为 true 的是类。rows 是 IDE 编辑器里的行数，只用来比较页的大小，"
+         "和 read_page 的行数不同，准确行数看 read_page 的 total_lines。窗口（form）是设计界面，没有代码，rows 为 null，"
          "它的代码在对应的窗口程序集里。",
          on_workspace(ListPages),
          Object({{"filter", Text("只列出名称匹配的页面。* 代表任意多个字符，? 代表一个字符，不区分英文大小写")}})},
@@ -271,7 +272,8 @@ std::vector<Tool> MakeCodeTools(MainThread& main_thread) {
          "用 text 整个替换，或者用 lines 按行替换、插入、删除。只核对这个声明有没有变，同一页别处被用户改过不受影响，也不会丢。"
          "对不上时不会修改，错误里直接带有最新的内容和 item_hash。写入后会重新读取核对，IDE 没有按原样接受时自动恢复原文并报错。"
          "返回新的 item_hash（删掉时为 null）和差异 diff，行号从声明的第一行数起；snapshot_id 可以交给 restore_page 恢复整页。"
-         "只修改 IDE 里的内容，不保存工程文件，用户可以撤销。IDE 会重新排版，末尾多余的空行会变少，这不算失败。",
+         "改名不会更新别处的引用，要用 search_code 找出来一起改。"
+         "只修改 IDE 里的内容，不保存工程文件，用户可以撤销。IDE 会重新排版，写入后子程序末尾的空行数量可能变化，这不算失败。",
          on_workspace(EditCodeItem, true),
          Object({{"page", page},
                  {"name", name},
@@ -289,7 +291,8 @@ std::vector<Tool> MakeCodeTools(MainThread& main_thread) {
         {"edit_page", "查找替换",
          "在一页的最新内容里查找替换，适合改几处零散的地方，不需要 hash。edits 按顺序执行，后一组看到的是前一组改过的内容；"
          "old_text 默认必须恰好出现一次，任何一组不符合就全部不执行。核对、恢复和返回的内容同 edit_code_item，"
-         "diff 的行号是整页的。常量用 write_constants 改，图片和声音用 add_resource；窗口界面不能修改。",
+         "diff 的行号是整页的。改名不会更新别处的引用，要自己找出来改；写入后子程序末尾的空行数量可能变化。"
+         "常量用 write_constants 改，图片和声音用 add_resource；窗口界面不能修改。",
          on_workspace(EditPage, true),
          Object({{"page", page},
                  {"edits", List(Object({{"old_text", Text("要替换的原文，可以跨行，缩进和标点要完全一致")},
@@ -303,7 +306,7 @@ std::vector<Tool> MakeCodeTools(MainThread& main_thread) {
         {"write_page", "写入整页",
          "用新的内容替换整页，会覆盖整页，所以要核对整页的 hash。只在大范围重写时用，平时用 edit_code_item 和 edit_page。"
          "text 要包含完整的一页，格式和 read_page 返回的一致；程序集和类的“.程序集”那一行不能改。"
-         "对不上时错误里带有最新的内容。其他同 edit_page。",
+         "对不上时错误里带有最新的内容。改名不会更新别处的引用；写入后子程序末尾的空行数量可能变化。其他同 edit_page。",
          on_workspace(WritePage, true),
          Object({{"page", page}, {"base_hash", base_hash}, {"text", Text("整页的新内容")}, {"dry_run", dry_run}},
                 {"page", "base_hash", "text"}),

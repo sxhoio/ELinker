@@ -39,7 +39,7 @@ struct WriteResult {
 // 抛 kBusy、kNoProject、kReadOnly、kNotFound、kChanged、kUnsupported 时页面没有任何改动；
 // 抛 kFailed 时可能没能恢复原文，抛 kDisabled 时中途发生了严重错误，都要让用户检查。
 // 整个修改是一步撤销，提交后工程变为“已修改”。没打开的页不会被打开，打开着的页保持光标和滚动位置。
-// 用户正在里面打字的声明不能换，抛 kBusy；同一页的其他声明可以。
+// 用户正在里面打字的声明不能换，抛 kBusy；同一页的其他声明可以。他停下几秒没有新动作，就不再算在打字。
 WriteResult WritePage(PageId id, const std::string& expected, const PageChange& change, const std::string& wanted);
 
 }  // namespace project

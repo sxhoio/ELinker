@@ -6675,7 +6675,6 @@ pull_all(FILE *fp, struct mg_connection *conn, char *buf, int len)
 {
 	int n, nread = 0;
 	double timeout = -1.0;
-	uint64_t start_time = 0, now = 0, timeout_ns = 0;
 
 	if (conn->dom_ctx->config[REQUEST_TIMEOUT]) {
 		timeout = atoi(conn->dom_ctx->config[REQUEST_TIMEOUT]) / 1000.0;
@@ -6684,8 +6683,6 @@ pull_all(FILE *fp, struct mg_connection *conn, char *buf, int len)
 		timeout = strtod(config_options[REQUEST_TIMEOUT].default_value, NULL)
 		          / 1000.0;
 	}
-	start_time = mg_get_current_time_ns();
-	timeout_ns = (uint64_t)(timeout * 1.0E9);
 
 	while ((len > 0) && STOP_FLAG_IS_ZERO(&conn->phys_ctx->stop_flag)) {
 		n = pull_inner(fp, conn, buf + nread, len, timeout);
@@ -6695,13 +6692,9 @@ pull_all(FILE *fp, struct mg_connection *conn, char *buf, int len)
 			}
 			break;
 		} else if (n == -1) {
-			/* timeout */
-			if (timeout >= 0.0) {
-				now = mg_get_current_time_ns();
-				if ((now - start_time) <= timeout_ns) {
-					continue;
-				}
-			}
+			/* ELinker: see elinker.patch. pull_inner already waited the whole
+			 * timeout without data. Do not ask the clock again: it may lag the
+			 * wait by a few milliseconds, which used to cost another timeout. */
 			break;
 		} else if (n == 0) {
 			break; /* No more data to read */
@@ -11493,6 +11486,10 @@ read_message(FILE *fp,
 		if (n == -2) {
 			/* Receive error */
 			return -1;
+		}
+		if (n == -1) {
+			/* ELinker: see elinker.patch. Same as in pull_all. */
+			return -3;
 		}
 
 		/* update clock after every read request */

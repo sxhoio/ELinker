@@ -84,14 +84,19 @@ add_executable(core_test
     tests/core_test.cpp
     tests/http_test.cpp
     tests/mcp_test.cpp)
-target_link_libraries(core_test PRIVATE core)
+target_link_libraries(core_test PRIVATE core detours)
 add_test(NAME core COMMAND core_test)
 
-foreach(name command_tool page_tool record_tool)
+foreach(name code_text command_tool page_tool record_tool)
     add_executable(${name}_test tests/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE core)
     add_test(NAME ${name} COMMAND ${name}_test)
 endforeach()
+
+# 工具清单、参数和 AI 用法说明要和文档一致。
+add_executable(tools_list_test tests/tools_list_test.cpp)
+target_link_libraries(tools_list_test PRIVATE core)
+add_test(NAME tools_list COMMAND tools_list_test "${CMAKE_SOURCE_DIR}/docs")
 
 add_executable(lib_info_test tests/lib_info_test.cpp)
 target_link_libraries(lib_info_test PRIVATE epl_sdk)

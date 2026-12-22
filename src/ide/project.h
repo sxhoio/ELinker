@@ -77,7 +77,12 @@ std::vector<Page> ListPages();
 
 // 一页的完整文本，行以 \r\n 分隔，和在 IDE 里全选复制的内容一致，
 // 但不含复制时加在最前面的“.版本”和“.支持库”行。空页返回空串。
+// 唯一的不同：屏蔽的“判断开始”写成“.' 判断开始”，不是 IDE 的“.判断开始断”。
 std::string ReadPage(PageId id);
+
+// 一页在 IDE 编辑器里占几行。不生成文本，比 ReadPage 快一个数量级。编辑器的行和文本的行不是一一对应的
+// （表头、空行、流程结束语句算法都不同），只能用来比较页的大小。
+int CountRows(PageId id);
 
 struct State {
     std::string path;  // 源文件完整路径，还没存过盘时为空

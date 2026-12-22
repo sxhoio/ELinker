@@ -4,12 +4,16 @@
 #include <imm.h>
 
 #include <algorithm>
+#include <cstring>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "ide/access.h"
 #include "ide/code_text.h"
 #include "ide/entries.h"
+#include "ide/gbk.h"
 #include "text.h"
 
 namespace project {
@@ -309,6 +313,20 @@ private:
     entries::Buffer buffer_;
 };
 
+// 编辑器里的一行，和读取时的写法相同，不带行首行尾的空格。
+std::string RowText(void* editor, int row) {
+    entries::Buffer buffer;
+    entries::InitBuffer(&buffer);
+    entries::FormatRows(static_cast<entries::PageView*>(editor), row, row, &buffer, 0);
+    std::string_view text(buffer.data, buffer.length);
+    text = text.substr(0, text.find("\r\n"));
+    const std::size_t first = text.find_first_not_of(' ');
+    std::string result(first == std::string_view::npos ? text.substr(0, 0)
+                                                       : text.substr(first, text.find_last_not_of(' ') - first + 1));
+    entries::FreeBuffer(&buffer);
+    return result;
+}
+
 HWND WindowOf(const void* editor) {
     return editor ? Field<HWND>(editor, kEditorWindow) : nullptr;
 }
@@ -395,29 +413,32 @@ struct Slot {
     int rows;
     bool printed;
     bool folded;  // 子程序被用户折叠进一组，整组的行都算在第一个上
-    const void* sub;  // 子程序对象，其他声明为空
+    void* sub;    // 子程序对象，其他声明为空
 };
 using Slots = std::vector<Slot>;
 
 constexpr int kTableHead = 3;  // 有内容的表格前面多出的行：标题、内容、下一级标题
 constexpr int kEmptyTableHead = 2;
 
-void Add(Slots& slots, int& row, int rows, bool printed, bool folded = false, const void* sub = nullptr) {
+void Add(Slots& slots, int& row, int rows, bool printed, bool folded = false, void* sub = nullptr) {
     slots.push_back({row, rows, printed, folded, sub});
     row += rows;
 }
 
+// 记录集合里第 index 个变量的编号和名称。
+std::pair<std::uint32_t, const char*> VarAt(void* records, int index) {
+    const int count = RecordCount(records);
+    const auto* data = Field<const std::uint32_t*>(records, 0x10);
+    const void* record = reinterpret_cast<const std::byte*>(data + 2 * count) + data[count + index] + 4;
+    return {data[index], Virtual<const char*>(records, 0x14, record)};
+}
+
 // 记录集合里的变量，每个占一行。
 void AddVars(Slots& slots, int& row, void* records, bool skip_hidden) {
-    const int count = RecordCount(records);
-    const auto* data = count ? Field<const std::uint32_t*>(records, 0x10) : nullptr;
-    for (int i = 0; i < count; ++i) {
-        if (skip_hidden && Virtual<int>(records, 0x1C, i)) {
-            continue;
+    for (int i = 0; i < RecordCount(records); ++i) {
+        if (!skip_hidden || !Virtual<int>(records, 0x1C, i)) {
+            Add(slots, row, 1, *VarAt(records, i).second != '\0');
         }
-        const void* record = reinterpret_cast<const std::byte*>(data + 2 * count) + data[count + i] + 4;
-        const char* name = Virtual<const char*>(records, 0x14, record);
-        Add(slots, row, 1, *name != '\0');
     }
 }
 
@@ -457,7 +478,7 @@ Slots BlockSlots(PageId id, void* editor) {
         const auto* ids = count ? Field<const std::uint32_t*>(assembly, 0x34) : nullptr;
         int depth = 0;
         for (std::uint32_t i = 0; i < count; ++i) {
-            const void* sub = subs.find(ids[i]);
+            void* sub = subs.find(ids[i]);
             const auto flags = Field<std::uint32_t>(sub, 0x10);
             const bool group_start = flags & 0x10;
             const bool group_end = flags & 0x20;
@@ -558,36 +579,130 @@ void ChangeSubs(void* editor, const Slots& slots, Range range, bool insert, Pack
     }
 }
 
-// 屏蔽刚写入的流程语句。屏蔽标志只对检查过的语句有效，所以要先检查。
-void MaskFlows(PageId id, void* editor, int first_slot, const BlockChange& change) {
-    if (change.masked.empty()) {
-        return;
-    }
-    const Slots slots = BlockSlots(id, editor);
-    std::vector<int> flows;  // 流程语句所在的行
-    for (int i = first_slot; i < std::min(first_slot + change.added, static_cast<int>(slots.size())); ++i) {
+// ---------------------------------------------------------------- 屏蔽的流程语句
+
+constexpr int kStatementFlags = 7;  // 标志在语句里的位置
+constexpr int kMaskedFlag = 0x20;
+constexpr int kUncheckedFlag = 0x40;  // 还是原文，没有检查过或者检查不通过
+
+// 子程序里的一条流程语句：如果、如果真、判断、循环首或循环尾。
+struct Flow {
+    void* sub;
+    int index;  // 第几条语句
+    int row;
+
+    // 语句的数据会因为前面的语句改变而移动，所以每次都重新取。
+    int offset() const { return Field<const int*>(sub, 0x60)[index]; }
+    const char* data() const { return Field<const char*>(sub, 0xC4) + offset(); }
+    int flags() const { return Field<std::uint16_t>(data(), kStatementFlags); }
+};
+
+std::vector<Flow> Flows(const Slots& slots, Range range) {
+    std::vector<Flow> flows;
+    for (int i = range.begin; i < std::min(range.end, static_cast<int>(slots.size())); ++i) {
         const Slot& slot = slots[i];
         const int count = CodeRows(slot.sub);
-        if (count == 0) {
-            continue;
-        }
-        const auto* offsets = Field<const std::uint32_t*>(slot.sub, 0x60);
-        const auto* code = Field<const unsigned char*>(slot.sub, 0xC4);
         for (int k = 0; k < count; ++k) {
-            const int tag = code[offsets[k]];
-            if (tag == 0x6B || tag == 0x6C || tag == 0x6E || tag == 0x70 || tag == 0x71) {  // 如果、如果真、判断、循环首、循环尾
-                flows.push_back(slot.row + slot.rows - count + k);
+            const Flow flow{slot.sub, k, slot.row + slot.rows - count + k};
+            const int tag = *flow.data();
+            if (tag == 0x6B || tag == 0x6C || tag == 0x6E || tag == 0x70 || tag == 0x71) {
+                flows.push_back(flow);
             }
         }
     }
-    for (const int index : change.masked) {
-        if (index < static_cast<int>(flows.size())) {
-            entries::CheckStatement(editor, flows[index], 0, 0, 1);
-            entries::ClearSelection(editor, nullptr, 1, 0);
-            entries::SelectRows(editor, flows[index], flows[index]);
-            entries::MaskStatements(editor, 1);
+    return flows;
+}
+
+// 参数和局部变量：work(编号, 名称)。
+template <class Work>
+void ForEachLocal(void* sub, Work work) {
+    for (const std::size_t offset : {0x38, 0x18}) {
+        void* const records = &Field<std::byte>(sub, offset);
+        for (int i = 0; i < RecordCount(records); ++i) {
+            const auto [id, name] = VarAt(records, i);
+            work(id, name);
         }
     }
+}
+
+// 将要被换掉的子程序里，一条屏蔽的流程语句。
+struct MaskedFlow {
+    std::string text;  // 去掉屏蔽后的写法
+    std::string data;
+    std::vector<std::pair<std::size_t, std::string>> locals;  // data 里的参数和局部变量编号：位置、名称
+};
+
+std::vector<MaskedFlow> CopyMasked(void* editor, const Slots& slots, Range range) {
+    constexpr char kVariable = 0x38;  // 表达式里后面跟着变量编号的标记
+    std::vector<MaskedFlow> copies;
+    for (const Flow& flow : Flows(slots, range)) {
+        if ((flow.flags() & (kMaskedFlag | kUncheckedFlag)) != kMaskedFlag) {
+            continue;
+        }
+        MaskedFlow copy{code_text::Unmask(RowText(editor, flow.row)),
+                        {flow.data(), static_cast<std::size_t>(entries::GetStatementSize(flow.data()))}, {}};
+        ForEachLocal(flow.sub, [&](std::uint32_t id, const char* name) {
+            char token[5] = {kVariable};
+            std::memcpy(token + 1, &id, sizeof(id));
+            for (std::size_t at = 0; (at = copy.data.find(token, at, sizeof(token))) != std::string::npos; at += sizeof(token)) {
+                copy.locals.emplace_back(at + 1, name);
+            }
+        });
+        copies.push_back(std::move(copy));
+    }
+    return copies;
+}
+
+// 把刚写入的 flow 换成原来那条屏蔽的语句。参数和局部变量在新的子程序里换了编号，按名称改过来。
+void PutBack(const Flow& flow, MaskedFlow copy) {
+    ForEachLocal(flow.sub, [&](std::uint32_t id, const char* name) {
+        for (const auto& [at, local] : copy.locals) {
+            if (local == name) {
+                std::memcpy(&copy.data[at], &id, sizeof(id));
+            }
+        }
+    });
+    entries::Buffer buffer;
+    entries::InitBuffer(&buffer);
+    if (entries::AppendBuffer(&buffer, copy.data.data(), static_cast<int>(copy.data.size()))) {
+        entries::ReplaceStatement(0, flow.sub, flow.offset(), &buffer);
+    }
+    entries::FreeBuffer(&buffer);
+}
+
+// 屏蔽刚写入的流程语句。有不能屏蔽的就返回第一条，没有时为空。
+//
+// 屏蔽的代码里常有 IDE 已经认不出的名称（子程序删掉了、缺模块），重新检查通不过。
+// 所以和原来相同的语句直接用原来的数据，只有新写的才检查。
+std::string MaskFlows(PageId id, void* editor, int first_slot, const BlockChange& change,
+                      const std::vector<MaskedFlow>& copies) {
+    if (change.masked.empty()) {
+        return {};
+    }
+    const std::vector<Flow> flows = Flows(BlockSlots(id, editor), {first_slot, first_slot + change.added});
+    for (const int index : change.masked) {
+        if (index >= static_cast<int>(flows.size())) {
+            break;
+        }
+        const Flow& flow = flows[index];
+        const std::string text = RowText(editor, flow.row);
+        const auto copy = std::ranges::find(copies, text, &MaskedFlow::text);
+        if (copy != copies.end()) {
+            PutBack(flow, *copy);
+            if (code_text::Unmask(RowText(editor, flow.row)) != text) {
+                return text;  // 它用到的局部变量这次被删掉了
+            }
+            continue;
+        }
+        entries::CheckStatement(editor, flow.row, 0, 0, 1);
+        if (flow.flags() & kUncheckedFlag) {
+            return text;
+        }
+        entries::ClearSelection(editor, nullptr, 1, 0);
+        entries::SelectRows(editor, flow.row, flow.row);
+        entries::MaskStatements(editor, 1);
+    }
+    return {};
 }
 
 // 数据类型和 DLL 命令：插入点就是选中的第一项，选中的会被删掉。
@@ -626,46 +741,101 @@ int UndoPosition() {
 
 // IDE 没有单独的行内编辑框，用户打的每个字立即成为工程的内容，各自提交。所以没有“还没写进工程的内容”会丢，
 // 要防的只是把他此刻正在打字的那个声明换掉。
+//
+// IDE 没有“正在打字”的标志，也不记录修改的时间，只能这样判断：
+//   1. 撤销记录里，光标处的那一步是不是用户改的。ELinker 在自己的每一步里留了记号，所以分得清。
+//   2. 和上次看到时相比，他有没有新动作。一直没有，满 kPause 就算停下了。
+
+constexpr ULONGLONG kPause = 5000;  // 毫秒
+
+// 撤销记录由一条条记录组成：2 字节类型、4 字节长度、内容。撤销和重做时，IDE 跳过不认识的类型。
+constexpr std::size_t kRecordHead = 6;
+constexpr std::uint16_t kStepBegin = 1;
+constexpr std::uint16_t kStepEnd = 2;
+constexpr std::uint16_t kInsertStatement = 101;
+constexpr std::uint16_t kInsertVar = 306;
+constexpr std::uint16_t kOwnMark = 0x7E17;  // ELinker 的记号，没有内容
+
+constexpr std::size_t kUndoLog = 0x0C;         // 撤销对象里已经提交的记录，后面可能有能重做的步骤
+constexpr std::size_t kPendingRecords = 0x20;  // 还没提交的记录
+
+struct Step {
+    std::string_view begun;  // 开始和结束时的视图状态
+    std::string_view ended;
+    bool own = false;      // ELinker 写入的
+    bool new_row = false;  // 多了语句或变量，例如按了回车
+};
+
+// 读出 at 处的一步，并把 at 移到它后面。没有完整的一步时返回空。
+std::optional<Step> NextStep(std::string_view log, std::size_t& at) {
+    Step step;
+    while (at + kRecordHead <= log.size()) {
+        const auto type = Field<std::uint16_t>(log.data() + at, 0);
+        const auto size = Field<std::uint32_t>(log.data() + at, 2);
+        at += kRecordHead;
+        if (size > log.size() - at) {
+            break;
+        }
+        const std::string_view content = log.substr(at, size);
+        at += size;
+        if (type == kStepBegin) {
+            step = {content};
+        } else if (type == kStepEnd) {
+            step.ended = content;
+            return step;
+        }
+        step.own |= type == kOwnMark;
+        step.new_row |= type == kInsertStatement || type == kInsertVar;
+    }
+    return std::nullopt;
+}
 
 std::string View(void* editor) {
     ViewState view(editor);
     return {view.get()->data, view.get()->length};
 }
 
-int g_own_undo_position = -1;  // ELinker 最近一次写入提交后的位置
-std::string g_typing_view;     // ELinker 写入时用户正在打字，这是写入后他的视图状态
-
-// 最后一次修改是在光标所在的这一格里做的，而且光标还停在改完的位置。离开这一行、按回车、粘贴几行都不算。
-//
-// 撤销记录由一条条记录组成：2 字节类型、4 字节长度、内容。每一步以类型 1 开头、类型 2 结尾，内容是当时的视图状态：
-// 页、行、列，然后是 4 字节的选择起点和 4 字节的光标位置，再后面是选中的行。
-bool IsWhereLastEdited(void* editor, const std::string& view) {
-    constexpr std::size_t kHead = 6;
+// 最近一步是用户在光标所在的地方改的，或者他刚撤销了在这里改的一步。改完离开了这一行的不算。
+bool EditedHere(void* editor) {
+    // 视图状态：页、行、列，然后是 4 字节的选择起点和 4 字节的光标位置，再后面是选中的行。
     constexpr std::size_t kPosition = 8;
+    const std::string view = View(editor);
     if (Field<std::uint32_t>(editor, kSelectionBytes) != 0 || view.size() < kPosition) {
         return false;
     }
-    const auto& log = Field<entries::Buffer>(entries::kUndo, 0x0C);
-    const std::size_t end = std::min<std::size_t>(static_cast<std::size_t>(std::max(UndoPosition(), 0)), log.length);
-    std::string_view begun;
-    std::string_view ended;
-    for (std::size_t at = 0; at + kHead <= end;) {
-        const char* const record = log.data + at;
-        const std::uint32_t size = Field<std::uint32_t>(record, 2);
-        if (size > end - at - kHead) {
+    const std::string_view cell = std::string_view(view).substr(0, view.size() - kPosition);
+    const auto by_user = [&](const Step& step) {
+        return !step.own && (step.new_row || (step.begun.starts_with(cell) && step.ended.starts_with(cell)));
+    };
+    const auto& buffer = Field<entries::Buffer>(entries::kUndo, kUndoLog);
+    const std::string_view log(buffer.data, buffer.length);
+    const auto position = static_cast<std::size_t>(std::max(UndoPosition(), 0));
+    std::size_t at = 0;
+    while (at < position) {
+        const std::optional<Step> done = NextStep(log, at);
+        if (!done) {
             return false;
         }
-        const int type = Field<std::uint16_t>(record, 0);
-        if (type == 1 || type == 2) {
-            (type == 1 ? begun : ended) = {record + kHead, size};
+        if (at == position && done->ended == view && by_user(*done)) {
+            return true;
         }
-        at += kHead + size;
     }
-    const std::string_view cell = std::string_view(view).substr(0, view.size() - kPosition);
-    return ended == view && begun.starts_with(cell);
+    const std::optional<Step> undone = NextStep(log, at);
+    return undone && undone->begun == view && by_user(*undone);
 }
 
-// 用户是不是正在 editor 里打字。切换到别的程序以后不算，否则他改完一行就让 AI 接着改时会一直被拒绝。
+struct Typing {
+    std::string state;    // 上次看到用户在打字时的样子
+    ULONGLONG since = 0;  // 从什么时候起没有新动作
+};
+Typing g_typing;
+
+// 用户打字、撤销或移动光标，这个值就会变。
+std::string TypingState(void* editor) {
+    return std::to_string(UndoPosition()) + ' ' + View(editor) + RowText(editor, Field<int>(editor, kCaretRow));
+}
+
+// 用户是不是正在 editor 里打字。切换到别的程序以后不算，否则他改完一行就让 AI 接着改时会被拒绝。
 bool IsTyping(void* editor) {
     const HWND window = WindowOf(editor);
     if (!window || GetFocus() != window) {
@@ -674,12 +844,19 @@ bool IsTyping(void* editor) {
     if (const HIMC context = ImmGetContext(window)) {
         const LONG composing = ImmGetCompositionStringW(context, GCS_COMPSTR, nullptr, 0);
         ImmReleaseContext(window, context);
-        if (composing > 0) {
-            return true;  // 输入法里有还没上屏的字
+        if (composing > 0) {  // 输入法里有还没上屏的字
+            g_typing = {TypingState(editor), GetTickCount64()};
+            return true;
         }
     }
-    const std::string view = View(editor);
-    return view == g_typing_view || (UndoPosition() != g_own_undo_position && IsWhereLastEdited(editor, view));
+    std::string state = TypingState(editor);
+    if (state != g_typing.state) {
+        if (!EditedHere(editor)) {
+            return false;
+        }
+        g_typing = {std::move(state), GetTickCount64()};
+    }
+    return GetTickCount64() - g_typing.since < kPause;
 }
 
 bool Overlaps(const Slots& slots, Range range, int row) {
@@ -696,7 +873,7 @@ void Revert(int position) {
             break;
         }
     }
-    Field<entries::Buffer>(entries::kUndo, 0x0C).length = static_cast<std::uint32_t>(UndoPosition());
+    Field<entries::Buffer>(entries::kUndo, kUndoLog).length = static_cast<std::uint32_t>(UndoPosition());
 }
 
 }  // namespace
@@ -762,7 +939,7 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
         if (const int row = Field<int>(editor, kCaretRow);
             typing && current == editor && (Overlaps(var_slots, *var_range, row) || Overlaps(slots, *range, row))) {
             reason = Reason::kBusy;
-            problem = "用户正在编辑要修改的这一处，没有修改。请稍后再试；如果一直这样，请让用户把光标移到别的地方";
+            problem = "用户正在编辑要修改的这一处，没有修改。他停下 " + std::to_string(kPause / 1000) + " 秒后就能改，请过几秒再试";
             return;
         }
 
@@ -773,6 +950,8 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
         {
             ViewState view(editor);
             entries::BeginUndo(entries::kUndo, view.get());
+            constexpr char kMark[kRecordHead] = {kOwnMark & 0xFF, kOwnMark >> 8};
+            entries::AppendBuffer(&Field<entries::Buffer>(entries::kUndo, kPendingRecords), kMark, sizeof(kMark));
         }
         entries::ClearSelection(editor, nullptr, 1, 0);
         // 记录行数变化，好把用户的光标移到对应的位置。
@@ -788,12 +967,15 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
                   [&] { ChangeVars(editor, var_slots, *var_range, kTableHead, change.vars.added > 0, vars); });
             slots = BlockSlots(id, editor);  // 后面的行号变了
         }
+        std::string unchecked;
         if (!change.blocks.empty()) {
             const bool insert = change.blocks.added > 0;
+            const std::vector<MaskedFlow> copies =
+                change.blocks.masked.empty() ? std::vector<MaskedFlow>() : CopyMasked(editor, slots, *range);
             apply(slots, *range, RowCount(editor), [&] {
                 if (id.type == PageType::kCode) {
                     ChangeSubs(editor, slots, *range, insert, blocks);
-                    MaskFlows(id, editor, range->begin, change.blocks);
+                    unchecked = MaskFlows(id, editor, range->begin, change.blocks, copies);
                 } else if (id.type == PageType::kGlobalVar) {
                     ChangeVars(editor, slots, *range, 1, insert, blocks);
                 } else {
@@ -812,18 +994,22 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
         }
 
         FormatPage(id, result.text);
-        result.matched = code_text::SameCode(result.text, wanted);
+        result.matched = unchecked.empty() && code_text::SameCode(result.text, wanted);
         if (!result.matched) {
             Revert(undo_position);
             std::string restored;
             if (!FormatPage(id, restored) || restored != expected) {
                 reason = Reason::kFailed;
                 problem = "写入的结果不对，而且没能恢复原来的内容。请让用户检查这一页，必要时用备份恢复";
+            } else if (!unchecked.empty()) {
+                problem = "不能屏蔽“" + GbkToUtf8(unchecked) + "”，没有修改。IDE 只能屏蔽它认得的流程语句，"
+                          "这一条里可能有不存在的名称或写错的地方。可以改成普通注释：去掉开头的点，它的“否则”“结束”等行也去掉";
             }
             return;
         }
-        g_own_undo_position = UndoPosition();
-        g_typing_view = typing ? View(current) : std::string();
+        if (typing) {
+            g_typing.state = TypingState(current);  // 只是 ELinker 改了别处，他没有新动作
+        }
     });
     if (code != 0) {
         Fail("修改页", code, touched);

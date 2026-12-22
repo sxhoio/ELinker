@@ -135,7 +135,7 @@ void Remove(int index, PageType type) {
     RemoveRecords(&Records(), index, index);
 }
 
-// 常量、图片和声音合计的上限。实测合计 192 MB 还能保存工程，224 MB 时 IDE 一保存就崩溃，没保存的内容全部丢失。
+// 常量、图片和声音合计的上限。实测合计 192 MB 还能保存工程，224 MB 时 IDE 一保存就弹框，随后退出，没保存的内容全部丢失。
 constexpr std::size_t kLargestTotal = 128 << 20;
 
 bool TooLarge(const std::vector<RecordChange>& changes) {
@@ -305,7 +305,7 @@ void ChangeRecords(PageType type, const std::vector<RecordChange>& changes) {
             }
         }
         if (TooLarge(changes)) {
-            problem = "图片、声音和常量合计不能超过 128 MB，再大 IDE 保存工程时会崩溃，没有修改。请先删掉不用的，或者把文件放在程序外面";
+            problem = "图片、声音和常量合计不能超过 128 MB，再大 IDE 保存工程时会出错退出，没有修改。请先删掉不用的，或者把文件放在程序外面";
             return;
         }
         if (!HasMemory(changes)) {

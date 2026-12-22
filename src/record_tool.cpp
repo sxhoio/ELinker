@@ -259,7 +259,8 @@ std::vector<Tool> MakeRecordTools(MainThread& main_thread, std::shared_ptr<Works
          "新增、修改、删除常量，含长文本常量。一批改动要么全部成功，要么全部不改，是一步撤销；不保存工程。"
          "修改和删除已有常量要带 item_hash，对不上时不改，错误里带有最新内容。"
          "要改值或改名就直接改，不要先删再加，否则旧引用以后不会跟着改名。"
-         "改名：IDE 检查过的代码会自动用新名称；刚写入还没编译过的仍是旧名称，改名后用 search_code 搜一遍“#旧名称”。"
+         "改名：编译检查过的代码会自动用新名称。但某个子程序只要被工具写过、还没编译，它里面所有的引用都不会跟着改名，"
+         "包括原来编译过的行。改名后用 search_code 搜一遍“#旧名称”。"
          "删除：代码里仍显示旧名称，编译时报错并给出行号。"
          "名称不能和图片、声音、模块或支持库的常量重名。带换行的文本自动存成长文本；存成数值会变样的大整数会被拒绝，改用 text。",
          on_workspace(WriteConstants, true),
@@ -271,8 +272,10 @@ std::vector<Tool> MakeRecordTools(MainThread& main_thread, std::shared_ptr<Works
          on_workspace(ListResources),
          Object({{"type", Choice({"picture", "sound"}, "只列图片或声音。默认都列")}})},
         {"add_resource", "加入图片或声音",
-         "把一个文件加成图片或声音资源，原样保存，不检查也不转换格式，最大 64 MB。"
-         "同名的已经存在时要带上它的 item_hash 才会替换内容，代码里的引用不受影响；不要先删再加。图片组不能替换。"
+         "把一个文件加成图片或声音资源，原样保存，不检查也不转换格式。单个文件最大 64 MB，图片、声音和常量合计最大 128 MB。"
+         "加入大文件会挤掉用户更早的撤销步骤，但最近一步总能撤销。"
+         "同名的已经存在时要带上它的 item_hash 才会替换内容，代码里的引用不受影响；不要先删再加。"
+         "图片组只能列出和导出；加入以 MITL 开头的文件会变成图片组，之后不能再用工具替换或删除。"
          "名称不能和常量重名。只改 IDE 里的工程，不保存。",
          on_workspace(AddResource, true),
          Object({{"type", kind},

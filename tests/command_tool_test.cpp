@@ -1,6 +1,8 @@
 // search_commands 的结果整理和参数核对。用手写的数据，不需要 IDE。
 #include <windows.h>
 
+#include <epl_sdk.h>
+
 #include <algorithm>
 
 #include "arguments.h"
@@ -186,6 +188,27 @@ void TestTool() {
     CHECK(refused);
 }
 
+// 事件数组有两种结构：旧的 20 字节，新的 24 字节，靠每项的 EV_IS_VER2 区分。
+void TestEvents() {
+    const auto text = [](const char* value) { return const_cast<char*>(value); };
+    EVENT_INFO old[3] = {};
+    EVENT_INFO2 newer[3] = {};
+    const char* const names[] = {"first", "second", "third"};
+    for (int i = 0; i < 3; ++i) {
+        old[i].m_szName = text(names[i]);
+        old[i].m_szExplain = text("explain");
+        newer[i].m_szName = text(names[i]);
+        newer[i].m_szExplain = text("explain");
+        newer[i].m_dwState = static_cast<DWORD>(EV_IS_VER2);
+    }
+    const std::vector<std::string> all = {"first", "second", "third"};
+    CHECK(commands::EventNames(old, 3) == all);
+    CHECK(commands::EventNames(newer, 3) == all);
+    old[1].m_dwState = EV_IS_HIDED;
+    CHECK((commands::EventNames(old, 3) == std::vector<std::string>{"first", "third"}));
+    CHECK(commands::EventNames(nullptr, 3).empty() && commands::EventNames(old, 0).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -199,5 +222,6 @@ int main() {
     TestMixedList();
     TestSpecialCharacters();
     TestTool();
+    TestEvents();
     return Failures();
 }

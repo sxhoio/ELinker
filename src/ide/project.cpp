@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "ide/access.h"
+#include "ide/code_text.h"
 #include "ide/entries.h"
 #include "ide_info.h"
 
@@ -76,8 +77,8 @@ void CheckAccess() {
     }
 }
 
-bool FormatPage(PageId id, std::string& text) {
-    entries::PageView view{};
+// 找不到这一页时返回 false。
+bool MakeView(PageId id, entries::PageView& view) {
     view.type = static_cast<std::uint32_t>(id.type);
     view.data_types = Part(kDataTypes);
     view.global_vars = Part(kGlobalVars);
@@ -90,6 +91,14 @@ bool FormatPage(PageId id, std::string& text) {
             return false;
         }
     }
+    return true;
+}
+
+bool FormatPage(PageId id, std::string& text) {
+    entries::PageView view{};
+    if (!MakeView(id, view)) {
+        return false;
+    }
     entries::Buffer buffer;
     entries::InitBuffer(&buffer);
     // 先取行数：它会清理程序集里已失效的子程序编号，取文本时不再检查这一点。
@@ -99,6 +108,10 @@ bool FormatPage(PageId id, std::string& text) {
     }
     text.assign(buffer.data, buffer.length);
     entries::FreeBuffer(&buffer);
+    // 读、算 hash、写入前核对和恢复都经过这里，所以看到的是同一种写法。
+    if (id.type == PageType::kCode) {
+        text = code_text::ShowMaskedSwitch(text);
+    }
     return true;
 }
 
@@ -232,6 +245,26 @@ std::string ReadPage(PageId id) {
         throw Error(Reason::kNotFound, "找不到这一页，它可能已经被删除，请重新列出页");
     }
     return text;
+}
+
+int CountRows(PageId id) {
+    CheckAccess();
+    if (id.type == PageType::kForm) {
+        throw Error(Reason::kNoText, "窗口设计页没有代码文本");
+    }
+    int rows = 0;
+    bool found = false;
+    Protect("读取页", [&] {
+        entries::PageView view{};
+        found = MakeView(id, view);
+        if (found) {
+            rows = entries::GetRowCount(&view);
+        }
+    });
+    if (!found) {
+        throw Error(Reason::kNotFound, "找不到这一页，它可能已经被删除，请重新列出页");
+    }
+    return rows;
 }
 
 void CheckWritable() {

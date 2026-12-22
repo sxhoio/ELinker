@@ -300,13 +300,18 @@ std::string Workspace::ReadRaw(const Target& page) {
 Workspace::PageList Workspace::ListPages(const std::string& filter) {
     PageList list;
     list.project_path = GbkToUtf8(main_thread_.Call(project::GetState).path);
-    for (const Target& page : FindPages(filter)) {
-        int lines = 0;
-        if (page.id.type != PageType::kForm) {
-            const std::string text = ReadRaw(page);
-            lines = static_cast<int>(code_text::Lines(text).size());
+    const std::vector<Target> pages = FindPages(filter);
+    // 只数行，不取全文：大工程取全部页的文本要几十毫秒。数行很快（大工程 90 页共约 4 毫秒），
+    // 一次在主线程数完，省掉每页往返一次的排队时间。
+    const std::vector<int> rows = main_thread_.Call([&] {
+        std::vector<int> counted;
+        for (const Target& page : pages) {
+            counted.push_back(page.id.type == PageType::kForm ? 0 : project::CountRows(page.id));
         }
-        list.pages.push_back({page.name, page.id.type, page.is_class, lines});
+        return counted;
+    });
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        list.pages.push_back({pages[i].name, pages[i].id.type, pages[i].is_class, rows[i]});
     }
     return list;
 }
@@ -324,12 +329,26 @@ Workspace::SearchResult Workspace::Search(const SearchOptions& options) {
             pattern = code_text::AsciiLower(pattern);
         }
     }
+    // 页的原始文本是 GBK。先在上面直接找，确实可能命中的页才转成 UTF-8。按字节找只会多不会漏。
+    std::vector<std::string> raw_patterns;
+    for (const std::string& pattern : patterns) {
+        std::string bad;
+        if (const std::optional<std::string> gbk = Utf8ToGbk(pattern, bad)) {
+            raw_patterns.push_back(options.case_insensitive ? code_text::AsciiLower(*gbk) : *gbk);
+        }
+    }
     SearchResult result{{}, 0};
     for (const Target& page : FindPages(options.page)) {
         if (page.id.type == PageType::kForm) {
             continue;
         }
-        const std::string text = WithoutReturns(GbkToUtf8(ReadRaw(page)));
+        const std::string raw = ReadRaw(page);
+        const std::string folded = options.case_insensitive ? code_text::AsciiLower(raw) : std::string();
+        const std::string_view haystack = options.case_insensitive ? folded : raw;
+        if (std::ranges::none_of(raw_patterns, [&](const std::string& each) { return haystack.find(each) != haystack.npos; })) {
+            continue;
+        }
+        const std::string text = WithoutReturns(GbkToUtf8(raw));
         const std::string lowered = options.case_insensitive ? code_text::AsciiLower(text) : std::string();
         std::map<int, std::vector<int>> hits;  // 行号 → 命中的文本
         for (std::size_t i = 0; i < patterns.size(); ++i) {

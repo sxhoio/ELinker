@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "compile/compile.h"
+#include "ide/code_text.h"
 #include "ide.h"
 #include "ide/entries.h"
 #include "ide/gbk.h"
@@ -56,7 +57,7 @@ compile::Host::Line ReadEditorLine(entries::PageView page, int row) {
         return line;
     }
     const std::string all = FormatRows(page, 0, count - 1);
-    line.text = GbkToUtf8(all);
+    line.text = code_text::ShowMaskedSwitch(GbkToUtf8(all));  // 和 read_page 的写法一致
     std::erase(line.text, '\r');
     // 两种行不是一一对应：表头和名称共用一行文本，子程序之间的空行、流程结束语句不占编辑器的行。
     // 所以转出开头到这一行为止的文本，这一行就在末尾，后面最多还有自动补上的流程结束语句。
@@ -154,6 +155,7 @@ Tool MakeCompileTool(MainThread& main_thread) {
         "期间 IDE 没有响应，其他工具会返回“正在编译”。只有确实生成了新文件，ok 才为 true；失败时 output_path 原有的文件不受影响。"
         "diagnostics 是错误信息和出错的页面、行号（和 read_page 一致，不能确定时为 null）；output 是 IDE 输出的原文；"
         "prompts 是编译期间 IDE 弹出的提示和 ELinker 代为做出的选择。"
+        "没有被调用的子程序也会参与编译检查，不需要为了检查而添加调用。"
         "代码有错时，IDE 会像用户自己编译一样打开出错的页面，光标停在出错的位置。暂不支持编译易模块，也不支持编译成和工程自身不同的类型。",
         [&main_thread, host, ide_window](int, const json& arguments) {
             RequireNotCompiling();
@@ -170,7 +172,7 @@ Tool MakeCompileTool(MainThread& main_thread) {
         },
         Object({{"output_path", Text("输出文件的完整路径，所在目录必须已经存在。没有扩展名时按类型补上")},
                 {"target", Choice(std::move(targets), "编译成什么：auto 是工程自身的类型，默认；win_exe 窗口程序，"
-                                                      "win_console_exe 控制台程序，win_dll 动态库，ecom 易模块。"
+                                                      "win_console_exe 控制台程序，win_dll 动态库；ecom（易模块）暂不支持。"
                                                       "目前只能是工程自身的类型，一般不用给出")},
                 {"static", Flag("是否静态编译，默认 true。静态编译的程序不依赖支持库文件，但编译更慢")}},
                {"output_path"}),

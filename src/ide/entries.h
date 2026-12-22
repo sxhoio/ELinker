@@ -93,6 +93,11 @@ inline const auto MaskStatements = reinterpret_cast<void(__thiscall*)(void* edit
 // 检查一条还是原文的语句，把它转成正式语句，和用户离开这一行时一样。
 inline const auto CheckStatement =
     reinterpret_cast<int(__thiscall*)(void* editor, int row, int column, int, int)>(0x4D0420);
+// 一条语句的数据长度，包括开头的标记字节。
+inline const auto GetStatementSize = reinterpret_cast<int(__cdecl*)(const void* statement)>(0x4CB5C0);
+// 把子程序代码里 offset 处的语句换成 statement 里的数据，并记入撤销。sub_id 为 0 时由它自己查。
+inline const auto ReplaceStatement =
+    reinterpret_cast<void(__cdecl*)(std::uint32_t sub_id, void* sub, int offset, Buffer* statement)>(0x4CEB70);
 
 // ---------------------------------------------------------------- 撤销
 

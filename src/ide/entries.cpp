@@ -64,6 +64,10 @@ const Entry kEntries[] = {
     {"检查语句", Address(CheckStatement),
      "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 83 EC 14 8D 44 24 04 8D 54 24 0C 53 55 56 8B 5C "
      "24 30"},
+    {"取语句长度", Address(GetStatementSize),
+     "56 8B 74 24 08 8A 06 50 E8 ?? ?? ?? ?? 83 C4 04 85 C0 75 07 B8 01 00 00 00 5E C3 57 8D 7E 01"},
+    {"替换语句", Address(ReplaceStatement),
+     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC BC 03 00 00 8B 8C 24 D8 03 00 00 53"},
     {"开始撤销事务", Address(BeginUndo),
      "53 55 56 8B F1 57 8D 7E 20 8B CF E8 ?? ?? ?? ?? 6A 01 8B CF C7 46 34 00 00 00 00"},
     {"提交撤销事务", Address(CommitUndo),

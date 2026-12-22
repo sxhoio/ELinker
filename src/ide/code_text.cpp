@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <optional>
+#include <utility>
 
 #include "ide/gbk.h"
+#include "text.h"
 
 namespace code_text {
 namespace {
@@ -28,6 +30,19 @@ std::string At(int line) {
 
 // ---------------------------------------------------------------- 比较
 
+// IDE 有个毛病：屏蔽的“.' 判断开始 (…)”会输出成“.判断开始断 (…)”，因为它把开头的“' 判”当成“判断”换掉了。
+// 两种写法是同一条语句，统一成前一种。
+std::string FixMaskedSwitch(std::string_view line) {
+    static const std::pair<std::string, std::string> kForms[] = {
+        {".判断开始断", ".' 判断开始"}, {ToGbk(L".判断开始断"), ToGbk(L".' 判断开始")}};
+    for (const auto& [wrong, right] : kForms) {
+        if (line.starts_with(wrong)) {
+            return right + std::string(line.substr(wrong.size()));
+        }
+    }
+    return std::string(line);
+}
+
 // 去掉 IDE 会重新排版的部分。空行得到空串。
 std::string Normalize(std::string_view line) {
     if (line.ends_with('\r')) {
@@ -35,7 +50,7 @@ std::string Normalize(std::string_view line) {
     }
     line = Trim(line);
     if (!line.starts_with('.') || line.find('(') != std::string_view::npos) {
-        return std::string(line);
+        return FixMaskedSwitch(line);
     }
     // 声明行：去掉逗号两边的空格，再去掉末尾多余的逗号。流程语句都有括号，不会走到这里。
     std::string result;
@@ -172,20 +187,6 @@ bool IsFlow(std::string_view line) {
     return std::ranges::none_of(kNotFlow, [&](auto word) { return IsDeclaration(line, word); });
 }
 
-// 被屏蔽的流程语句去掉屏蔽后的写法，没有屏蔽时返回空。
-// 正常是“.' 如果真 (…)”；IDE 有个毛病，会把屏蔽的“.判断开始”输出成“.判断开始断”。
-std::string Unmask(std::string_view line) {
-    constexpr std::string_view kMask = ".' ";
-    constexpr std::string_view kMaskedSwitch = ".判断开始断";
-    if (line.starts_with(kMask)) {
-        return "." + std::string(line.substr(kMask.size()));
-    }
-    if (line.starts_with(kMaskedSwitch)) {
-        return ".判断开始" + std::string(line.substr(kMaskedSwitch.size()));
-    }
-    return {};
-}
-
 // 把要写入的声明块转成 GBK。
 std::string Encode(const std::vector<Block>& blocks, project::BlockChange& change) {
     int flows = 0;
@@ -223,6 +224,30 @@ std::string Encode(const std::vector<Block>& blocks, project::BlockChange& chang
 }
 
 }  // namespace
+
+std::string Unmask(std::string_view line) {
+    constexpr std::string_view kMask = ".' ";
+    const std::string statement = FixMaskedSwitch(Trim(line));
+    return statement.starts_with(kMask) ? "." + statement.substr(kMask.size()) : std::string();
+}
+
+std::string ShowMaskedSwitch(std::string_view text) {
+    static const std::string kWrong[] = {".判断开始断 (", ToGbk(L".判断开始断 (")};
+    std::string shown;
+    for (std::string_view line : Lines(text)) {
+        const bool more = line.data() + line.size() < text.data() + text.size();
+        const std::size_t indent = std::min(line.find_first_not_of(' '), line.size());
+        shown += line.substr(0, indent);
+        line.remove_prefix(indent);
+        // 带着后面的括号才算语句行。
+        const bool wrong = std::ranges::any_of(kWrong, [&](const std::string& each) { return line.starts_with(each); });
+        shown += wrong ? FixMaskedSwitch(line) : std::string(line);
+        if (more) {
+            shown += '\n';
+        }
+    }
+    return shown;
+}
 
 std::vector<std::string_view> Lines(std::string_view text) {
     std::vector<std::string_view> lines;

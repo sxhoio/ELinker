@@ -60,7 +60,7 @@ e-packager 自身还可能联网：从 GitHub 下载 BlackMoonModernCore；经�
 
 NVD 里另有几条提到 CivetWeb 的是 Pi-hole 自己的问题，与我们无关。升级版本或增加编译选项时要重新核对这张表。
 
-补丁 `third_party\civetweb\elinker.patch`：停止服务时，已接受但还没处理的连接会被丢掉，套接字既不关闭也不断开。上游没有修复。升级版本时要重新打这个补丁，`tests\core_test.cpp` 里有对应的测试。
+补丁 `third_party\civetweb\elinker.patch`：修两个问题：停止服务时，已接受但还没处理的连接会被丢掉，套接字既不关闭也不断开（上游没有修复）；读超时偶尔会多等一整个超时。升级版本时要重新打这个补丁，`tests\core_test.cpp` 和 `tests\http_test.cpp` 里有对应的测试。
 
 编译选项见 `third_party\CMakeLists.txt`：关掉 TLS、CGI 和文件服务；把 `SOCKET_TIMEOUT_QUANTUM` 设成最大，否则它每 2 秒醒一次。
 
