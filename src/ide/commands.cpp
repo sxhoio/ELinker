@@ -531,7 +531,7 @@ void DescribeArguments(const void* records, Command& command) {
 }
 
 // 常量、图片和声音的记录见 record_format.h。长文本和文件可能很大，只取要给出的部分。
-void DescribeConstant(std::uint32_t id, std::string_view content, Command& command) {
+void DescribeConstant(std::uint32_t id, std::string_view content, bool full, Command& command) {
     record_format::Record record;
     std::memcpy(&record.flags, content.data(), 2);
     std::string_view rest = content.substr(2);
@@ -555,7 +555,10 @@ void DescribeConstant(std::uint32_t id, std::string_view content, Command& comma
                 head = i + Width(text, i);
             }
         }
-        if (characters <= kMaxText) {
+        if (full) {
+            command.value = Utf8(text);
+            command.text_value = true;
+        } else if (characters <= kMaxText) {
             command.value = Quoted(text);
         } else {
             command.value = "（文本，" + std::to_string(characters) + " 字）" + Quoted(text.substr(0, head)) + "…";
@@ -571,7 +574,7 @@ void DescribeConstant(std::uint32_t id, std::string_view content, Command& comma
     }
 }
 
-void DescribeModuleItem(const ModuleHit& hit, const Table& assemblies, Command& command) {
+void DescribeModuleItem(const ModuleHit& hit, const Table& assemblies, bool full, Command& command) {
     switch (hit.kind) {
         case Command::Kind::kModuleSub: {
             const void* owner = assemblies.find(Field<std::uint32_t>(hit.object, 0x0C));
@@ -590,7 +593,8 @@ void DescribeModuleItem(const ModuleHit& hit, const Table& assemblies, Command& 
             const void* members = &Field<std::byte>(hit.object, 0x0C);
             for (int i = 0; i < std::min(RecordCount(members), kMaxMembers); ++i) {
                 const Variable member = ParseVariable(RecordContent(members, i));
-                command.members.push_back({Utf8(member.name) + member.dimensions, ProjectTypeName(member.type)});
+                command.members.push_back(
+                    {Utf8(member.name) + member.dimensions, ProjectTypeName(member.type), Utf8(member.comment)});
             }
             break;
         }
@@ -599,6 +603,8 @@ void DescribeModuleItem(const ModuleHit& hit, const Table& assemblies, Command& 
             command.explain = Utf8(Text(hit.object, 0x04));
             command.return_type = ProjectTypeName(Field<DATA_TYPE>(hit.object, 0x0C));
             DescribeArguments(&Field<std::byte>(hit.object, 0x10), command);
+            command.library_file = Utf8(Text(hit.object, 0x30));
+            command.entry = Utf8(Text(hit.object, 0x34));
             break;
         case Command::Kind::kGlobalVar: {
             const Variable variable = ParseVariable(hit.record);
@@ -608,42 +614,29 @@ void DescribeModuleItem(const ModuleHit& hit, const Table& assemblies, Command& 
             break;
         }
         default:
-            DescribeConstant(hit.id, hit.record, command);
+            DescribeConstant(hit.id, hit.record, full, command);
             break;
     }
 }
 
 // 模块带进来的内容都带隐藏标志（各种对象的位置不同）。用户自己的声明不在这里找，用 search_code。
 // 导入时 IDE 只带进公开的部分：普通子程序、数据类型、DLL 命令、全局变量、常量和类的公开方法。
-void FindInModules(const Needle& needle, const Needle& filter, int limit, FromMain& result) {
-    const modules::Owners owners = modules::ReadOwners();
-    std::vector<std::string> labels;
-    std::vector<bool> wanted;
-    std::string unused;
-    const std::string module = *Utf8ToGbk(kModule, unused);
-    for (const std::string& name : owners.names) {
-        labels.push_back(name.empty() ? module : module + " " + name);
-        wanted.push_back(Wanted(filter, labels.back()));
-    }
-    const bool others = Wanted(filter, module);  // 查不出是哪个模块的
-    if (!others && std::ranges::find(wanted, true) == wanted.end()) {
-        return;
-    }
-
+std::vector<ModuleHit> Collect(const Needle* needle, FunctionRef<bool(std::uint32_t)> keep) {
     std::vector<ModuleHit> hits;
     const auto add = [&](Rank rank, std::string_view name, Command::Kind kind, std::uint32_t id, const void* object,
                          std::string_view record = {}) {
         if (rank == kNoMatch) {
             return;
         }
-        if (!filter.words.empty()) {
-            const int owner = owners.Find(id);
-            if (owner < 0 ? !others : !wanted[owner]) {
-                return;
-            }
+        if (keep(id)) {
+            hits.push_back({{rank, name.size(), 0}, kind, id, object, record});
         }
-        hits.push_back({{rank, name.size(), 0}, kind, id, object, record});
     };
+    // needle 为空时不挑名称。
+    const auto match = [&](std::string_view name, std::string_view english, std::string_view explain) {
+        return needle ? Match(*needle, name, english, explain) : kExact;
+    };
+    const bool dotted = needle && needle->dotted;
 
     const Table assemblies(Part(kAssemblies));
     const Table subs(Part(kSubs));
@@ -660,14 +653,14 @@ void FindInModules(const Needle& needle, const Needle& filter, int limit, FromMa
             if (name.starts_with('_')) {
                 return;  // 类的 _初始化 和 _销毁 不能调用
             }
-            if (needle.dotted) {
+            if (dotted) {
                 if (const auto id = Field<std::uint32_t>(sub, 0x0C); id != owner_id) {
                     owner_id = id;
                     owner = assemblies.find(id);
                 }
             }
-            add(needle.dotted ? MatchMethod(needle, owner ? Text(owner, 0) : std::string_view(), name, {}, {})
-                              : Match(needle, name, {}, Text(sub, 0x08)),
+            add(dotted ? MatchMethod(*needle, owner ? Text(owner, 0) : std::string_view(), name, {}, {})
+                              : match(name, {}, Text(sub, 0x08)),
                 name, Command::Kind::kModuleSub, subs.ids[i], sub);
         });
     }
@@ -684,7 +677,7 @@ void FindInModules(const Needle& needle, const Needle& filter, int limit, FromMa
                 const std::string_view name = Text(object, 0);
                 const std::string_view entry =
                     kind == Command::Kind::kDllCommand ? Text(object, 0x34) : std::string_view();
-                add(Match(needle, name, entry, Text(object, 0x04)), name, kind, table.ids[i], object);
+                add(match(name, entry, Text(object, 0x04)), name, kind, table.ids[i], object);
             });
         }
     };
@@ -717,11 +710,37 @@ void FindInModules(const Needle& needle, const Needle& filter, int limit, FromMa
                     name = variable.name;
                     comment = variable.comment;
                 }
-                add(Match(needle, name, {}, comment), name,
+                add(match(name, {}, comment), name,
                     constant ? Command::Kind::kConstant : Command::Kind::kGlobalVar, id, nullptr, content);
             });
         }
     }
+    return hits;
+}
+
+void FindInModules(const Needle& needle, const Needle& filter, int limit, FromMain& result) {
+    const modules::Owners owners = modules::ReadOwners();
+    std::vector<std::string> labels;
+    std::vector<bool> wanted;
+    std::string unused;
+    const std::string module = *Utf8ToGbk(kModule, unused);
+    for (const std::string& name : owners.names) {
+        labels.push_back(name.empty() ? module : module + " " + name);
+        wanted.push_back(Wanted(filter, labels.back()));
+    }
+    const bool others = Wanted(filter, module);  // 查不出是哪个模块的
+    if (!others && std::ranges::find(wanted, true) == wanted.end()) {
+        return;
+    }
+
+    const std::vector<ModuleHit> hits = Collect(&needle, [&](std::uint32_t id) {
+        if (filter.words.empty()) {
+            return true;
+        }
+        const int owner = owners.Find(id);
+        return owner < 0 ? others : static_cast<bool>(wanted[owner]);
+    });
+    const Table assemblies(Part(kAssemblies));
 
     result.module_total = static_cast<int>(hits.size());
     // 同样匹配程度和长度时保持上面的先后。
@@ -732,7 +751,7 @@ void FindInModules(const Needle& needle, const Needle& filter, int limit, FromMa
         command.kind = hit.kind;
         const int index = owners.Find(hit.id);
         command.library = Utf8(index < 0 ? module : labels[index]);
-        if (guard::Run([&] { DescribeModuleItem(hit, assemblies, command); }) == 0) {
+        if (guard::Run([&] { DescribeModuleItem(hit, assemblies, false, command); }) == 0) {
             result.modules.emplace_back(hit.order, std::move(command));
         }
     }
@@ -779,6 +798,38 @@ Needle Prepare(const std::string& text) {
 }
 
 }  // namespace
+
+ModuleContents ListModule(int index) {
+    CheckAccess();
+    ModuleContents contents;
+    Protect("读取模块内容", [&] {
+        const modules::Owners owners = modules::ReadOwners();
+        const std::vector<ModuleHit> hits =
+            Collect(nullptr, [&](std::uint32_t id) { return owners.Find(id) == index; });
+        const Table assemblies(Part(kAssemblies));
+        for (const ModuleHit& hit : hits) {
+            Command command;
+            command.kind = hit.kind;
+            if (guard::Run([&] { DescribeModuleItem(hit, assemblies, true, command); }) == 0) {
+                contents.items.push_back(std::move(command));
+            } else {
+                ++contents.unreadable;
+            }
+        }
+        constexpr std::uint32_t kClass = 0x49;  // 编号的高 8 位
+        for (std::uint32_t i = 0; i < assemblies.count; ++i) {
+            if (assemblies.ids[i] >> 24 == kClass && owners.Find(assemblies.ids[i]) == index) {
+                contents.unreadable += guard::Run([&] {
+                    const std::string_view name = Text(assemblies.object(i), 0);
+                    if (!name.empty() && name != kPlainSubsHolder) {
+                        contents.classes.push_back(Utf8(name));
+                    }
+                }) != 0;
+            }
+        }
+    });
+    return contents;
+}
 
 std::vector<std::string> EventNames(const void* events, int count) {
     std::vector<std::string> names;

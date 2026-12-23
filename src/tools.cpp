@@ -7,7 +7,7 @@
 #include "code_tools.h"
 #include "command_tool.h"
 #include "compile_tool.h"
-#include "external_tool.h"
+#include "export_tool.h"
 #include "ide.h"
 #include "ide_info.h"
 #include "text.h"
@@ -76,6 +76,6 @@ std::vector<Tool> MakeTools(MainThread& main_thread) {
     std::ranges::move(MakeCodeTools(main_thread), std::back_inserter(tools));
     tools.push_back(MakeCompileTool(main_thread));
     tools.push_back(MakeCommandTool(main_thread));
-    tools.push_back(MakeExternalTool(main_thread, main_thread.stop_event()));
+    tools.push_back(MakeExportTool(main_thread));
     return tools;
 }

@@ -50,7 +50,7 @@ constexpr Expected kTools[] = {
     {"delete_form", "form* form_hash*", 'd'},
     {"compile", "output_path* static target", 'w'},
     {"search_commands", "library limit query*", 'r'},
-    {"open_external_code", "file_path*", 'r'},
+    {"export_project", "folder_path*", 'w'},
 };
 
 std::string Describe(const json& schema) {

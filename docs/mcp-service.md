@@ -52,7 +52,7 @@ http://127.0.0.1:<端口>/mcp
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
 | `list_pages` | 可选 `filter`（名称通配符） | 返回工程路径及各页名称、类型、`rows`（编辑器参考行数，非 `read_page` 精确行数） |
-| `search_code` | `patterns`（1～16 项），可选 `page`、`case_insensitive`（默认 false）、`regex`（默认 false，按行匹配支持中文且限时）、`context`（0～5）、`offset`、`limit`（默认 100） | 返回命中页、行号、所在子程序、内容、总数及下一页 `offset` |
+| `search_code` | `patterns`（1～16 项），可选 `page`、`case_insensitive`（默认 false）、`regex`（默认 false，按行匹配支持中文且限时）、`context`（0～5）、`offset`、`limit`（默认 100） | 返回命中页、行号、所在子程序、内容、总数及下一页 `offset`。长文本常量的正文也查：结果带 `constant` 和 `long_text`（首个命中行的 `line`、`text`，超过 200 字只给命中处附近；`matched_lines`），`line` 仍是常量页行号，一个常量只算一个结果；`context` 只取常量页的行。全文用 `read_constants` 的 `filter` 加 `full`，修改用 `write_constants` |
 | `read_page` | `page`，可选 `start_line`、`line_count`（默认 1000） | 返回文本、起始行、总行数与 `hash` |
 | `read_code_item` | `items`（1～20 组 `page`、`name`，可选 `occurrence`） | 批量读取子程序/声明：`text`、`lines`、`page_start_line`、`item_hash`；单项缺失不影响其余项。不读“常量”“图片”“声音”表：该项返回 `error`，提示改用 `read_constants` 或 `list_resources`（`edit_code_item` 对这几页同样拒绝） |
 | `edit_code_item` | `page`、`name`、`item_hash`，`text` 或 `lines`（多组 `start`、`end`、`text`）二选一；可选 `occurrence`、`dry_run` | 按子程序或行号修改（行号从 1 起，`end = start - 1` 为插入，`text` 为空为删除，多组不可重叠）。保留未改空行；声明名变更时自动触发改名并返回 `renamed` |
@@ -62,6 +62,12 @@ http://127.0.0.1:<端口>/mcp
 | `restore_page` | `page`、`base_hash`，可选 `snapshot_id` | 恢复到 ELinker 写入前快照（默认最近一次） |
 | `add_page` | `type`（`assembly`、`class`）、`name`，可选 `text` | 新建普通程序集或类，返回名称与 `hash` |
 | `delete_page` | `page`、`base_hash` | 删除普通程序集或类（拒绝窗口程序集与固定表）；标注 `destructiveHint` |
+
+写入的几条约定（`edit_page`、`write_page`、`edit_code_item`）：
+
+- 这次改动的行里，文本字面量和注释以外的全角空格在写入前换成半角（`dry_run` 同样处理）：行首的按流程结构缩进，行尾的去掉，注释前留两个，其他留一个。声明行的备注和引号不配对的行不动。
+- 写完和原来一样时，`changed` 为 false，没有 `snapshot_id`，也不留撤销步骤。
+- 开头的 `.' ` 只能屏蔽流程语句；普通语句写成 `' 语句`。
 
 ## 常量与资源
 
@@ -129,16 +135,28 @@ http://127.0.0.1:<端口>/mcp
 
 `form_hash` 不匹配时仅当目标组件确有变更才拒绝并返回最新 `form_hash`；`changed` 超过 40 项时仅返回前 40 项并附 `changed_total`。
 
-## 编译与外部工程
+## 编译
 
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
 | `compile` | `output_path`，可选 `target`（`auto`/`win_exe`/`win_console_exe`/`win_dll`/`ecom`，默认 `auto`）、`static`（EXE/DLL 默认 true） | 只编译不运行；自动处理弹窗；返回成功状态、产物大小、IDE 原文输出与带上下文行的 `diagnostics`（每条带 `severity`：`error` 或 `warning`，错误在前；警告没有位置、不影响 `ok`，最多 50 条，总数在 `warning_count`） |
-| `open_external_code` | `file_path`（外部 `.e`/`.ec` 完整路径） | 可选调用固定版本 e-packager 只读解包至 `%LOCALAPPDATA%\ELinker\external\`，返回目录、文件清单、统计与未解出项 |
 
 - **`compile` 规则**：仅当产物确为本次新生成才算成功（失败不破坏旧文件）；未调用子程序同样检查；指定 `target` 不改动工程设置、修改标志或撤销栈。易模块默认 `ecom`（需程序名称，不可静态编译，可指定 `win_console_exe` 试编译）；无 `_启动子程序` 的窗口工程仅限 `win_exe`；`win_dll` 至少需一个公开子程序。
-- **`open_external_code` 规则**：不影响当前工程且无需打开工程；依赖 `install.ps1 -Packager` 安装并校验 SHA-256 的 `e-packager.exe`；保留最近 5 份缓存，无弹窗无残留进程，单次上限 60 秒，不占用 IDE 主线程。
+
+## 工程导出
+
+| 工具 | 参数 | 说明 |
+| --- | --- | --- |
+| `export_project` | `folder_path` | 把打开的工程（含未保存的修改）导出成文本文件夹；只导出，不能还原成 `.e`，不改工程、不切换页面 |
+
+- **内容**：`代码\` 每个程序集、类一个 `.txt`（同 `read_page`）；`窗口\` 每个窗口一个 `.txt`（同 `read_form` 读全部、`detail=normal`）；根目录 `全局变量.txt`、`数据类型.txt`、`DLL命令.txt`、`常量.txt`（长文本给全文，值的每一行前加 `|`）、`引用.txt`（支持库和模块路径）；`图片\`、`声音\` 按识别出的格式原样写出（认不出的用 `.bin`），备注和公开状态在各自的 `清单.txt`；`模块\` 每个模块一个 `.txt`，是它公开内容的声明。没有内容的项不生成文件。文本为不带 BOM 的 UTF-8，换行为 `\n`。
+- **文件名**：Windows 不允许的字符换成 `_`，保留名、末尾的点和空格、超长、不分大小写的重名都会处理，改过的名称在清单 `.elinker-export.json` 里记有原名。
+- **再次导出**：内容没变的文件不重写；工程里已经没有的、清单里列出的旧文件删掉。只动清单里的文件。以下情况拒绝且什么都不写：文件夹非空又没有清单；清单属于另一个工程（按工程路径判断，没保存过的工程只认同一次打开）；清单里有越界路径或链接；要写的位置已有清单以外的文件。
+- **失败**：某页、某个模块或资源读不出来时其余照常导出，返回 `failed` 列出，并保留该目录里上次导出的旧文件。被杀毒软件拦下的文件（例如资源里放的 exe）同样列入 `failed`。切换或关闭工程、停止服务时中止。写文件出错时说明写到了哪里，下次导出到同一文件夹可以接着做。
+- **取舍**：文本先全部读完再写；图片和声音可达 128 MB，IDE 是 32 位进程，因此逐个读、逐个写，导出期间改过的资源以写到它时的内容为准。
+- **返回**：`folder`、各类文件个数 `files`、`total_bytes`、`added`/`updated`/`removed`/`unchanged`、`failed`、`elapsed_ms`。
+- **隐私**：有密码的工程导出后是明文；长文本常量可能含账号密钥；`引用.txt` 有本机路径。公开前要检查。
 
 ## 明确不做
 
-不内置镜像同步（直接读写内存）、实例切换（多开独立端口）、命令执行/联网搜索/技能管理（由外部 AI 工具自身提供）以及黑月编译（按需再议）。
+不内置镜像同步（直接读写内存）、实例切换（多开独立端口）、命令执行/联网搜索/技能管理（由外部 AI 工具自身提供）以及黑月编译（按需再议）。不解包未打开的工程：需要参考时另开一个 IDE 打开它，各连各的端口。

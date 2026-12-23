@@ -98,6 +98,14 @@ public:
         std::vector<int> patterns;         // 命中了哪几个文本，从 0 数起
         int first_line;                    // lines 里第一行的行号，没有上下文时等于 line
         std::vector<std::string> lines;
+        // 长文本常量的正文命中时才有。
+        struct LongText {
+            std::string constant;
+            int line;          // 第一个命中行是正文的第几行
+            std::string text;  // 它的内容，很长时只有命中处附近
+            int matched_lines;
+        };
+        std::optional<LongText> long_text;
     };
     struct SearchResult {
         std::vector<Match> matches;

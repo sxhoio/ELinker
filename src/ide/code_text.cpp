@@ -6,9 +6,11 @@
 #include <iterator>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "ide/gbk.h"
+#include "ide/rename.h"
 #include "text.h"
 
 namespace code_text {
@@ -693,7 +695,231 @@ std::string Encode(project::PageType type, const std::vector<Block>& blocks, pro
     return {};
 }
 
+// ---------------------------------------------------------------- 全角空格
+
+constexpr std::string_view kWide = "\xA1\xA1";  // GBK 的全角空格
+
+// position 处在文本字面量和注释以外时为真。position 要在一个字的开头。
+bool InCode(std::string_view line, std::size_t position) {
+    return names::RemarkBegin(std::string(line.substr(0, position)) + '\'') == position;
+}
+
+// 声明行里备注前面有几个逗号。不是声明行时为 0。line 是去掉缩进的 GBK。
+int FieldsBeforeRemark(std::string_view line) {
+    static const std::vector<std::pair<std::string, int>> kDeclarations = [] {
+        std::vector<std::pair<std::string, int>> all;
+        for (const auto& [word, commas] : std::initializer_list<std::pair<const wchar_t*, int>>{
+                 {L".子程序", 3},     {L".参数", 3},       {L".局部变量", 4}, {L".程序集变量", 4}, {L".全局变量", 4},
+                 {L".数据类型", 2},   {L".成员", 4},       {L".DLL命令", 5},  {L".程序集", 3}}) {
+            all.emplace_back(ToGbk(word), commas);
+        }
+        return all;
+    }();
+    for (const auto& [word, commas] : kDeclarations) {
+        if (line.starts_with(word)) {
+            const std::string_view rest = line.substr(word.size());
+            if (rest.empty() || rest.front() == ' ' || rest.starts_with(kWide)) {
+                return commas;
+            }
+        }
+    }
+    return 0;
+}
+
+// line 里从 begin 起的一段空格有多长，wide 返回里面有没有全角的。
+std::size_t SpaceRun(std::string_view line, std::size_t begin, bool& wide) {
+    std::size_t end = begin;
+    wide = false;
+    while (end < line.size()) {
+        if (line[end] == ' ') {
+            ++end;
+        } else if (line.substr(end).starts_with(kWide)) {
+            end += kWide.size();
+            wide = true;
+        } else {
+            break;
+        }
+    }
+    return end - begin;
+}
+
+// 一行里行首以外的部分。引号不配对时返回空。
+std::optional<std::string> NarrowInside(std::string_view line) {
+    const std::size_t remark = names::RemarkBegin(line);
+    if (remark == line.size() && !InCode(line, line.size())) {
+        return std::nullopt;
+    }
+    const int fields = FieldsBeforeRemark(line);
+    std::string result;
+    std::size_t copied = 0;
+    int commas = 0;
+    for (std::size_t i = 0; i < remark;) {
+        bool wide = false;
+        if (const std::size_t run = SpaceRun(line, i, wide); run > 0) {
+            if (wide && InCode(line, i)) {
+                const std::size_t end = i + run;
+                result.append(line.substr(copied, i - copied));
+                result += end == line.size() ? "" : end == remark && !fields ? "  " : " ";
+                copied = end;
+            }
+            i += run;
+            continue;
+        }
+        const bool comma = line[i] == ',' || line.substr(i).starts_with("\xA3\xAC");
+        if (fields && comma && InCode(line, i) && ++commas == fields) {
+            break;  // 后面是备注
+        }
+        i += line[i] & 0x80 ? 2 : 1;
+    }
+    return result.append(line.substr(copied));
+}
+
+// 语句开头的关键字是不是这里面的一个。
+bool StartsWithWord(std::string_view line, std::initializer_list<std::string_view> words) {
+    const std::string unmasked = Unmask(line);
+    const std::string_view plain = unmasked.empty() ? Trim(line) : std::string_view(unmasked);
+    return std::ranges::any_of(words, [&](std::string_view word) {
+        return plain.starts_with(word) &&
+               (plain.size() == word.size() || plain[word.size()] == ' ' || plain[word.size()] == '(');
+    });
+}
+
+// 接在 previous 后面的语句 line 应该缩进几个空格。
+std::size_t IndentAfter(std::string_view previous, std::string_view line) {
+    if (previous.empty() || FieldsBeforeRemark(ToGbk(FromUtf8(Trim(previous))))) {
+        return 0;
+    }
+    std::size_t indent = std::min(previous.find_first_not_of(' '), previous.size());
+    if (StartsWithWord(previous, {".如果", ".如果真", ".否则", ".判断开始", ".判断", ".默认", ".判断循环首",
+                                  ".循环判断首", ".计次循环首", ".变量循环首"})) {
+        indent += 4;
+    }
+    if (StartsWithWord(line, {".否则", ".如果结束", ".如果真结束", ".判断", ".默认", ".判断结束", ".判断循环尾",
+                              ".循环判断尾", ".计次循环尾", ".变量循环尾"})) {
+        indent -= std::min<std::size_t>(indent, 4);
+    }
+    return indent;
+}
+
+// 这次新写的“.' ”行只能是流程语句。普通语句解析器认不出来，写进去以后整行就没了；“否则”“默认”和三种结束行
+// 在工程里只是 1 字节的标记，没有地方存屏蔽，IDE 屏蔽整块以后也照样输出成没屏蔽的。
+std::string CheckMasks(std::string_view old_text, std::string_view new_text) {
+    std::unordered_set<std::string> old_masked;
+    for (const std::string_view line : Lines(old_text)) {
+        if (const std::string unmasked = Unmask(line); !unmasked.empty()) {
+            old_masked.insert(unmasked);
+        }
+    }
+    int number = 0;
+    for (const std::string_view line : Lines(new_text)) {
+        ++number;
+        const std::string unmasked = Unmask(line);
+        if (!unmasked.empty() && StartsWithWord(unmasked, {".否则", ".默认", ".如果结束", ".如果真结束", ".判断结束"})) {
+            return At(number) + "的“.' " + unmasked.substr(1) + "”要写成“" + unmasked + "”：屏蔽整块时，“.否则”“.默认”“.如果结束”"
+                   "“.如果真结束”“.判断结束”这几种行都不加屏蔽号，IDE 不能屏蔽它们；其他行照常逐行屏蔽";
+        }
+        if (!unmasked.empty() && !old_masked.contains(unmasked) && !IsBlockStatement(line)) {
+            const std::string statement = unmasked.substr(1);
+            return At(number) + "的“.' " + statement + "”不能这样屏蔽：开头的“.' ”只能屏蔽流程语句（如果、判断、循环）。" +
+                   "普通语句要屏蔽，去掉开头的点，写成“' " + statement + "”；如果本来是流程语句，请检查它的名称有没有写错";
+        }
+    }
+    return {};
+}
+
 }  // namespace
+
+bool IsBlockStatement(std::string_view line) {
+    return StartsWithWord(line, {".如果", ".如果真", ".否则", ".如果结束", ".如果真结束", ".判断开始", ".判断", ".默认",
+                                 ".判断结束", ".判断循环首", ".判断循环尾", ".循环判断首", ".循环判断尾",
+                                 ".计次循环首", ".计次循环尾", ".变量循环首", ".变量循环尾"});
+}
+
+std::string NarrowSpaces(std::string_view old_text, std::string new_text) {
+    if (new_text.find("\xE3\x80\x80") == std::string::npos) {  // UTF-8 的全角空格
+        return new_text;
+    }
+    const std::vector<std::string_view> old_lines = Lines(old_text);
+    const std::unordered_set<std::string_view> unchanged(old_lines.begin(), old_lines.end());
+    std::string result;
+    std::string previous;  // 上一个不空的行
+    for (const std::string_view line : Lines(new_text)) {
+        std::string narrowed(line);
+        std::string bad;
+        if (const std::optional<std::string> gbk = Utf8ToGbk(line, bad);
+            gbk && !unchanged.contains(line) && gbk->find(kWide) != std::string::npos) {
+            bool wide = false;
+            const std::size_t lead = SpaceRun(*gbk, 0, wide);
+            std::string_view body = std::string_view(*gbk).substr(lead);
+            // 屏蔽的流程语句开头的“.' ”不是注释。
+            const std::string_view mask = body.starts_with(".' ") ? body.substr(0, 3) : std::string_view();
+            if (const std::optional<std::string> inside = NarrowInside(body.substr(mask.size()))) {
+                const std::string content = GbkToUtf8(std::string(mask) + *inside);
+                const std::size_t indent = !wide ? lead : content.empty() ? 0 : IndentAfter(previous, content);
+                narrowed = std::string(indent, ' ') + content;
+            }
+        }
+        if (!Trim(narrowed).empty()) {
+            previous = narrowed;
+        }
+        result += narrowed;
+        result += '\n';
+    }
+    if (!new_text.ends_with('\n') && !result.empty()) {
+        result.pop_back();
+    }
+    return result;
+}
+
+std::string Excerpt(std::string_view line, std::size_t column) {
+    constexpr std::size_t kLength = 200;
+    constexpr std::size_t kBefore = 60;
+    std::vector<std::size_t> starts;  // 每个字从第几个字节开始
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        if ((line[i] & 0xC0) != 0x80) {
+            starts.push_back(i);
+        }
+    }
+    if (starts.size() <= kLength) {
+        return std::string(line);
+    }
+    const std::size_t first = std::min(column > kBefore ? column - kBefore : 0, starts.size() - kLength);
+    const std::size_t last = first + kLength;
+    const std::size_t end = last < starts.size() ? starts[last] : line.size();
+    return (first ? "…" : "") + std::string(line.substr(starts[first], end - starts[first])) + (end < line.size() ? "…" : "");
+}
+
+std::map<int, std::vector<int>> FindInLines(std::string_view text, const std::vector<std::string>& patterns,
+                                            std::map<int, int>* columns) {
+    std::map<int, std::vector<int>> hits;
+    std::map<int, std::pair<std::size_t, std::size_t>> firsts;  // 行号 → 行首、最靠前的命中处
+    for (std::size_t i = 0; i < patterns.size(); ++i) {
+        int line = 1;
+        std::size_t counted = 0;
+        for (std::size_t at = text.find(patterns[i]); at != text.npos;) {
+            line += static_cast<int>(std::count(text.begin() + counted, text.begin() + at, '\n'));
+            counted = at;
+            hits[line].push_back(static_cast<int>(i));
+            if (columns) {
+                const auto found = firsts.find(line);
+                if (found == firsts.end()) {
+                    const std::size_t newline = text.rfind('\n', at);
+                    firsts.emplace(line, std::pair{newline == text.npos ? 0 : newline + 1, at});
+                } else {
+                    found->second.second = std::min(found->second.second, at);
+                }
+            }
+            // 每行只要第一处，直接跳到下一行。
+            const std::size_t end = text.find('\n', at);
+            at = end == text.npos ? end : text.find(patterns[i], end + 1);
+        }
+    }
+    for (const auto& [line, where] : firsts) {
+        (*columns)[line] = static_cast<int>(std::count_if(text.begin() + where.first, text.begin() + where.second,
+                                                          [](char c) { return (c & 0xC0) != 0x80; }));
+    }
+    return hits;
+}
 
 std::string Unmask(std::string_view line) {
     constexpr std::string_view kMask = ".' ";
@@ -883,6 +1109,9 @@ std::string PlanChange(project::PageType type, std::string_view old_text, std::s
     }
     if (Normalize(before.head) != Normalize(after.head)) {
         return "不能通过写入页面修改“.程序集”行（名称、基类、公开和备注），请保留原来的内容：" + std::string(before.head);
+    }
+    if (std::string problem = CheckMasks(old_text, new_text); !problem.empty()) {
+        return problem;
     }
     change.var_count = static_cast<int>(before.vars.size());
     change.block_count = static_cast<int>(before.blocks.size());

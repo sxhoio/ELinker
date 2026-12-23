@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -60,6 +61,24 @@ std::string ShowMaskedSwitch(std::string_view text);
 
 // 被屏蔽的流程语句去掉行首行尾空格和屏蔽后的写法，没有屏蔽时返回空。UTF-8 和 GBK 都可以。
 std::string Unmask(std::string_view line);
+
+// 语句开头（屏蔽的“.' ”去掉以后）是不是循环、如果、判断这些成块的流程语句。line 是 UTF-8。
+bool IsBlockStatement(std::string_view line);
+
+// 把 new_text 里这次改动的行（old_text 里没有一模一样的行）在文本字面量和注释以外的全角空格换成半角空格：
+// IDE 本来就会改掉它们，先换好，dry_run 和实际写入才一致。行首的按流程结构缩进，行尾的去掉，
+// 注释前留两个空格，其他地方留一个。声明行最后的备注不动。引号不配对的行整行不动。
+std::string NarrowSpaces(std::string_view old_text, std::string new_text);
+
+// 很长的一行只留第 column 个字（从 0 数起）附近的一段，切掉的地方用“…”表示。
+std::string Excerpt(std::string_view line, std::size_t column);
+
+// 按原样查找固定文本。text 用 '\n' 分行，patterns 不能为空、不能含换行。
+// 返回：行号（从 1 数起） → 这一行命中了哪几个文本（从 0 数起，从小到大）。
+// columns 不为空时，给出每个命中行里最靠前的命中处是第几个字（UTF-8，从 0 数起）。
+// 耗时和 text 的长度成正比，一行里命中再多次也一样。
+std::map<int, std::vector<int>> FindInLines(std::string_view text, const std::vector<std::string>& patterns,
+                                            std::map<int, int>* columns = nullptr);
 
 // 给没有写分隔的子程序补上声明和语句之间的那一个空行。用在整个重写的声明上：省掉分隔时，后面的空行都是内容。
 std::string AddGaps(std::string_view text);

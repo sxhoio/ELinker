@@ -28,8 +28,8 @@ public:
     LineRegex& operator=(const LineRegex&) = delete;
 
     // text 是 UTF-8，用 '\n' 分行。返回：行号（从 1 数起） → 这一行命中了哪几个表达式（从 0 数起，从小到大）。
-    // 匹配到空文本不算命中。
-    std::map<int, std::vector<int>> Find(std::string_view text);
+    // 匹配到空文本不算命中。columns 不为空时，给出每个命中行里最靠前的一处匹配从第几个字符开始（从 0 数起）。
+    std::map<int, std::vector<int>> Find(std::string_view text, std::map<int, int>* columns = nullptr);
 
 private:
     struct State;

@@ -1842,8 +1842,20 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
                 reason = Reason::kFailed;
                 problem = "写入的结果不对，而且没能恢复原来的内容。请让用户检查这一页，必要时用备份恢复";
             } else if (!unchecked.empty()) {
-                problem = "不能屏蔽“" + GbkToUtf8(unchecked) + "”，没有修改。IDE 只能屏蔽它认得的流程语句，"
+                // unchecked 是按没屏蔽的写法插入的那一行“.语句”，报错要引用调用者写的“.' 语句”。
+                const std::string row = GbkToUtf8(unchecked);
+                const std::size_t begin = row.find_first_not_of(' ');
+                const std::string quoted = begin != row.npos && row[begin] == '.' ? ".' " + row.substr(begin + 1) : row;
+                problem = "不能屏蔽“" + quoted + "”，没有修改。IDE 只能屏蔽它认得的流程语句，"
                           "这一条里可能有不存在的名称或写错的地方。可以改成普通注释：去掉开头的点，它的“否则”“结束”等行也去掉";
+            }
+        } else if (result.text == expected) {
+            // IDE 排版以后和原来一样。把这一步撤销掉，不留下什么也没变的撤销步骤。
+            point.Return();
+            result.notes.clear();
+            if (!unchanged()) {
+                reason = Reason::kFailed;
+                problem = "撤销没有变化的写入时内容变了。请让用户检查这一页，必要时用备份恢复";
             }
         }
     });

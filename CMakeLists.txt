@@ -49,8 +49,9 @@ add_library(core STATIC
     src/compile/output_file.cpp
     src/compile/prompts.cpp
     src/compile_tool.cpp
-    src/external_code.cpp
-    src/external_tool.cpp
+    src/export_files.cpp
+    src/export_text.cpp
+    src/export_tool.cpp
     src/form_tool.cpp
     src/form_tool_edit.cpp
     src/form_tool_text.cpp
@@ -124,7 +125,7 @@ add_executable(core_test
 target_link_libraries(core_test PRIVATE core detours)
 add_test(NAME core COMMAND core_test)
 
-foreach(name code_text command_tool form_tool line_regex module_tool page_tool record_tool)
+foreach(name code_text command_tool export form_tool line_regex module_tool page_tool record_tool)
     add_executable(${name}_test tests/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE core)
     add_test(NAME ${name} COMMAND ${name}_test)
@@ -133,11 +134,6 @@ endforeach()
 # 这两个测试要拦住系统函数，装成没有这些功能的旧系统。
 target_link_libraries(line_regex_test PRIVATE detours)
 add_test(NAME line_regex_without_icu COMMAND line_regex_test --no-icu)
-
-# 假的 e-packager 也是它自己，不需要装真的。
-add_executable(external_tool_test tests/external_tool_test.cpp)
-target_link_libraries(external_tool_test PRIVATE core detours)
-add_test(NAME external_tool COMMAND external_tool_test)
 
 # 工具清单、参数和 AI 用法说明要和文档一致。
 add_executable(tools_list_test tests/tools_list_test.cpp)

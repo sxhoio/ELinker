@@ -68,9 +68,7 @@ try {
         'docs\dependencies.md',
         'third_party\civetweb\LICENSE.md',
         'third_party\detours\LICENSE.md',
-        'third_party\nlohmann\LICENSE.MIT',
-        'third_party\e-packager\LICENSE',
-        'third_party\e-packager\LICENSE.BlackMoonNG.txt'
+        'third_party\nlohmann\LICENSE.MIT'
     )
     foreach ($rel in $bundleFiles) {
         $src = Join-Path $root $rel

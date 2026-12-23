@@ -145,6 +145,10 @@ int main(int argc, char** argv) {
         LineRegex regex({"b+", "a"}, false);
         CHECK((regex.Find("abab\nccc\na") == Hits{{1, {0, 1}}, {3, {1}}}));
         CHECK((regex.Find("b") == Hits{{1, {0}}}));
+        // 命中处按字数，不按字节；几个表达式取最靠前的。
+        std::map<int, int> columns;
+        regex.Find("汉字汉a\nxx ab a", &columns);
+        CHECK((columns == std::map<int, int>{{1, 3}, {2, 3}}));
     }
 
     // 超长的行。

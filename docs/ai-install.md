@@ -5,7 +5,7 @@
 ## 前提与约束
 
 - 环境要求：Windows 7 SP1+、易语言 5.95（实测 Windows 10；Windows 7 尚未实测；`e.exe` SHA-256 以 `368cbbd3` 开头）。
-- Windows 7 / 8 / 8.1 需先安装微软更新 KB2999226（通用 C 运行库），`install.ps1` 会检查，缺少时停止并说明；这些系统不要带 `-Packager`。
+- Windows 7 / 8 / 8.1 需先安装微软更新 KB2999226（通用 C 运行库），`install.ps1` 会检查，缺少时停止并说明。
 - **禁止强行结束用户的 `e.exe` 进程**（可能丢失未保存工程）；若检测到易语言正在运行，必须先请用户手动保存并关闭。
 - 脚本会自动备份原注册表与已有 `ELinker.fne` 至 `%LOCALAPPDATA%\ELinker\install-backup\`，禁止手动修改注册表替代脚本。
 
@@ -52,7 +52,6 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -IdeDir "<IdeDir>" 
 ```
 
 - **升级**：1.5.2 起用户可以在易语言左侧“ELinker”页签的“关于”里直接更新，重启易语言生效；旧版本或更新失败时，下载新的 `ELinker.fne` 后执行上面同一条命令。
-- **可选（查看外部 `.e`/`.ec`）**：如用户需要 `open_external_code`，请用户手动下载 [e-packager v1.2.32-pre.1](https://github.com/sxhoio/e-packager/releases/tag/v1.2.32-pre.1) 的 `e-packager-v1.2.32-pre.1-windows-win32.zip`，在上面命令后追加 `-Packager "<zip路径>"`。
 
 ### 4. 配置 MCP 客户端
 

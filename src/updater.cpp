@@ -220,7 +220,12 @@ DWORD WinHttpNetwork::Transfer(HINTERNET request, Exchange& exchange, size_t lim
         if (reply.body.size() + exchange.length > limit) {
             return ERROR_FILE_TOO_LARGE;
         }
-        reply.body.append(exchange.buffer, exchange.length);
+        // 抛出去的话请求没关、回调还指着栈上的内存。
+        try {
+            reply.body.append(exchange.buffer, exchange.length);
+        } catch (const std::bad_alloc&) {
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         progress(reply.body.size());
     }
 }

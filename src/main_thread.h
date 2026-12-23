@@ -80,8 +80,6 @@ public:
 
     // 作废所有还没开始的任务，并拒绝新任务。之后等待方会立即返回，不再依赖主线程。
     void Stop();
-    // Stop 之后置位。长时间的后台工作（解包别的工程）等它，停止服务时不用陪着等。
-    HANDLE stop_event() const { return stop_event_; }
 
 private:
     struct Job {
@@ -100,7 +98,6 @@ private:
     const HWND ide_window_;
     const std::chrono::milliseconds timeout_;
     HWND window_ = nullptr;
-    const HANDLE stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     bool running_ = false;  // 这两项只在主线程使用
     std::function<void()> after_job_;
 

@@ -34,7 +34,6 @@ MainThread::MainThread(HWND ide_window, std::chrono::milliseconds timeout)
 
 MainThread::~MainThread() {
     Stop();
-    CloseHandle(stop_event_);
     DestroyWindow(window_);
     UnregisterClassW(kWindowClass, ThisModule());
 }
@@ -42,7 +41,6 @@ MainThread::~MainThread() {
 void MainThread::Stop() {
     const std::lock_guard lock(mutex_);
     stopped_ = true;
-    SetEvent(stop_event_);
     for (const auto& job : jobs_) {
         job->state = Job::State::kCancelled;
     }

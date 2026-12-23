@@ -26,6 +26,7 @@ struct Argument {
 struct Member {
     std::string name;
     std::string type;     // 方法和事件为空；枚举是取值。模块数据类型的数组成员，维数写在名称后面
+    std::string explain{};  // 只有模块数据类型的成员有
 };
 
 struct Command {
@@ -45,6 +46,9 @@ struct Command {
     std::vector<std::string> events;
     // 常量：文本带引号。模块的长文本只有长度和开头，图片和声音只有大小
     std::string value;
+    bool text_value = false;   // 只有 ListModule：value 是文本常量的全文，不带引号
+    std::string library_file;  // 模块的 DLL 命令：库文件名和库中的命令名
+    std::string entry;
 };
 
 struct Query {
@@ -62,6 +66,15 @@ struct Result {
 // 支持库里一个数据类型的事件名称（UTF-8），隐藏的不算。events 是 count 个 EVENT_INFO 或 EVENT_INFO2 组成的数组，
 // 两种大小不同，按每项的 EV_IS_VER2 标志区分。
 std::vector<std::string> EventNames(const void* events, int count);
+
+// 一个模块带进工程的全部公开内容。
+struct ModuleContents {
+    std::vector<Command> items;        // 按工程里的先后，文本常量给全文
+    std::vector<std::string> classes;  // 类名，包括没有公开方法的
+    int unreadable = 0;                // 读不出来的项数
+};
+// index 是 modules::ListModules 里的下标。只能在 IDE 主线程调用，出错抛 project::Error。
+ModuleContents ListModule(int index);
 
 // 在工作线程调用，不能在 IDE 主线程调用。要先 project::Enable()。没有打开工程时只查支持库。
 // 参数不对抛 Workspace::Problem；IDE 正忙抛 project::Error(kBusy)；MainThread 的异常原样抛出。

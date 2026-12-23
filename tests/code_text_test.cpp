@@ -295,8 +295,90 @@ void TestRemarkBegin() {
     CHECK(check(L"", L""));
 }
 
+// 代码部分的全角空格换成半角的，文本和注释里的不动。
+void TestNarrowSpaces() {
+    const auto narrow = [](const wchar_t* text, const wchar_t* old = L"") {
+        return code_text::NarrowSpaces(ToUtf8(old), ToUtf8(text));
+    };
+    const auto same = [&](const wchar_t* text) { return narrow(text) == ToUtf8(text); };
+    CHECK(same(L"甲 ＝ “全角\u3000在文本里”") && same(L"调试输出 (1)  ' 注释\u3000里的") && same(L"' \u3000甲"));
+    CHECK(narrow(L"调试输出 (甲)\u3000' 说明\u3000这里") == ToUtf8(L"调试输出 (甲)  ' 说明\u3000这里"));
+    CHECK(narrow(L"甲\u3000＝\u3000\u3000“\u3000乙”\u3000") == ToUtf8(L"甲 ＝ “\u3000乙”"));
+    CHECK(narrow(L"\u3000返回 (甲)\n") == ToUtf8(L"返回 (甲)\n"));
+    CHECK(narrow(L".如果 (真)\n\u3000返回 ()\n\u3000.否则\n\n\u3000.如果结束") ==
+          ToUtf8(L".如果 (真)\n    返回 ()\n.否则\n\n.如果结束"));
+    // 引号不配对的行不动；原有的行不动；声明行的备注不动。
+    CHECK(same(L"\u3000甲 ＝ “没有右引号\u3000"));
+    CHECK(narrow(L"\u3000甲\n\u3000乙", L"\u3000甲") == ToUtf8(L"\u3000甲\n乙"));
+    CHECK(narrow(L".局部变量 甲,\u3000整数型, , \"0\", 备注\u3000甲, 乙") == ToUtf8(L".局部变量 甲, 整数型, , \"0\", 备注\u3000甲, 乙"));
+    CHECK(narrow(L"\u3000.' 如果真 (甲\u3000＝ 1)") == ToUtf8(L".' 如果真 (甲 ＝ 1)"));
+    CHECK(code_text::IsBlockStatement(ToUtf8(L".' 如果真 (甲)")) && !code_text::IsBlockStatement(ToUtf8(L".调试输出 (甲)")));
+}
+
+// 新写的“.' ”行只能是流程语句，原来就有的不管。
+void TestMaskedStatement() {
+    const std::string head = ToUtf8(L".版本 2\n.程序集 甲\n\n.子程序 乙\n\n");
+    const auto plan = [&](const wchar_t* old, const wchar_t* text) {
+        project::PageChange change;
+        return code_text::PlanChange(project::PageType::kCode, head + ToUtf8(old), head + ToUtf8(text), change);
+    };
+    const std::string problem = plan(L"返回 ()\n", L".' 调试输出 (临时文本)\n返回 ()\n");
+    CHECK(problem.find(ToUtf8(L"“.' 调试输出 (临时文本)”")) != std::string::npos &&
+          problem.find(ToUtf8(L"写成“' 调试输出 (临时文本)”")) != std::string::npos);
+    CHECK(plan(L"返回 ()\n", L".' 计次循环首 (2, )\n.' 计次循环尾 ()\n返回 ()\n").empty());
+    CHECK(plan(L".' 认不出的 ()\n", L".' 认不出的 ()\n返回 ()\n").empty());
+    // “否则”“默认”和三种结束行不能屏蔽，报错里要有正确的写法。
+    for (const wchar_t* word : {L"否则", L"默认", L"如果结束", L"如果真结束", L"判断结束"}) {
+        const std::wstring text = L".' 如果真 (真)\n.' " + std::wstring(word) + L"\n返回 ()\n";
+        const std::string wrong = plan(L"返回 ()\n", text.c_str());
+        CHECK(wrong.starts_with(ToUtf8(L"第 7 行的“.' " + std::wstring(word) + L"”要写成“." + word + L"”")));
+    }
+    CHECK(plan(L"返回 ()\n", L".' 如果真 (真)\n    ' 返回 ()\n.如果真结束\n返回 ()\n").empty());
+}
+
+// 长行只留命中处附近，按字切。
+void TestExcerpt() {
+    std::wstring wide;
+    for (int i = 0; i < 30000; ++i) {
+        wide += L'汉';
+    }
+    wide[20000] = L'X';
+    const std::string line = ToUtf8(wide);
+    const std::string part = code_text::Excerpt(line, 20000);
+    CHECK(part == ToUtf8(L"…" + wide.substr(19940, 200) + L"…"));
+    CHECK(code_text::Excerpt(line, 0) == ToUtf8(wide.substr(0, 200) + L"…"));
+    CHECK(code_text::Excerpt(line, 29999) == ToUtf8(L"…" + wide.substr(29800)));
+    CHECK(code_text::Excerpt("abc", 2) == "abc");
+}
+
+// 固定文本按行查找：列号按字数；一行里命中很多次也要和长度成正比。
+void TestFindInLines() {
+    const std::string han = ToUtf8(L"汉");
+    std::map<int, int> columns;
+    const auto hits = code_text::FindInLines("xx\n\n" + han + "bab\nab", {"b", "ab", "zz"}, &columns);
+    CHECK((hits == std::map<int, std::vector<int>>{{3, {0, 1}}, {4, {0, 1}}}));
+    CHECK((columns == std::map<int, int>{{3, 1}, {4, 0}}));
+    CHECK(code_text::FindInLines("aaa", {"a"}).size() == 1);
+
+    std::string line;
+    for (int i = 0; i < 800000; ++i) {
+        line += "ab";
+    }
+    const std::string text = line + "\n" + line;
+    const ULONGLONG begin = GetTickCount64();
+    columns.clear();
+    const auto found = code_text::FindInLines(text, {"b", "a", "ab"}, &columns);
+    CHECK(GetTickCount64() - begin < 2000);
+    CHECK((found == std::map<int, std::vector<int>>{{1, {0, 1, 2}}, {2, {0, 1, 2}}}));
+    CHECK((columns == std::map<int, int>{{1, 0}, {2, 0}}));
+}
+
 int main() {
+    TestFindInLines();
     TestRemarkBegin();
+    TestNarrowSpaces();
+    TestExcerpt();
+    TestMaskedStatement();
     const TestData data;
     const auto show = [](const std::string& text) { return code_text::ShowMaskedSwitch(text); };
     CHECK(show(".判断开始断 (甲 ＝ 1)") == ".' 判断开始 (甲 ＝ 1)");

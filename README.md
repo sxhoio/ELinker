@@ -2,11 +2,11 @@
 
 易语言 5.95 的原生 IDE 插件（单文件 `ELinker.fne`），内置本地 MCP 服务，让 Claude Code、Codex 等 AI 工具直接读写、编辑窗口界面并编译当前工程，同时修复易语言启动、打开工程、关闭时拖卡整个系统的问题。
 
-当前版本 1.5.3；重要工程请自行留好备份。
+当前版本 1.5.4；重要工程请自行留好备份。
 
 ## 快速安装
 
-环境要求：Windows 7 SP1+、易语言 5.95（实测 Windows 10；Windows 7 尚未实测）。Windows 7 / 8 / 8.1 需先安装微软更新 KB2999226，且不支持正则搜索和查看外部 `.e` / `.ec`。
+环境要求：Windows 7 SP1+、易语言 5.95（实测 Windows 10；Windows 7 尚未实测）。Windows 7 / 8 / 8.1 需先安装微软更新 KB2999226，且不支持正则搜索。
 
 ### 方式一：让 AI 帮你装
 
@@ -36,7 +36,7 @@ claude mcp add --transport http elinker http://127.0.0.1:19300/mcp   # Claude Co
 codex mcp add elinker --url http://127.0.0.1:19300/mcp               # Codex
 ```
 
-其他支持 Streamable HTTP 的客户端填写同一地址即可。查看外部 `.e` / `.ec` 等可选配置见 [使用说明](docs/guide.md)。
+其他支持 Streamable HTTP 的客户端填写同一地址即可。升级、参考别的工程等见 [使用说明](docs/guide.md)。
 
 ## 技术细节
 
@@ -51,7 +51,8 @@ codex mcp add elinker --url http://127.0.0.1:19300/mcp               # Codex
 | 窗口界面 | 缩进文本格式读取、批量属性/布局/菜单修改、增删窗口、事件绑定与组件改名联动 |
 | 页面与资源 | 增删程序集与类、读写常量（含长文本）、导入/导出/删除图片与声音资源 |
 | 模块与命令 | 查支持库与易模块命令、导入/移除易模块、检查支持库启用状态 |
-| 编译与外部工程 | 按指定目标编译并返回诊断行号（只编译不运行）；可选调用 e-packager 只读解包外部 `.e`/`.ec` |
+| 编译 | 按指定目标编译并返回诊断行号（只编译不运行） |
+| 导出 | 整个工程一次导出成文本文件夹，便于通读、用 Git 对比和备份（只导出，不能还原成 `.e`） |
 
 ### 架构与安全
 
@@ -88,7 +89,7 @@ codex mcp add elinker --url http://127.0.0.1:19300/mcp               # Codex
 构建需要 Visual Studio 2022 / 2026、CMake 和易语言支持库 SDK，执行 `.\scripts\build.ps1 -Config Release` 即可。
 
 - [AI 安装指引](docs/ai-install.md) — 给 AI 工具阅读的自动安装与接入步骤
-- [使用说明](docs/guide.md) — 安装补充、外部代码解包、编译规则、全部限制与耗时
+- [使用说明](docs/guide.md) — 安装补充、编译规则、全部限制与耗时
 - [MCP 服务约定](docs/mcp-service.md) — 端口、安全机制、30 个工具参数与窗口格式
 - [构建说明](docs/build.md) — 编译环境、测试与体积控制
 - [依赖与开源组件](docs/dependencies.md) — 第三方库版本、补丁与许可证
@@ -97,7 +98,7 @@ codex mcp add elinker --url http://127.0.0.1:19300/mcp               # Codex
 
 ELinker 采用自定义[非商业许可协议](LICENSE)：允许非商业目的免费使用、修改和再分发（须保留版权声明、协议全文与第三方许可证）；未经书面许可不得用于任何商业用途。
 
-内置第三方开源组件（均为 MIT）：[CivetWeb](https://github.com/civetweb/civetweb)、[nlohmann/json](https://github.com/nlohmann/json)、[Microsoft Detours](https://github.com/microsoft/Detours)。可选外部工具 [e-packager](https://github.com/aiqinxuancai/e-packager)（MIT）不随插件打包。详情见 [依赖与开源组件](docs/dependencies.md)。
+内置第三方开源组件（均为 MIT）：[CivetWeb](https://github.com/civetweb/civetweb)、[nlohmann/json](https://github.com/nlohmann/json)、[Microsoft Detours](https://github.com/microsoft/Detours)。详情见 [依赖与开源组件](docs/dependencies.md)。
 
 ## 致谢
 

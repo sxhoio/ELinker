@@ -135,11 +135,12 @@ struct LineRegex::State {
         return (++state.ticks & 63) != 0 || Clock::now() <= state.deadline;
     }
 
-    bool Matches(URegularExpression* expression, const wchar_t* line, int length) {
+    bool Matches(URegularExpression* expression, const wchar_t* line, int length, int& begin) {
         UErrorCode status = U_ZERO_ERROR;
         icu.set_text(expression, Chars(line), length, &status);
         while (U_SUCCESS(status) && icu.find_next(expression, &status)) {
-            if (icu.end(expression, 0, &status) > icu.start(expression, 0, &status)) {
+            begin = icu.start(expression, 0, &status);
+            if (icu.end(expression, 0, &status) > begin) {
                 return true;
             }
             Tick();
@@ -202,7 +203,7 @@ LineRegex::LineRegex(const std::vector<std::string>& patterns, bool case_insensi
 
 LineRegex::~LineRegex() = default;
 
-std::map<int, std::vector<int>> LineRegex::Find(std::string_view text) {
+std::map<int, std::vector<int>> LineRegex::Find(std::string_view text, std::map<int, int>* columns) {
     const Clock::time_point begin = Clock::now();
     if (state_->remaining <= Clock::duration::zero()) {
         State::TimeOut();
@@ -222,8 +223,14 @@ std::map<int, std::vector<int>> LineRegex::Find(std::string_view text) {
         if (length > 0) {
             for (std::size_t i = 0; i < state_->compiled.size(); ++i) {
                 state_->Tick();
-                if (state_->Matches(state_->compiled[i], wide.data() + first, length)) {
+                int at = 0;
+                if (state_->Matches(state_->compiled[i], wide.data() + first, length, at)) {
                     hits[line].push_back(static_cast<int>(i));
+                    if (columns) {
+                        // GBK 里的字在 UTF-16 里都是一个单元。
+                        const auto [found, added] = columns->try_emplace(line, at);
+                        found->second = added || at < found->second ? at : found->second;
+                    }
                 }
             }
         }

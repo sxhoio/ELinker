@@ -11,6 +11,8 @@
 #include "ide/code_text.h"
 #include "ide/gbk.h"
 #include "ide/page_writer.h"
+#include "ide/record_format.h"
+#include "ide/record_store.h"
 #include "line_regex.h"
 #include "text.h"
 
@@ -376,6 +378,20 @@ Workspace::SearchResult Workspace::Search(const SearchOptions& options) {
             raw_patterns.push_back(options.case_insensitive ? code_text::AsciiLower(*gbk) : *gbk);
         }
     }
+    // text 里命中的行号 → 命中的文本。columns 不为空时给出每行最靠前的命中处是第几个字。
+    const auto find = [&](const std::string& text, std::map<int, int>* columns) {
+        std::map<int, std::vector<int>> hits;
+        if (regex) {
+            try {
+                hits = regex->Find(text, columns);
+            } catch (const LineRegex::Error& error) {
+                throw Problem(error.what());
+            }
+            return hits;
+        }
+        const std::string lowered = options.case_insensitive ? code_text::AsciiLower(text) : std::string();
+        return code_text::FindInLines(options.case_insensitive ? lowered : text, patterns, columns);
+    };
     SearchResult result{{}, 0};
     for (const Target& page : FindPages(options.page)) {
         if (page.id.type == PageType::kForm) {
@@ -384,25 +400,53 @@ Workspace::SearchResult Workspace::Search(const SearchOptions& options) {
         const std::string raw = ReadRaw(page);
         const std::string folded = options.case_insensitive ? code_text::AsciiLower(raw) : std::string();
         const std::string_view haystack = options.case_insensitive ? folded : raw;
-        if (!regex && std::ranges::none_of(raw_patterns, [&](const std::string& each) { return haystack.find(each) != haystack.npos; })) {
+        // 常量页里长文本只显示长度，正文要另外读。
+        static const std::string kLongMark = ToGbk(L"<文本长度");
+        const bool has_long = page.id.type == PageType::kConstant && raw.find(kLongMark) != std::string::npos;
+        if (!regex && !has_long &&
+            std::ranges::none_of(raw_patterns, [&](const std::string& each) { return haystack.find(each) != haystack.npos; })) {
             continue;
         }
         const std::string text = WithoutReturns(GbkToUtf8(raw));
-        const std::string lowered = options.case_insensitive && !regex ? code_text::AsciiLower(text) : std::string();
-        std::map<int, std::vector<int>> hits;  // 行号 → 命中的文本
-        if (regex) {
-            try {
-                hits = regex->Find(text);
-            } catch (const LineRegex::Error& error) {
-                throw Problem(error.what());
-            }
-        }
-        for (std::size_t i = 0; !regex && i < patterns.size(); ++i) {
-            for (const int line : FindLines(options.case_insensitive ? lowered : text, patterns[i])) {
-                std::vector<int>& matched = hits[line];
-                if (matched.empty() || matched.back() != static_cast<int>(i)) {
-                    matched.push_back(static_cast<int>(i));
+        std::map<int, std::vector<int>> hits = find(text, nullptr);  // 行号 → 命中的文本
+        std::map<int, Match::LongText> bodies;                       // 常量页的行号 → 正文里的命中
+        if (has_long) {
+            std::map<std::string, std::string> values;  // 名称 → 正文，都是 GBK
+            for (const project::Record& each : main_thread_.Call(project::ReadConstants)) {
+                record_format::Record record;
+                if (record_format::Split(PageType::kConstant, each.content, record) && !record.name.empty() &&
+                    !(record.flags & record_format::kHidden)) {
+                    values.emplace(record.name, record_format::ValueOf(record));
                 }
+            }
+            const std::string mark = GbkToUtf8(kLongMark);
+            const auto lines = code_text::Lines(text);
+            for (const code_text::Item& item : code_text::Items(text)) {
+                if (item.line.find(mark) == std::string_view::npos) {
+                    continue;
+                }
+                std::string bad;
+                const auto value = values.find(Utf8ToGbk(item.name, bad).value_or(std::string()));
+                if (value == values.end()) {
+                    continue;
+                }
+                const std::string body = WithoutReturns(GbkToUtf8(value->second));
+                std::map<int, int> columns;
+                const std::map<int, std::vector<int>> found = find(body, &columns);
+                if (found.empty()) {
+                    continue;
+                }
+                const int first = found.begin()->first;
+                const std::string_view body_line = code_text::Lines(body)[static_cast<std::size_t>(first) - 1];
+                bodies[item.first_line] = {std::string(item.name), first,
+                                           code_text::Excerpt(body_line, static_cast<std::size_t>(columns[first])),
+                                           static_cast<int>(found.size())};
+                std::vector<int>& matched = hits[item.first_line];
+                for (const auto& [line, which] : found) {
+                    matched.insert(matched.end(), which.begin(), which.end());
+                }
+                std::ranges::sort(matched);
+                matched.erase(std::unique(matched.begin(), matched.end()), matched.end());
             }
         }
         if (hits.empty()) {
@@ -423,6 +467,9 @@ Workspace::SearchResult Workspace::Search(const SearchOptions& options) {
             const auto next = std::ranges::upper_bound(items, line, {}, &code_text::Item::first_line);
             if (next != items.begin() && std::prev(next)->is_sub) {
                 match.sub = std::prev(next)->name;
+            }
+            if (const auto body = bodies.find(line); body != bodies.end()) {
+                match.long_text = std::move(body->second);
             }
             result.matches.push_back(std::move(match));
         }
@@ -480,8 +527,8 @@ Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run,
         if (const std::string problem = code_text::PlanChange(page.id.type, old_text, new_text, plan); !problem.empty()) {
             throw Problem(problem + "。没有修改");
         }
-        if (dry_run || (plan.vars.empty() && plan.blocks.empty())) {
-            const std::string& text = dry_run ? new_text : old_text;
+        if (const bool same = plan.vars.empty() && plan.blocks.empty(); dry_run || same) {
+            const std::string& text = same ? old_text : new_text;
             result.hash = checks::Sha256(text);
             result.hunks = Diff(old_text, text);
             if (written) {
@@ -519,6 +566,12 @@ Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run,
         result.hash = checks::Sha256(actual);
         result.notes = std::move(outcome.notes);
         result.hunks = Diff(old_text, actual);
+        if (actual == old_text) {  // IDE 排版以后和原来一样，什么也没改，不留快照
+            if (written) {
+                *written = actual;
+            }
+            return result;
+        }
         result.snapshot_id = std::to_string(next_snapshot_++);
         snapshots_.push_back({result.snapshot_id, page.id, old_raw});
         std::size_t bytes = 0;
@@ -550,7 +603,7 @@ Workspace::WriteResult Workspace::WriteItem(const ItemRef& ref, bool dry_run,
                            before, true);
         }
         const auto lines = code_text::Lines(text);
-        std::string changed = change(before.text);
+        std::string changed = code_text::NarrowSpaces(before.text, change(before.text));
         if (!changed.empty() && !changed.ends_with('\n')) {
             changed += '\n';
         }
@@ -597,14 +650,14 @@ Workspace::WriteResult Workspace::EditItem(const ItemRef& item, const std::vecto
 }
 
 Workspace::WriteResult Workspace::EditPage(const std::string& page, const std::vector<Edit>& edits, bool dry_run) {
-    return Write(page, dry_run, [&](const Target&, const std::string& old_text) { return ApplyEdits(old_text, edits); });
+    return Write(page, dry_run, [&](const Target&, const std::string& old_text) { return code_text::NarrowSpaces(old_text, ApplyEdits(old_text, edits)); });
 }
 
 Workspace::WriteResult Workspace::WritePage(const std::string& page, const std::string& base_hash, const std::string& text,
                                             bool dry_run) {
     return Write(page, dry_run, [&](const Target&, const std::string& old_text) {
         CheckPageHash(page, old_text, base_hash);
-        return WithoutVersion(WithoutReturns(text));
+        return code_text::NarrowSpaces(old_text, WithoutVersion(WithoutReturns(text)));
     });
 }
 

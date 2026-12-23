@@ -137,6 +137,12 @@ json SearchCode(Workspace& workspace, const json& arguments) {
         if (options.context > 0) {
             item["first_line"] = match.first_line;
         }
+        if (match.long_text) {
+            item["constant"] = match.long_text->constant;
+            item["long_text"] = JsonObject({{"line", match.long_text->line},
+                                            {"text", match.long_text->text},
+                                            {"matched_lines", match.long_text->matched_lines}});
+        }
         if (options.patterns.size() > 1) {
             for (const int index : match.patterns) {
                 item["matched"].push_back(options.patterns[static_cast<std::size_t>(index)]);
@@ -258,6 +264,9 @@ constexpr WorkspaceTool kTools[] = {
      "在整个工程或部分页面里逐行查找文本。返回命中的页面、行号、所在的子程序和内容，"
      "以及命中的总行数 total；还有更多结果时 next_offset 不为 null，用它作为 offset 继续取。"
      "给了多个文本时，命中任何一个都算，matched 说明是哪几个。给了 context 时，text 从第 first_line 行开始。"
+     "长文本常量的正文也查：这样的结果带 constant（常量名）和 long_text（正文第一个命中行的行号 line、内容 text，"
+     "很长时只有命中处附近；matched_lines 是正文里命中的行数），line 是它在常量页的行号。一个常量只算一个结果。"
+     "看全文用 read_constants 的 filter 加 full，修改用 write_constants。"
      "默认按原样查文本；只有查固定文本办不到时才用 regex，例如 ^\\.子程序 .*_被单击 查事件子程序。",
      R"({"additionalProperties":false,"required":["patterns"],"type":"object","properties":{
        "case_insensitive":{"description":"为 true 时不区分英文大小写。默认 false","type":"boolean"},
