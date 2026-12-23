@@ -75,6 +75,7 @@ add_library(core STATIC
     src/ide/page_manager.cpp
     src/ide/page_writer.cpp
     src/ide/project.cpp
+    src/ide/project_save.cpp
     src/ide/record_format.cpp
     src/ide/record_store.cpp
     src/ide/rename.cpp
@@ -83,6 +84,7 @@ add_library(core STATIC
     src/ide/workspace_pages.cpp
     src/ide/workspace_records.cpp
     src/ide/workspace_rename.cpp
+    src/ide/workspace_save.cpp
     src/ide_info.cpp
     src/ide_title.cpp
     src/line_regex.cpp
@@ -93,16 +95,18 @@ add_library(core STATIC
     src/page_tool.cpp
     src/quiet_trees.cpp
     src/record_tool.cpp
+    src/save_tool.cpp
     src/settings_page.cpp
     src/settings_tab.cpp
     src/text.cpp
+    src/theme.cpp
     src/tool_support.cpp
     src/tools.cpp
     src/updater.cpp)
 target_include_directories(core PUBLIC src)
 # 要直接编进用到 core 的每个程序，原因见文件开头。
 target_sources(core INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src/old_windows.cpp")
-target_link_libraries(core PUBLIC epl_sdk json civetweb PRIVATE bcrypt comctl32 detours imm32)
+target_link_libraries(core PUBLIC epl_sdk json civetweb PRIVATE bcrypt comctl32 detours imm32 uxtheme)
 
 add_library(ELinker MODULE
     src/ELinker.def
@@ -125,7 +129,7 @@ add_executable(core_test
 target_link_libraries(core_test PRIVATE core detours)
 add_test(NAME core COMMAND core_test)
 
-foreach(name code_text command_tool export form_tool line_regex module_tool page_tool record_tool)
+foreach(name code_text command_tool export form_tool line_regex module_tool page_tool record_tool save_tool)
     add_executable(${name}_test tests/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE core)
     add_test(NAME ${name} COMMAND ${name}_test)

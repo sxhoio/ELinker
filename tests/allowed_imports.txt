@@ -24,7 +24,7 @@ _register_onexit_function _resetstkoflw _seh_filter_dll strerror terminate
 
 [api-ms-win-crt-stdio-l1-1-0.dll]
 __acrt_iob_func fclose fflush fputc fputs __stdio_common_vfprintf __stdio_common_vsprintf
-__stdio_common_vsscanf __stdio_common_vswprintf_s _wfopen
+__stdio_common_vsscanf __stdio_common_vswprintf_s __stdio_common_vswscanf _wfopen
 
 [api-ms-win-crt-string-l1-1-0.dll]
 isalnum iscntrl isdigit isgraph isprint isspace iswalpha isxdigit strcat strcmp strcpy strcpy_s strcspn strlen
@@ -44,7 +44,7 @@ BCryptCreateHash BCryptDestroyHash BCryptFinishHash BCryptHashData BCryptOpenAlg
 ImageList_AddMasked ImageList_GetIconSize InitCommonControlsEx #410 #412 #413
 
 [gdi32.dll]
-CreateCompatibleBitmap CreateCompatibleDC CreateFontIndirectW DeleteDC DeleteObject ExtTextOutW GetObjectW
+CreateCompatibleBitmap CreateCompatibleDC CreateFontIndirectW CreateSolidBrush DeleteDC DeleteObject ExtTextOutW GetObjectW
 GetTextExtentPoint32W GetTextMetricsW SelectObject SetBkColor SetBkMode SetTextColor
 
 [imm32.dll]
@@ -62,7 +62,7 @@ FlsSetValue FlushInstructionCache FormatMessageA FreeLibrary GetCurrentProcess G
 GetCurrentThread GetCurrentThreadId GetEnvironmentVariableW GetExitCodeThread
 GetFileAttributesExW GetFileAttributesW GetFileInformationByHandleEx GetFileSizeEx GetFullPathNameW
 GetLastError GetLocaleInfoEx GetLocalTime GetLongPathNameW GetModuleFileNameW GetModuleHandleExA
-GetModuleHandleExW GetModuleHandleW GetProcAddress GetProcessHeap GetProcessTimes
+GetModuleHandleExW GetModuleHandleW GetPrivateProfileStringW GetProcAddress GetProcessHeap GetProcessTimes
 GetShortPathNameW GetSystemDirectoryW GetSystemTimeAsFileTime GetThreadContext GetTickCount64 GetVersion GlobalAlloc GlobalFree
 GlobalLock GlobalSize GlobalUnlock HeapAlloc HeapFree InitializeCriticalSection
 InitializeCriticalSectionAndSpinCount InitializeCriticalSectionEx
@@ -75,6 +75,7 @@ SetLastError SetThreadContext SetThreadPriority SetUnhandledExceptionFilter Slee
 SleepConditionVariableSRW SuspendThread TerminateProcess TlsAlloc TlsFree TlsGetValue
 TlsSetValue TryAcquireSRWLockExclusive UnhandledExceptionFilter VirtualAlloc
 VirtualFree VirtualProtect VirtualQuery WaitForMultipleObjects WaitForSingleObject WaitForSingleObjectEx
+SystemTimeToFileTime SystemTimeToTzSpecificLocalTime FileTimeToSystemTime
 WakeAllConditionVariable WideCharToMultiByte Wow64DisableWow64FsRedirection Wow64RevertWow64FsRedirection
 WriteFile
 
@@ -92,15 +93,18 @@ CoInitializeEx CoUninitialize
 ShellExecuteW
 
 [user32.dll]
-CallNextHookEx CharLowerW CloseClipboard CreateWindowExW
-DefWindowProcW DestroyWindow DrawFocusRect DrawTextW EmptyClipboard EnableWindow EnumChildWindows FillRect FindWindowExW
+BeginPaint CallNextHookEx CharLowerW CloseClipboard CreateWindowExW
+DefWindowProcW DestroyWindow DrawFocusRect DrawTextW EmptyClipboard EnableWindow EndPaint EnumChildWindows FillRect FindWindowExW
 GetCapture GetCaretPos GetClassInfoW GetClassLongW GetClassNameW GetClientRect GetDC GetDlgCtrlID GetDlgItem
 GetFocus GetGUIThreadInfo GetKeyState GetNextDlgTabItem GetParent GetSysColor GetSysColorBrush
-GetSystemMetrics GetWindow GetWindowLongW GetWindowRect GetWindowTextLengthW GetWindowTextW
-GetWindowThreadProcessId InvalidateRect IsChild IsWindow IsWindowEnabled IsWindowVisible KillTimer LoadCursorW
+GetSystemMetrics GetWindow GetWindowDC GetWindowLongW GetWindowRect GetWindowTextLengthW GetWindowTextW
+GetWindowThreadProcessId InflateRect InvalidateRect IsChild IsWindow IsWindowEnabled IsWindowVisible KillTimer LoadCursorW
 MapWindowPoints MessageBoxA MessageBoxW MoveWindow OpenClipboard PeekMessageA PostMessageA PostMessageW RedrawWindow
 RegisterClassW ReleaseDC SendMessageA SendMessageW SetCaretPos SetClipboardData SetCursor SetFocus SetParent SetTimer
-SetWindowLongW SetWindowPos SetWindowsHookExW SetWindowTextW ShowWindow UnhookWindowsHookEx UnregisterClassW
+SetWindowLongW SetWindowPos SetWindowsHookExW SetWindowTextW ShowWindow UnhookWindowsHookEx TrackMouseEvent UnionRect UnregisterClassW
+
+[uxtheme.dll]
+SetWindowTheme
 
 [ws2_32.dll]
 ; #1 accept，#2 bind，#3 closesocket，#4 connect，#6 getsockname，#7 getsockopt，#8 htonl，#9 htons，

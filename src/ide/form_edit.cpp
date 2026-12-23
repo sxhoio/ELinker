@@ -24,6 +24,7 @@
 #include "ide/form_units.h"
 #include "ide/gbk.h"
 #include "ide/page_writer.h"
+#include "module.h"
 
 namespace project {
 
@@ -120,7 +121,7 @@ struct Signature {
     std::string_view mask;  // ? 的位置是绝对地址或跳转距离，不比较
 };
 
-// 防止入口被别的插件改过。文件本身的 SHA-256 已经在 Enable 里核对过。
+// 防止入口被别的插件改过。第一次用到时 Enable 已经核对过，这里防的是后来才改的。
 constexpr std::string_view kFrameSetup{"\x64\xA1\x00\x00\x00\x00\x6A\xFF\x68", 9};
 constexpr std::string_view kFrameSetup2{"\x6A\xFF\x68\x00\x00\x00\x00\x64", 8};
 const Signature kSignatures[] = {
@@ -585,6 +586,7 @@ void WatchUndo() {
     if (!watching) {
         throw Error(Reason::kFailed, "不能接管 IDE 的撤销，没有修改");
     }
+    KeepLoaded();
 }
 
 // ---------------------------------------------------------------- 改组件记录

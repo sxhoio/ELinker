@@ -9,6 +9,7 @@
 #include "arguments.h"
 #include "check.h"
 #include "form_tool.h"
+#include "ide/form_plan.h"
 #include "ide/gbk.h"
 #include "ide/workspace.h"
 
@@ -574,7 +575,8 @@ void TestText() {
         if (const auto* menu = std::get_if<forms::SetMenus>(&edit)) menus = menu;
         binds += std::holds_alternative<forms::BindEvent>(edit);
     }
-    CHECK(adds.size() == 7 && binds == 3 && menus && menus->menus.size() == 2);
+    CHECK(adds.size() == 7 && binds == 2 && menus && menus->menus.size() == 2);
+    CHECK(menus && !menus->menus[0].selected && menus->menus[1].selected);
     CHECK(menus && menus->menus[1].title == "退出 \"现在\"" && !menus->menus[1].enabled);
     if (adds.size() == 7) {
         CHECK(adds[1]->name == "按钮2" && adds[1]->parent == "分组框1" && adds[1]->tab == 0);
@@ -720,6 +722,333 @@ void TestNestedArguments() {
     CHECK(!CheckArguments(schema, {{"free", 1}}).empty());
 }
 
+// ---------------------------------------------------------------- 规划：菜单事件和跨窗口复制
+
+constexpr std::uint32_t kChoose = 0x10009, kExTabs = 0x2000A;  // 高 16 位不是 1，不属于核心库
+
+std::string Record(std::uint32_t type, const char* name, const std::string& data = {},
+                   std::vector<std::uint32_t> children = {}, const char* title = "", int level = 0) {
+    form_format::Item item;
+    item.type = type;
+    item.name = Gbk(name);
+    item.width = 80;
+    item.height = 24;
+    item.data = data;
+    item.children = std::move(children);
+    item.title = Gbk(title);
+    item.level = level;
+    return form_format::Build(item, {});
+}
+
+project::FormData Window(std::uint32_t id, const char* name) {
+    project::FormData data{};
+    data.id = id;
+    data.name = Gbk(name);
+    data.ids = {id};
+    data.records = {Record(form_format::kWindowType, "")};
+    return data;
+}
+
+void Put(project::FormData& data, std::uint32_t id, std::string record) {
+    data.ids.push_back(id);
+    data.records.push_back(std::move(record));
+}
+
+struct Planning {
+    project::ComponentClasses classes;
+    project::FormData target = Window(1, "窗口甲");
+    project::FormData source = Window(2, "窗口乙");
+    std::vector<project::SubInfo> subs;
+    std::string pointed;  // 假的支持库读出的数据源名称，GBK
+    int reads = 0;
+    project::UnitData changed;  // 最近一次交给支持库去改的
+
+    Planning() {
+        const auto add = [&](std::uint32_t type, const char* name, const char* property, short kind, bool tabs = false,
+                             bool container = false) {
+            project::ComponentClass each{};
+            each.type = type;
+            each.name = Gbk(name);
+            each.container = container;
+            each.tabs = tabs;
+            if (property) {
+                project::PropertyInfo info{};
+                info.name = Gbk(property);
+                info.type = kind;
+                each.properties.push_back(info);
+            }
+            each.events.push_back({Gbk(type == form_format::kMenuType ? "被选择" : "被单击"), {}, {}, false});
+            classes.classes.push_back(std::move(each));
+        };
+        add(form_format::kWindowType, "窗口", nullptr, 0);
+        add(form_format::kMenuType, "菜单", nullptr, 0);
+        add(kButton, "按钮", "皮肤", UD_CUSTOMIZE);
+        add(kChoose, "编辑框", "数据源", 1018);
+        add(kExTabs, "选择夹EX", "子夹管理", UD_CUSTOMIZE, false, true);
+        Put(target, 11, Record(kButton, "按钮甲", "old"));
+        Put(target, 12, Record(form_format::kMenuType, "文件菜单", {}, {}, "文件", 0));
+        Put(target, 13, Record(form_format::kMenuType, "退出菜单", {}, {}, "退出", 1));
+        Put(source, 21, Record(kButton, "按钮乙", std::string("skin\0data", 9)));
+        Put(source, 22, Record(kChoose, "编辑框乙", "db"));
+        Put(source, 23, Record(kExTabs, "夹乙", "tabs", {24}));
+        Put(source, 24, Record(kButton, "里面的按钮"));
+    }
+
+    project::FormPlan Plan(const std::vector<forms::Edit>& edits) {
+        const project::PlanInput input{target, classes, subs, {}};
+        project::FormServices services;
+        services.read = [&](const project::UnitData& unit) {
+            CHECK(unit.form == 2 || unit.form == 1);
+            project::PropertyValue value{};
+            value.known = true;
+            value.bytes = pointed;
+            return std::vector<project::PropertyValue>{value, value};
+        };
+        services.change = [&](const project::UnitData& unit, const std::vector<project::PropertyEdit>& edits) {
+            changed = unit;
+            return project::ChangedData{edits.back().value.bytes, {}, -1, {}};
+        };
+        services.count_tabs = [](const project::UnitData&) { return 1; };
+        services.valid_name = [](const std::string&) { return true; };
+        services.other_form = [&](const std::string& name) -> std::optional<project::FormData> {
+            ++reads;
+            return name == "窗口乙" ? std::optional(source) : std::nullopt;
+        };
+        return project::PlanForm(input, edits, services);
+    }
+
+    std::string Problem(const std::vector<forms::Edit>& edits) {
+        try {
+            Plan(edits);
+        } catch (const project::PlanProblem& problem) {
+            return problem.what();
+        }
+        return {};
+    }
+};
+
+std::string DataOf(const project::FormPlan& plan, const char* name) {
+    for (const std::string& record : plan.content.records) {
+        form_format::Item item;
+        form_format::Parse(record, item);
+        if (item.name == Gbk(name)) {
+            return item.data;
+        }
+    }
+    return "（没有）";
+}
+
+std::vector<std::string> NewSubs(const project::FormPlan& plan) {
+    std::vector<std::string> names;
+    for (const project::FormStep& step : plan.steps) {
+        if (const auto* add = std::get_if<project::AddEventSub>(&step)) {
+            names.push_back(GbkToUtf8(add->name));
+        }
+    }
+    return names;
+}
+
+void TestPlanMenuEvents() {
+    const auto menus = [](const char* text) { return forms::Edit(forms::SetMenus{form_text::ParseMenu(text)}); };
+    const char* const kSame = "文件菜单 \"文件\"\n  退出菜单 \"退出\"";
+    const char* const kBound = "文件菜单 \"文件\"\n  退出菜单 \"退出\" 事件:被选择";
+
+    Planning planning;
+    auto plan = planning.Plan({menus(kBound)});
+    CHECK(NewSubs(plan) == std::vector<std::string>{"_退出菜单_被选择"} && plan.steps.size() == 1);
+    CHECK(NewSubs(planning.Plan({menus("文件菜单 \"文件\"\n  新菜单 \"新\" 事件:被选择")})) ==
+          std::vector<std::string>{"_新菜单_被选择"});
+    plan = planning.Plan({menus("文件菜单 \"文件\"\n  离开菜单 \"退出\" 原名=退出菜单 事件:被选择")});
+    CHECK(NewSubs(plan) == std::vector<std::string>{"_离开菜单_被选择"});
+
+    // 已经绑定的：原样写回没有修改；不写事件不解除。
+    planning.target.bindings = {{13, 0, {}, Gbk("_退出菜单_被选择"), 100}};
+    planning.subs = {{100, Gbk("_退出菜单_被选择"), true}};
+    CHECK(!planning.Plan({menus(kBound)}).changes());
+    CHECK(!planning.Plan({menus(kSame)}).changes());
+    plan = planning.Plan({menus("文件菜单 \"文件\"\n  离开菜单 \"退出\" 原名=退出菜单 事件:被选择")});
+    CHECK(NewSubs(plan).empty() && plan.changes());
+
+    Planning refused;
+    CHECK(Has(refused.Problem({menus("文件菜单 \"文件\" 事件:被选择\n  退出菜单 \"退出\"")}), "有子菜单"));
+    CHECK(Has(refused.Problem({menus("文件菜单 \"文件\"\n  退出菜单 \"-\" 事件:被选择")}), "分隔条"));
+    bool wrong = false;
+    try {
+        form_text::ParseMenu("甲 \"甲\" 事件:被单击");
+    } catch (const ToolError&) {
+        wrong = true;
+    }
+    CHECK(wrong);
+    // 同一批里刚绑定又去掉：不建子程序，也不算留下来的。
+    plan = refused.Plan({menus("文件菜单 \"文件\"\n  新菜单 \"新\" 事件:被选择"), menus(kSame)});
+    CHECK(NewSubs(plan).empty() && plan.kept_subs.empty());
+}
+
+void TestPlanCopy() {
+    const auto add = [](const char* like, const char* name) {
+        return forms::Edit(forms::AddComponent{{}, name, {1, 2, 0, 0}, {}, 0, {}, like});
+    };
+    const auto copy = [](const char* component, const char* from) {
+        return forms::Edit(forms::SetProperties{component, {}, from, {}});
+    };
+    Planning planning;
+    auto plan = planning.Plan({add("窗口乙.按钮乙", "新按钮"), copy("按钮甲", "窗口乙.按钮乙")});
+    CHECK(DataOf(plan, "新按钮") == std::string("skin\0data", 9) && DataOf(plan, "按钮甲") == std::string("skin\0data", 9));
+    CHECK(planning.reads == 1 && !plan.used.contains(21));
+    // 写自己的窗口名等于不写，能看到同一批里刚改的。
+    planning.reads = 0;
+    plan = planning.Plan({copy("按钮甲", "窗口乙.按钮乙"), add("窗口甲.按钮甲", "副本")});
+    CHECK(DataOf(plan, "副本") == std::string("skin\0data", 9) && planning.reads == 1);
+
+    CHECK(Has(planning.Problem({copy("按钮甲", "窗口丙.按钮乙")}), "没有窗口“窗口丙”"));
+    CHECK(Has(planning.Problem({copy("按钮甲", "窗口乙.按钮丙")}), "里没有组件“按钮丙”"));
+    CHECK(Has(planning.Problem({copy("按钮甲", "窗口乙.编辑框乙")}), "不是同一种组件"));
+    CHECK(Has(planning.Problem({copy("按钮甲", "窗口乙.")}), "窗口名.组件名"));
+    CHECK(Has(planning.Problem({add("窗口乙.窗口乙", "甲")}), "窗口自己"));
+
+    // 指向源窗口内部的内容。
+    planning.pointed = Gbk("数据源1");
+    CHECK(Has(planning.Problem({add("窗口乙.编辑框乙", "框")}), "指向“数据源1”"));
+    planning.pointed = Gbk("按钮甲");
+    CHECK(planning.Problem({add("窗口乙.编辑框乙", "框")}).empty());
+    planning.pointed.clear();
+    CHECK(planning.Problem({add("窗口乙.编辑框乙", "框")}).empty());
+}
+
+// 第三方选择夹的“子夹管理”：会弄丢里面组件归属的、格式不公开的，都在写之前拒绝；其余照常复制。
+void TestPlanTabs() {
+    const auto set = [](const char* component, const char* from, std::vector<std::string> copy = {}, forms::Properties values = {}) {
+        return forms::Edit(forms::SetProperties{component, std::move(values), from, std::move(copy)});
+    };
+    const auto add = [](const char* like, const char* name, const char* parent = "", forms::Properties values = {}) {
+        return forms::Edit(forms::AddComponent{{}, name, {1, 2, 80, 60}, parent, 0, std::move(values), like});
+    };
+    const std::vector<std::string> only = {"子夹管理"};
+    const forms::Properties list = {{"子夹管理", std::vector<std::string>{"甲", "乙"}}};
+
+    Planning planning;
+    Put(planning.target, 14, Record(kExTabs, "空夹", "old"));
+    Put(planning.target, 15, Record(kExTabs, "满夹", "mine", {16}));
+    Put(planning.target, 16, Record(kButton, "夹里的按钮"));
+    Put(planning.target, 17, Record(kExTabs, "另一空夹", "same"));
+
+    // 目标里有组件：整个复制和单独复制都拒绝，不管从哪个窗口。
+    for (const char* from : {"空夹", "窗口乙.夹乙"}) {
+        CHECK(Has(planning.Problem({set("满夹", from)}), "里面已经有组件"));
+        CHECK(Has(planning.Problem({set("满夹", from, only)}), "里面已经有组件"));
+        CHECK(Has(planning.Problem({set("满夹", from, {"子夹管理@0"})}), "里面已经有组件"));
+    }
+    // 同一批里先放进组件，再换子夹。
+    CHECK(Has(planning.Problem({add("按钮甲", "新按钮", "空夹"), set("空夹", "另一空夹")}), "第 2 项"));
+
+    // 目标是空的可以，来源里有没有组件都行。
+    CHECK(DataOf(planning.Plan({set("空夹", "窗口乙.夹乙")}), "空夹") == "tabs");
+    CHECK(DataOf(planning.Plan({set("空夹", "满夹")}), "空夹") == "mine");
+    CHECK(DataOf(planning.Plan({add("窗口乙.夹乙", "新夹")}), "新夹") == "tabs");
+    CHECK(DataOf(planning.Plan({add("满夹", "新夹")}), "新夹") == "mine");
+    planning.pointed = "new";
+    CHECK(DataOf(planning.Plan({set("空夹", "窗口乙.夹乙", only)}), "空夹") == "new");
+
+    // 不能直接写，支持库的格式不公开。
+    CHECK(Has(planning.Problem({set("空夹", "", {}, list)}), "格式不公开"));
+    CHECK(Has(planning.Problem({add("满夹", "新夹", "", list)}), "格式不公开"));
+
+    // 照着窗口新建：可以，但要提醒确认。
+    const auto like = [&](const project::FormData& source) {
+        const project::FormData made = Window(3, "窗口丙");
+        project::PlanInput input{made, planning.classes, {}, {}};
+        input.like = &source;
+        input.is_new = true;
+        return project::PlanForm(input, {}, {});
+    };
+    const project::FormPlan copied = like(planning.source);
+    CHECK(copied.notes.size() == 1 && Has(copied.notes.front(), "“夹乙”") && DataOf(copied, "夹乙") == "tabs");
+    CHECK(like(Window(4, "空窗口")).notes.empty());
+
+    // IDE 自己分子夹的第三方选择夹：不能单独复制，整个复制可以，但不能让里面的组件没有子夹。
+    const auto tabs = std::ranges::find(planning.classes.classes, kExTabs, &project::ComponentClass::type);
+    tabs->tabs = true;
+    CHECK(Has(planning.Problem({set("空夹", "窗口乙.夹乙", only)}), "不能单独复制"));
+    CHECK(Has(planning.Problem({set("空夹", "", {}, list)}), "格式不公开"));
+    CHECK(DataOf(planning.Plan({set("满夹", "窗口乙.夹乙")}), "满夹") == "tabs");
+    CHECK(like(planning.source).notes.empty());
+    Put(planning.target, 18, Record(kExTabs, "两夹", "two", {0, 19}));
+    Put(planning.target, 19, Record(kButton, "第二夹的按钮"));
+    CHECK(Has(planning.Problem({set("两夹", "窗口乙.夹乙")}), "子夹里还有组件"));
+
+    // 核心库的不受影响，里面有组件也能单独复制、直接写。
+    project::ComponentClass core = *tabs;
+    core.type = kTabs;
+    core.name = Gbk("选择夹");
+    planning.classes.classes.push_back(core);
+    Put(planning.target, 20, Record(kTabs, "核心夹", "core", {21}));
+    Put(planning.target, 21, Record(kButton, "核心夹里的按钮"));
+    Put(planning.source, 25, Record(kTabs, "核心夹乙", "core2"));
+    CHECK(DataOf(planning.Plan({set("核心夹", "窗口乙.核心夹乙", only)}), "核心夹") == "new");
+    CHECK(DataOf(planning.Plan({set("核心夹", "窗口乙.核心夹乙")}), "核心夹") == "core2");
+    CHECK(planning.Problem({set("核心夹", "", {}, list)}).empty());
+}
+
+// 支持库自己记子夹归属的选择夹：改它或者里面的组件时，要把上下级一起交给支持库，不然归属会丢。
+void TestPlanTabOwners() {
+    constexpr std::uint32_t kExButton = kExTabs + 1;  // 和选择夹EX 同一个支持库
+    Planning planning;
+    const auto type = [&](std::uint32_t id) -> project::ComponentClass& {
+        return *std::ranges::find(planning.classes.classes, id, &project::ComponentClass::type);
+    };
+    project::ComponentClass button = type(kButton);
+    project::PropertyInfo skin = button.properties.front();
+    button.type = kExButton;
+    button.name = Gbk("按钮EX");
+    planning.classes.classes.push_back(button);
+    skin.index = 1;
+    type(kExTabs).properties.push_back(skin);
+    const auto child = [](std::uint32_t id, const char* name, const char* data) {
+        form_format::Item item;
+        form_format::Parse(Record(id, name, data), item);
+        item.parent = 16;
+        return form_format::Build(item, {});
+    };
+    Put(planning.target, 14, child(kExButton, "上层", "up"));
+    Put(planning.target, 15, child(kButton, "下层", "down"));
+    Put(planning.target, 16, Record(kExTabs, "夹", "tabs", {14, 15}));
+    Put(planning.target, 17, Record(kExTabs, "空夹", "empty"));
+    Put(planning.target, 18, Record(kExButton, "外面的", "out"));
+    planning.pointed = "new";
+    const auto copy = [](const char* component, const char* from) {
+        return forms::Edit(forms::SetProperties{component, {}, from, {"皮肤"}});
+    };
+
+    // 里面的组件：带上它的选择夹。不是同一个支持库的、放在外面的不用。
+    planning.Plan({copy("上层", "外面的")});
+    CHECK(planning.changed.data == "up" && planning.changed.inside.empty() && planning.changed.container.size() == 1);
+    CHECK(planning.changed.container.front().id == 16 && planning.changed.container.front().data == "tabs");
+    // 整个复制时逐项写，免得把它自己记的子夹换成来源的；放在外面的照旧换掉全部数据。
+    planning.changed = {};
+    planning.Plan({forms::SetProperties{"上层", {}, "外面的", {}}});
+    CHECK(planning.changed.data == "up" && planning.changed.container.size() == 1);
+    planning.changed = {};
+    CHECK(DataOf(planning.Plan({forms::SetProperties{"外面的", {}, "上层", {}}}), "外面的") == "up" && planning.changed.data.empty());
+    planning.Plan({copy("外面的", "上层")});
+    CHECK(planning.changed.data == "out" && planning.changed.container.empty() && planning.changed.inside.empty());
+    planning.Plan({copy("下层", "按钮甲")});
+    CHECK(planning.changed.data == "down" && planning.changed.container.empty());
+
+    // 选择夹自己：带上里面的全部组件，从最下层开始。同一批里前面刚改过的用新的数据。
+    planning.Plan({copy("上层", "外面的"), copy("夹", "空夹")});
+    CHECK(planning.changed.data == "tabs" && planning.changed.container.empty() && planning.changed.inside.size() == 2);
+    CHECK(planning.changed.inside.front().data == "down" && planning.changed.inside.back().data == "new");
+    planning.Plan({copy("空夹", "夹")});
+    CHECK(planning.changed.data == "empty" && planning.changed.inside.empty());
+
+    // IDE 自己分子夹的不用。
+    type(kExTabs).tabs = true;
+    planning.Plan({copy("夹", "空夹")});
+    CHECK(planning.changed.data == "tabs" && planning.changed.inside.empty());
+    planning.Plan({copy("上层", "外面的")});
+    CHECK(planning.changed.data == "up" && planning.changed.container.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -732,6 +1061,10 @@ int main() {
         TestEdits();
         TestText();
         TestTools();
+        TestPlanMenuEvents();
+        TestPlanCopy();
+        TestPlanTabs();
+        TestPlanTabOwners();
     } catch (const std::exception& error) {
         std::printf("FAIL 没有接住的异常：%s\n", error.what());
         ++g_failures;

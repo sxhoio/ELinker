@@ -28,6 +28,16 @@ std::string ToText(std::string_view raw) {
     return text;
 }
 
+// 把 from 这一行里的“<文本长度: N>”照抄到 line 上。
+void CopyTextLength(std::string_view from, std::string& line) {
+    constexpr std::string_view kMark = "\"<文本长度: ";
+    const std::size_t source = from.find(kMark);
+    const std::size_t target = line.find(kMark);
+    if (source != from.npos && target != std::string::npos) {
+        line.replace(target, line.find('>', target) - target, from.substr(source, from.find('>', source) - source));
+    }
+}
+
 std::string JoinLines(const std::vector<std::string_view>& lines, int first, int last) {
     std::string text;
     for (int i = first; i <= last; ++i) {
@@ -223,6 +233,13 @@ Workspace::Renamed Workspace::Summarize(const PreparedRename& prepared, const pr
         if (outcome.counts[i] > 0) {
             renamed.pages.push_back({name, outcome.counts[i]});
         }
+        // 常量页的提及行里长文本长度也换成字数。试运行时记录还是旧名称，所以按改名前的文字对应。
+        const bool constants = prepared.request.pages[i].id.type == PageType::kConstant;
+        std::string shown = constants ? ToText(prepared.request.dry_run ? prepared.request.pages[i].text : outcome.texts[i])
+                                      : std::string();
+        if (constants) {
+            ShowTextLengths({prepared.request.pages[i].id, name}, shown);
+        }
         int number = 0;
         int sub = -1;  // 现在是第几个子程序
         for (const std::string_view line : code_text::Lines(outcome.texts[i])) {
@@ -236,6 +253,9 @@ Workspace::Renamed Workspace::Summarize(const PreparedRename& prepared, const pr
             if (++renamed.mentions_total <= kMentions) {
                 std::string text = ToText(line);
                 text.erase(0, std::min(text.find_first_not_of(' '), text.size()));
+                if (constants) {
+                    CopyTextLength(code_text::Lines(shown)[static_cast<std::size_t>(number) - 1], text);
+                }
                 renamed.mentions.push_back({name, number, std::move(text)});
             }
         }
@@ -275,8 +295,10 @@ Workspace::Renamed Workspace::Rename(const NameRef& what, const std::string& new
         }
         if (!what.hash.empty() && match == found.end()) {
             const code_text::Item& item = found.front().item;
+            std::string shown = text;
+            ShowTextLengths(page, shown);
             throw Conflict("“" + what.name + "”的内容已经变了，没有修改。下面是最新的内容和 item_hash，请确认后再决定",
-                           {what.page, content(item), checks::Sha256(content(item)), static_cast<int>(lines.size()), item.first_line},
+                           {what.page, JoinLines(code_text::Lines(shown), item.first_line, item.last_line), checks::Sha256(content(item)), static_cast<int>(lines.size()), item.first_line},
                            true);
         }
         const Declaration declaration = match != found.end() ? *match : found.front();

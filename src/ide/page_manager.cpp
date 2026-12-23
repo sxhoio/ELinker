@@ -42,7 +42,7 @@ struct Signature {
     std::string_view mask;
 };
 
-// 防止入口被别的插件改过。文件本身的 SHA-256 已经在 Enable 里核对过。
+// 防止入口被别的插件改过。第一次用到时 Enable 已经核对过，这里防的是后来才改的。
 const Signature kSignatures[] = {
     {0x4AA570, {"\x83\xEC\x20\x53\x55\x8B\x6C\x24\x30\x56\x57\x8B\x7C\x24\x34", 15}, "xxxxxxxxxxxxxxx"},
     {0x4097E0, {"\x83\xEC\x08\x8B\x81\x58\x04\x00\x00\x53\x48\x57\x8B\x7C\x24\x14", 16}, "xxxxxxxxxxxxxxxx"},

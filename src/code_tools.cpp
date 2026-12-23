@@ -14,6 +14,7 @@
 #include "module_tool.h"
 #include "page_tool.h"
 #include "record_tool.h"
+#include "save_tool.h"
 #include "tool_support.h"
 
 using nlohmann::json;
@@ -397,5 +398,6 @@ std::vector<Tool> MakeCodeTools(MainThread& main_thread) {
     std::ranges::move(MakeRecordTools(main_thread, workspace), std::back_inserter(tools));
     std::ranges::move(MakeModuleTools(main_thread, workspace), std::back_inserter(tools));
     std::ranges::move(MakeFormTools(main_thread, workspace), std::back_inserter(tools));
+    tools.push_back(MakeSaveTool(main_thread, workspace));
     return tools;
 }

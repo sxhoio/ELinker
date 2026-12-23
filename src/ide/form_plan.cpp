@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -30,6 +31,9 @@ constexpr std::size_t kMostItems = 5000;
 constexpr const char* kItemList = "列表项目";
 constexpr const char* kTabList = "子夹管理";
 constexpr int kCoreLibrary = 1;
+// lib2.h 只在注释里提到：数据源、数据提供者的名称，值是同一个窗口里组件的名称。
+constexpr int kDataSourceName = 1018;
+constexpr int kDataProviderName = 1019;
 
 std::string Shown(std::string_view gbk) {
     return "“" + GbkToUtf8(gbk) + "”";
@@ -53,6 +57,15 @@ struct Node {
     std::string original;  // 原来的记录，新增的为空
     bool added = false;
     bool edited = false;
+};
+
+// like、copy_from 指的组件。
+struct Source {
+    const Node* node;     // 别的窗口的指向 other
+    Node other;
+    std::uint32_t form;   // 它所在的窗口
+    std::string window;   // 别的窗口的名称，UTF-8；本窗口的为空
+    bool foreign() const { return !window.empty(); }
 };
 
 int ReadInt(const forms::Value& value, const std::string& name, int low, int high) {
@@ -259,6 +272,29 @@ private:
         return {input_.data.id, node.id, node.item.type, node.item.width, node.item.height, node.item.data};
     }
 
+    // 要改它自己的属性时用：支持库自己记子夹归属的，带上它的选择夹或者里面的组件，见 UnitData。
+    // 归属只可能记在同一个支持库的组件里。里面的组件不论是哪个支持库的都带上，和设计器里一样，由选择夹自己决定记哪些。
+    UnitData UnitInPlace(const Node& node) const {
+        UnitData unit = UnitOf(node);
+        const auto own_tabs = [&](const Node& each) {
+            const auto type = std::ranges::find(input_.classes.classes, each.item.type, &ComponentClass::type);
+            return type != input_.classes.classes.end() && OwnTabs(*type);
+        };
+        for (const Node& each : nodes_) {
+            if (each.id == node.item.parent && HIWORD(each.item.type) == HIWORD(node.item.type) && own_tabs(each)) {
+                unit.container.push_back(UnitOf(each));
+            }
+        }
+        if (HasChildren(node.item) && own_tabs(node)) {
+            for (auto each = nodes_.rbegin(); each != nodes_.rend(); ++each) {
+                if (each->item.parent == node.id && !each->item.is_menu()) {
+                    unit.inside.push_back(UnitOf(*each));
+                }
+            }
+        }
+        return unit;
+    }
+
     // ------------------------------------------------------------ 层级
 
     // 选择夹的子组件表用 0 隔开各个子夹，末尾有没有 0 都可能，所以有几个子夹要问组件自己。
@@ -328,7 +364,7 @@ private:
             return nullptr;
         }
         const ComponentClass& type = ClassOf(parent);
-        if (!type.tabs && std::ranges::any_of(type.properties, [](const PropertyInfo& info) { return GbkToUtf8(info.name) == kTabList; })) {
+        if (OwnTabs(type)) {
             std::string note = Shown(parent.item.name) + "的子夹由支持库自己管理，工具不能指定放在哪个子夹，请让用户在 IDE 里确认位置";
             if (std::ranges::find(plan_.notes, note) == plan_.notes.end()) {
                 plan_.notes.push_back(std::move(note));
@@ -348,10 +384,25 @@ private:
         return std::max(tab, 1) - 1;
     }
 
+    // 有的选择夹不用 IDE 的子组件表分子夹，由支持库自己在“子夹管理”里记着里面的组件各属于哪一个，我们看不到。
+    // 是这样的就返回那项属性。
+    static const PropertyInfo* OwnTabs(const ComponentClass& type) {
+        const auto info = std::ranges::find_if(type.properties, [](const PropertyInfo& each) { return GbkToUtf8(each.name) == kTabList; });
+        return type.tabs || info == type.properties.end() ? nullptr : &*info;
+    }
+
+    static bool HasChildren(const Item& item) {
+        return std::ranges::any_of(item.children, [](std::uint32_t child) { return child != 0; });
+    }
+
     // ------------------------------------------------------------ 属性
 
     void SetFixed(Node& node, const std::string& name, const forms::Value& value);
     void SetAll(Node& node, const forms::Properties& properties);
+    std::unique_ptr<Source> FindSource(const std::string& name);
+    // 别的窗口的数据里指向它自己内部的内容，不能原样带过来。wanted 为空表示整份复制。
+    void CheckForeign(const Source& source, const std::string& shown, const Node& target,
+                      const std::vector<std::string>& wanted);
     void CopyFrom(Node& node, const std::string& source, const std::vector<std::string>& wanted);
     const PropertyInfo& FindProperty(const Node& node, const std::string& name) const;
     bool Writable(const Node& node, const PropertyInfo& info) const {
@@ -375,13 +426,20 @@ private:
         const auto sub = std::ranges::find_if(subs_, [&](const SubInfo& each) { return Fold(each.name) == Fold(name); });
         return sub == subs_.end() ? nullptr : &*sub;
     }
+    // 组件或菜单要删掉了。
     void KeepSubs(const Node& node) {
+        std::erase_if(code_steps_, [&](const FormStep& step) {
+            const auto* const add = std::get_if<AddEventSub>(&step);
+            return add && add->component == node.id;
+        });
         for (auto binding = bindings_.begin(); binding != bindings_.end();) {
             if (binding->first.first != node.id) {
                 ++binding;
                 continue;
             }
-            if (const SubInfo* const sub = FindSub(binding->second)) {
+            if (binding->second >= kNewId) {  // 同一次调用里刚绑定的，还没有建
+                std::erase_if(subs_, [&](const SubInfo& each) { return each.id == binding->second; });
+            } else if (const SubInfo* const sub = FindSub(binding->second)) {
                 plan_.kept_subs.push_back(sub->name);
             }
             binding = bindings_.erase(binding);
@@ -400,6 +458,7 @@ private:
 
     const PlanInput& input_;
     const FormServices& services_;
+    std::map<std::string, FormData> others_;  // 复制时读过的别的窗口，一次计划里每个只读一遍
     std::vector<Node> nodes_;  // 第一个是窗口自己，先后和集合里的相同
     std::vector<SubInfo> subs_;
     std::map<std::pair<std::uint32_t, int>, std::uint32_t> bindings_;  // （组件，事件号）→ 子程序
@@ -448,6 +507,12 @@ void Planner::CopyForm(const FormData& like) {
     window.added = false;
     window.edited = true;
     plan_.content.comment = like.comment;
+    for (const Node& node : nodes_) {
+        const auto type = std::ranges::find(input_.classes.classes, node.item.type, &ComponentClass::type);
+        if (type != input_.classes.classes.end() && OwnTabs(*type) && HasChildren(node.item)) {
+            plan_.notes.push_back(Shown(node.item.name) + "里面的组件属于哪个子夹由支持库自己记着，照搬以后可能不一样，请让用户在 IDE 里确认");
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 属性
@@ -532,7 +597,7 @@ void Planner::ChangeData(Node& node, const std::vector<PropertyEdit>& edits, con
     const std::vector<PropertyInfo>& properties = ClassOf(node).properties;
     ChangedData changed;
     try {
-        changed = services_.change(UnitOf(node), edits);
+        changed = services_.change(UnitInPlace(node), edits);
     } catch (const Error& error) {
         if (error.reason != Error::Reason::kUnsupported) {
             throw;
@@ -597,24 +662,131 @@ void Planner::SetAll(Node& node, const forms::Properties& properties) {
     }
 }
 
+std::unique_ptr<Source> Planner::FindSource(const std::string& name) {
+    auto result = std::make_unique<Source>();
+    result->form = input_.data.id;
+    // 组件和窗口的名称里不能有“.”。
+    const std::size_t dot = name.find('.');
+    if (dot == std::string::npos) {
+        result->node = &FindComponent(name);
+        return result;
+    }
+    const std::string window = name.substr(0, dot);
+    const std::string component = name.substr(dot + 1);
+    std::string bad;
+    const std::optional<std::string> gbk_window = Utf8ToGbk(window, bad);
+    const std::optional<std::string> gbk_component = Utf8ToGbk(component, bad);
+    if (window.empty() || component.empty() || !gbk_window || !gbk_component) {
+        Refuse({"“", name, "”要写成 组件名，或者 窗口名.组件名"});
+    }
+    if (Fold(*gbk_window) == Fold(plan_.name) || Fold(*gbk_window) == Fold(input_.data.name)) {
+        result->node = &FindComponent(component);
+        return result;
+    }
+    auto found = others_.find(Fold(*gbk_window));
+    if (found == others_.end()) {
+        std::optional<FormData> data = services_.other_form ? services_.other_form(window) : std::nullopt;
+        if (!data) {
+            Refuse({"没有窗口“", window, "”"});
+        }
+        found = others_.emplace(Fold(*gbk_window), std::move(*data)).first;
+    }
+    const FormData& data = found->second;
+    for (std::size_t i = 0; i < data.ids.size(); ++i) {
+        Item item;
+        if (!form_format::Parse(data.records[i], item)) {
+            Refuse({"窗口“", window, "”里有认不出的数据，不能从它复制"});
+        }
+        if (Fold(i ? item.name : data.name) != Fold(*gbk_component)) {
+            continue;
+        }
+        if (item.is_menu()) {
+            Refuse({"“", name, "”是菜单，改菜单要用整个菜单的写法"});
+        }
+        result->other = {data.ids[i], std::move(item), {}, false, false};
+        result->node = &result->other;
+        result->form = data.id;
+        result->window = GbkToUtf8(data.name);
+        return result;
+    }
+    Refuse({"窗口“", window, "”里没有组件“", component, "”"});
+}
+
+void Planner::CheckForeign(const Source& source, const std::string& shown, const Node& target,
+                           const std::vector<std::string>& wanted) {
+    if (!source.foreign()) {
+        return;
+    }
+    const ComponentClass& type = ClassOf(target);
+    const auto copied = [&](const PropertyInfo& info) {
+        return wanted.empty() || std::ranges::any_of(wanted, [&](const std::string& name) {
+                   return &FindProperty(target, name) == &info;
+               });
+    };
+    std::vector<PropertyValue> values;
+    for (const PropertyInfo& info : type.properties) {
+        if ((info.type != kDataSourceName && info.type != kDataProviderName) || !copied(info)) {
+            continue;
+        }
+        if (values.empty()) {
+            values = services_.read({source.form, source.node->id, source.node->item.type, source.node->item.width,
+                                     source.node->item.height, source.node->item.data});
+        }
+        const PropertyValue& value = values[static_cast<std::size_t>(info.index)];
+        if (value.known && !value.bytes.empty() && !FindName(value.bytes)) {
+            Refuse({"“", shown, "”的“", GbkToUtf8(info.name), "”指向", Shown(value.bytes), "，窗口", Shown(plan_.name),
+                    "里没有它，照搬过来会指错。用 set 的 copy_from 加 copy，只写要复制的其他属性"});
+        }
+    }
+}
+
 void Planner::CopyFrom(Node& node, const std::string& source_name, const std::vector<std::string>& wanted) {
-    const Node& source = FindComponent(source_name);
+    const std::unique_ptr<Source> found = FindSource(source_name);
+    const Node& source = *found->node;
     if (source.item.type != node.item.type) {
         Refuse({"“", source_name, "”和它不是同一种组件，不能复制属性"});
     }
     if (&source == &node) {
         Refuse({"不能从它自己复制"});
     }
+    CheckForeign(*found, source_name, node, wanted);
     const ComponentClass& type = ClassOf(node);
-    if (wanted.empty()) {
+    // 换掉子夹，里面的组件属于哪个子夹的记录就没了，它们会跑到别的子夹，或者留在已经没有的子夹里，再也看不见。
+    // 来源里面有没有组件不要紧：支持库创建组件时，会去掉不是自己里面的那些。
+    if (const PropertyInfo* const tabs = OwnTabs(type);
+        tabs && HasChildren(node.item) &&
+        (wanted.empty() || std::ranges::any_of(wanted, [&](const std::string& name) { return &FindProperty(node, name) == tabs; }))) {
+        Refuse({Shown(node.item.name), "里面已经有组件，它们属于哪个子夹由支持库记在“", kTabList,
+                "”里，换掉以后会跑到别的子夹或者看不见。只要外观就用 copy 写出要复制的属性，不带“", kTabList,
+                "”；要改子夹，请让用户在 IDE 里改"});
+    }
+    // 放在支持库自己记子夹归属的选择夹里时，它自己的数据里也记着在哪个子夹，不能换成来源的，所以改成逐项复制。
+    const bool each_property = wanted.empty() && !UnitInPlace(node).container.empty();
+    if (wanted.empty() && !each_property) {
         node.item.data = source.item.data;
         if (type.tabs) {
             SetTabCount(node, TabCount(node));
         }
         return;
     }
-    const std::vector<PropertyValue> values = services_.read(UnitOf(source));
+    UnitData unit = UnitOf(source);
+    unit.form = found->form;
+    const std::vector<PropertyValue> values = services_.read(unit);
     std::vector<PropertyEdit> edits;
+    if (each_property) {
+        std::vector<std::string> names;
+        for (const PropertyInfo& info : type.properties) {
+            const PropertyValue& value = values[static_cast<std::size_t>(info.index)];
+            if (value.known && !(info.state & (UW_ONLY_READ | UW_CANNOT_INIT))) {
+                edits.push_back({info.index, value});
+                names.push_back(GbkToUtf8(info.name));
+            }
+        }
+        if (!edits.empty()) {
+            ChangeData(node, edits, names);
+        }
+        return;
+    }
     for (const std::string& name : wanted) {
         const PropertyInfo& info = FindProperty(node, name);
         if (type.tabs && GbkToUtf8(info.name) == kTabList && !Writable(node, info)) {
@@ -647,8 +819,9 @@ void Planner::Do(const forms::AddComponent& edit) {
     if (nodes_.size() >= kMostItems) {
         Refuse({"窗口里的组件太多了"});
     }
-    const Node* const like = edit.like.empty() ? nullptr : &FindComponent(edit.like);
-    if (like && IsWindow(*like)) {
+    const std::unique_ptr<Source> source = edit.like.empty() ? nullptr : FindSource(edit.like);
+    const Node* const like = source ? source->node : nullptr;
+    if (like && like->item.type == form_format::kWindowType) {
         Refuse({"不能照着窗口自己新建组件"});
     }
     if (edit.type.empty() && !like) {
@@ -675,6 +848,11 @@ void Planner::Do(const forms::AddComponent& edit) {
     CheckNewName(node.item.name, nullptr);
     if (like) {
         const std::string name = node.item.name;
+        if (source->foreign()) {
+            Node empty = node;
+            empty.item.type = type.type;
+            CheckForeign(*source, edit.like, empty, {});
+        }
         node.item = like->item;
         node.item.name = name;
         std::erase_if(node.item.children, [](std::uint32_t child) { return child != 0; });
@@ -732,10 +910,6 @@ void Planner::Do(const forms::DeleteComponent& edit) {
         std::ranges::copy_if(each.item.children, std::back_inserter(doomed), [](std::uint32_t child) { return child != 0; });
     }
     std::erase_if(nodes_, [&](const Node& each) { return std::ranges::find(doomed, each.id) != doomed.end(); });
-    std::erase_if(code_steps_, [&](const FormStep& step) {
-        const auto* const add = std::get_if<AddEventSub>(&step);
-        return add && std::ranges::find(doomed, add->component) != doomed.end();
-    });
 }
 
 void Planner::Do(const forms::MoveComponent& edit) {
@@ -1033,6 +1207,20 @@ void Planner::Do(const forms::SetMenus& edit) {
     }
     std::erase_if(nodes_, is_menu);
     nodes_.insert(nodes_.begin() + place, std::make_move_iterator(menus.begin()), std::make_move_iterator(menus.end()));
+
+    for (std::size_t i = 0; i < edit.menus.size(); ++i) {
+        const forms::Menu& menu = edit.menus[i];
+        // 读出来的原样写回时，已经绑定的什么都不做，不管它现在还点不点得到。
+        if (!menu.selected || bindings_.contains({ids[i], 0})) {
+            continue;
+        }
+        const bool has_child = i + 1 < edit.menus.size() && edit.menus[i + 1].level > menu.level;
+        if (menu.title == "-" || has_child) {
+            Refuse({"菜单第 ", std::to_string(i + 1), " 项“", menu.name, "”：",
+                    has_child ? "有子菜单的项点了只是展开" : "分隔条点不到", "，绑了事件也不会触发，去掉“事件:被选择”"});
+        }
+        Do(forms::BindEvent{menu.name, "被选择"});
+    }
 }
 
 }  // namespace

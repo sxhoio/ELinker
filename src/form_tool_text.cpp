@@ -750,7 +750,7 @@ void ParseRest(Cursor& cursor, const std::string& component, forms::Properties& 
     }
 }
 
-std::vector<forms::Menu> Menus(std::vector<Line> lines, std::vector<std::string>* events) {
+std::vector<forms::Menu> Menus(std::vector<Line> lines) {
     std::erase_if(lines, [](const Line& line) { return line.text.starts_with("可绑定:"); });
     std::vector<forms::Menu> menus;
     for (const Line& line : lines) {
@@ -769,10 +769,10 @@ std::vector<forms::Menu> Menus(std::vector<Line> lines, std::vector<std::string>
         menu.title = cursor.Quoted();
         while (cursor.Spaces(), !cursor.rest.empty()) {
             if (cursor.rest.starts_with("事件:")) {
-                cursor.Word();
-                if (events) {
-                    events->push_back(menu.name);
+                if (cursor.Word() != "事件:被选择") {
+                    Fail(line.number, "菜单只有“被选择”事件，写成 事件:被选择");
                 }
+                menu.selected = true;
                 continue;
             }
             const std::string key = cursor.Word("= ");
@@ -816,7 +816,7 @@ std::vector<forms::Menu> ParseMenu(std::string_view text) {
     if (!lines.empty() && lines.front().text == "菜单") {
         lines.erase(lines.begin());
     }
-    return Menus(std::move(lines), nullptr);
+    return Menus(std::move(lines));
 }
 
 Parsed Parse(std::string_view text, const std::string& form) {
@@ -846,11 +846,7 @@ Parsed Parse(std::string_view text, const std::string& form) {
             while (i + 1 < lines.size() && lines[i + 1].indent > line.indent) {
                 menu_lines.push_back(lines[++i]);
             }
-            std::vector<std::string> selected;
-            push(forms::SetMenus{Menus(std::move(menu_lines), &selected)}, line.number);
-            for (std::string& name : selected) {
-                binds.emplace_back(forms::BindEvent{std::move(name), "被选择"}, line.number);
-            }
+            push(forms::SetMenus{Menus(std::move(menu_lines))}, line.number);
             continue;
         }
         while (!open.empty() && open.back().indent >= line.indent) {

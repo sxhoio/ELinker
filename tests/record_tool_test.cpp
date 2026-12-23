@@ -3,6 +3,8 @@
 
 #include "arguments.h"
 #include "check.h"
+#include "ide/gbk.h"
+#include "ide/record_format.h"
 #include "record_tool.h"
 
 using nlohmann::json;
@@ -110,6 +112,57 @@ void TestTools() {
     }
 }
 
+// value 是 GBK。
+project::Record Stored(const char* name, Type type, const std::string& value, std::uint16_t flags = 0) {
+    record_format::Record record;
+    record.flags = flags;
+    std::string bad;
+    record.name = *Utf8ToGbk(name, bad);
+    CHECK(record_format::SetValue(type, value, record).empty());
+    return {0, record_format::Join(record)};
+}
+
+void TestTextLengths() {
+    std::string bad;
+    const auto gbk = [&](const char* text) { return *Utf8ToGbk(text, bad); };
+    const std::vector<project::Record> records = {
+        Stored("英文", Type::kLongText, "ab\r\ncd\r\n"),                 // 6 个字，IDE 写 8
+        Stored("", Type::kEmpty, ""),                                    // 没有名称的行不在页里
+        Stored("中文", Type::kLongText, gbk("甲乙\r\n丙")),                 // 4 个字，IDE 写 8
+        Stored("模块的", Type::kLongText, "xxxxxxxxx", record_format::kHidden),
+        Stored("像标记", Type::kText, gbk("<文本长度: 5>")),
+        Stored("同名", Type::kLongText, gbk("一二")),
+        Stored("空的", Type::kLongText, ""),
+        Stored("同名", Type::kLongText, gbk("a中\r\n")),
+        Stored("对不上", Type::kLongText, gbk("甲")),
+    };
+    std::string page =
+        ".版本 2\n\n"
+        ".常量 英文, \"<文本长度: 8>\", 公开, 备注里有\"<文本长度: 8>\"\n"
+        ".常量 中文, \"<文本长度: 8>\"\n"
+        ".常量 像标记, \"“<文本长度: 5>”\"\n"
+        ".常量 同名, \"<文本长度: 4>\"\n"
+        ".常量 空的, \"<文本长度: 0>\"\n"
+        ".常量 同名, \"<文本长度: 5>\"\n"
+        ".常量 对不上, \"<文本长度: 2>\"\n"
+        ".常量 对不上, \"<文本长度: 2>\"\n"
+        ".常量 不认识的, \"<文本长度: 2>\"\n";
+    const auto lines = record_format::ShowTextLengths(page, records);
+    std::printf("%s\n", page.c_str());
+    CHECK(page ==
+          ".版本 2\n\n"
+          ".常量 英文, \"<文本长度: 6>\", 公开, 备注里有\"<文本长度: 8>\"\n"
+          ".常量 中文, \"<文本长度: 4>\"\n"
+          ".常量 像标记, \"“<文本长度: 5>”\"\n"
+          ".常量 同名, \"<文本长度: 2>\"\n"
+          ".常量 空的, \"<文本长度: 0>\"\n"
+          ".常量 同名, \"<文本长度: 3>\"\n"
+          ".常量 对不上, \"<文本长度: 2>\"\n"
+          ".常量 对不上, \"<文本长度: 2>\"\n"
+          ".常量 不认识的, \"<文本长度: 2>\"\n");
+    CHECK((lines == std::map<int, std::size_t>{{3, 0}, {4, 2}, {6, 5}, {7, 6}, {8, 7}}));
+}
+
 }  // namespace
 
 int main() {
@@ -118,6 +171,7 @@ int main() {
     TestConstantJson();
     TestEdits();
     TestResults();
+    TestTextLengths();
     TestTools();
     return Failures();
 }

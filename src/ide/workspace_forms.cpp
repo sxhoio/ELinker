@@ -221,7 +221,15 @@ project::FormServices Workspace::FormServicesOf() {
             },
             [this](const project::UnitData& unit) { return main_thread_.Call([&] { return project::ReadProperties(unit); }); },
             [this](const project::UnitData& unit) { return main_thread_.Call([&] { return project::CountTabs(unit); }); },
-            LoadFile, [this](const std::string& name) { return main_thread_.Call([&] { return project::IsValidName(name); }); }};
+            LoadFile, [this](const std::string& name) { return main_thread_.Call([&] { return project::IsValidName(name); }); },
+            [this](const std::string& name) -> std::optional<FormData> {
+                try {
+                    const Target source = FindForm(name);
+                    return main_thread_.Call([&] { return project::ReadForm(source.id); });
+                } catch (const Problem& problem) {
+                    throw project::PlanProblem(problem.what());
+                }
+            }};
 }
 
 // ---------------------------------------------------------------- 接口

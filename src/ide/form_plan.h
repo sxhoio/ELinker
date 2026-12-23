@@ -4,6 +4,7 @@
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -79,6 +80,8 @@ struct FormServices {
     std::function<int(const UnitData&)> count_tabs;            // 选择夹有几个子夹
     std::function<std::string(const std::string& path)> load;  // 读一个文件。失败时抛异常
     std::function<bool(const std::string& name)> valid_name;   // IDE 接不接受这个名称，GBK
+    // like、copy_from 里写的别的窗口，UTF-8。没有这个窗口时抛 PlanProblem 或返回空。
+    std::function<std::optional<FormData>(const std::string& name)> other_form;
 };
 
 // 参数不对或做不到。what() 是给 AI 看的中文（UTF-8），已经说明是第几项。

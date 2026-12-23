@@ -48,6 +48,7 @@ constexpr std::size_t kSavedUndoPosition = 0x35C;
 
 constexpr std::uintptr_t kParsing = 0x682660;          // 1 = IDE 正在解析文本
 constexpr std::uintptr_t kQuiet = 0x676194;            // 1 = IDE 正在安静地检查语句：不提示错误，有几个相符时也不弹框，取第一个
+constexpr std::uintptr_t kExporting = 0x67534C;         // 1 = IDE 正在导出工程，这时写出的程序集少一个字段
 constexpr std::uintptr_t kUndoTransaction = 0x67625C;  // -1 = 没有打开的事务
 constexpr std::uintptr_t kUndoPosition = 0x676260;
 

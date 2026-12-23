@@ -65,7 +65,8 @@ namespace forms {
 //   日期时间       文本“2026-12-23 01:02:03”
 //   图片、图标、声音、鼠标指针   文本，写文件的完整路径，原样放进去；空文本表示去掉。鼠标指针也可以写系统指针的编号
 //   列表项目、子夹  文本的列表。只支持核心库的
-//   其他自定义数据  不能直接写，抛 Problem。可以用 copy_from 从同类组件原样复制（选择夹的“子夹管理”除外）
+//   其他自定义数据  不能直接写，抛 Problem。可以用 copy_from 从同类组件原样复制。例外是第三方选择夹的“子夹管理”：
+//                  IDE 自己分子夹的（高级选择夹）不能单独复制，只能整个复制；支持库自己分的（选择夹EX）里面已经有组件时不能换掉
 // 扩展界面的“窗口EX”只能改属性，不能新增、删除和移动。
 using Value = std::variant<bool, double, std::string, std::vector<std::string>>;
 using Properties = std::vector<std::pair<std::string, Value>>;
@@ -80,7 +81,7 @@ struct Rect {
 struct SetProperties {
     std::string component;
     Properties properties;           // 只写要改的，没写的保持不变
-    std::string copy_from;           // 不为空时，先从这个同类组件复制 copy 里的属性，再设 properties
+    std::string copy_from;           // 不为空时，先从这个同类组件复制 copy 里的属性，再设 properties。“窗口名.组件名”是别的窗口的
     std::vector<std::string> copy;   // 只能是支持库的属性。空表示全部支持库的属性（外观完全一样，文字也会一样）
 };
 
@@ -91,7 +92,7 @@ struct AddComponent {
     std::string parent;              // 空表示直接放在窗口上
     int tab = 0;                     // 父组件是选择夹时放在第几个子夹，从 1 数起，0 表示第 1 个
     Properties properties;
-    std::string like;                // 不为空时，先复制这个同类组件的全部属性，位置和名称除外。type 可以留空
+    std::string like;                // 不为空时，先复制这个同类组件的全部属性，位置和名称除外。type 可以留空。写法同 copy_from
 };
 
 // 连同里面的子组件一起删除。它们的事件子程序保留，名称放在 Written::kept_subs 里。
@@ -139,6 +140,7 @@ struct Menu {
     bool enabled = true;
     bool checked = false;
     std::string old_name;            // 改名时填原来的名称，这样编号不变，代码里的引用也一起改。空表示和 name 相同
+    bool selected = false;           // 绑定“被选择”事件，已经绑定时不做任何事。false 不解除绑定
 };
 
 // 用 menus 换掉整个窗口菜单，按显示的先后；空表示去掉菜单。名称（或 old_name）和现在的相同的菜单保留原来的编号。

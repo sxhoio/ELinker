@@ -1,8 +1,13 @@
 #include "ide/form_units.h"
 
+#include <detours.h>
+
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <set>
+
+#include "module.h"
 
 namespace project::units {
 
@@ -62,7 +67,37 @@ PropertyValue Convert(short type, const UNIT_PROPERTY_VALUE& raw) {
     return value;
 }
 
+HWND WindowOf(HUNIT unit) {
+    return access::Field<HWND>(reinterpret_cast<const void*>(unit), kWindowHandle);
+}
+
+// ---------------------------------------------------------------- 让 IDE 认得临时组件
+
+std::set<HWND> g_hosted;  // 现在的全部临时组件。组件只在主线程创建，问的也是主线程
+
+using IsComponent = BOOL(__thiscall*)(void* host, HWND window);
+IsComponent is_component = reinterpret_cast<IsComponent>(0x475C60);  // NAS_IS_EWIN 的实现，在全部窗口的记录里找活动组件
+
+BOOL __fastcall OnIsComponent(void* host, void*, HWND window) {
+    return g_hosted.contains(window) || is_component(host, window);
+}
+
 }  // namespace
+
+bool RecognizeHosted() {
+    static bool ready = false;
+    constexpr std::string_view kCode("\x51\x53\x55\x8B\x6C\x24\x10\x56\x85\xED\x57\x8B\xF1\x0F\x84", 15);
+    if (!ready && std::memcmp(reinterpret_cast<const void*>(is_component), kCode.data(), kCode.size()) == 0) {
+        DetourTransactionBegin();
+        DetourUpdateThread(GetCurrentThread());
+        DetourAttach(reinterpret_cast<void**>(&is_component), reinterpret_cast<void*>(OnIsComponent));
+        ready = DetourTransactionCommit() == NO_ERROR;
+        if (ready) {
+            KeepLoaded();
+        }
+    }
+    return ready;
+}
 
 bool IsText(short type) {
     return type == UD_TEXT || type == UD_PICK_TEXT || type == UD_EDIT_PICK_TEXT || type == UD_FILE_NAME ||
@@ -117,6 +152,7 @@ bool CoversWindow(std::uint32_t type) {
 
 Host::~Host() {
     for (; !made_.empty(); made_.pop_back()) {
+        g_hosted.erase(made_.back());
         DestroyWindow(made_.back());
     }
     if (IsWindow(window_)) {  // 最后一个扩展界面的组件销毁时，会顺便销毁父窗口
@@ -139,12 +175,23 @@ HUNIT Host::Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::u
     const HUNIT unit = create(bytes, static_cast<INT>(data.size()), 0, window_, next_id_, nullptr, 0, 0, width, height, form, id,
                               window_, TRUE);
     if (unit) {
-        made_.push_back(access::Field<HWND>(reinterpret_cast<const void*>(unit), kWindowHandle));
+        made_.push_back(WindowOf(unit));
+        g_hosted.insert(made_.back());
     }
     return unit;
 }
 
+void Host::Nest(HUNIT unit, HUNIT container) {
+    SetParent(WindowOf(unit), WindowOf(container));
+}
+
+void Host::Settle(HUNIT unit) {
+    SendMessageA(WindowOf(unit), 0x806F, 0, 0);  // IDE 创建组件以后都发这两个
+    SendMessageA(WindowOf(unit), 0x8076, 0, 0);
+}
+
 bool Host::DestroysWindow() {
+    g_hosted.erase(made_.back());
     DestroyWindow(made_.back());
     made_.pop_back();
     return !IsWindow(window_);

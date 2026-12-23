@@ -48,5 +48,8 @@ private:
     const HWND work_bar_;
     int ide_page_ = 0;        // IDE 自己的页面里，最近显示的是第几个
     bool disguised_ = false;  // 正在告诉别人“选中的是 ide_page_”，见 WorkBarProc
+    bool retitling_ = false;  // 正在重选自己的页签让 eide 更新标题，见 WorkBarProc
+    bool creating_page_ = false;    // 正在创建设置页，这时页签控件要报横排字体
+    HFONT upright_font_ = nullptr;  // 页签控件的字体是竖排时，给设置页用的横排副本
     std::unique_ptr<SettingsPage> page_;  // 第一次打开时才创建
 };

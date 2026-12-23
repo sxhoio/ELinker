@@ -23,7 +23,6 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$IdeHashPrefix = '368CBBD3'
 $LibraryName = 'ELinker'
 $LibraryGroup = 4                                   # 启用的支持库名称在这一组
 $TestLock = $env:ELINKER_TEST_LOCK
@@ -237,7 +236,8 @@ function Invoke-Main {
     $source = $null
     if (-not $Uninstall) {
         if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "找不到 $exe" }
-        if (-not (Get-Sha256 $exe).StartsWith($IdeHashPrefix)) { throw "$exe 不是受支持的易语言 5.95 版本（哈希不符）。" }
+        # 不看 e.exe 的哈希：能不能用由 ELinker 在易语言里核对
+        if (-not (Test-Path -LiteralPath (Join-Path $lib 'krnln.fne') -PathType Leaf)) { throw "$ide 不是易语言目录：lib 里没有核心支持库 krnln.fne。" }
         $source = if ($File) { Get-FullPath $File } else { Join-Path $ProjectDir 'build\release\ELinker.fne' }
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "找不到要安装的文件：$source" }
         if ($source -ieq $target) { throw '要安装的文件就是已安装的那个，请用 -File 指定编译出的文件。' }

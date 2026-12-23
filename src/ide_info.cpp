@@ -10,8 +10,6 @@
 
 namespace {
 
-constexpr char kSupportedIde[] = "368cbbd323d2c5bc00f0c072b116333f75339fc0742e238d3e5e6ff17abe1409";
-
 std::string Sha256(const std::wstring& path) {
     const std::string data = ReadFileBytes(path, SIZE_MAX);
     if (data.empty()) {
@@ -31,10 +29,6 @@ std::wstring IdePath() {
 const std::string& IdeSha256() {
     static const std::string hash = Sha256(IdePath());
     return hash;
-}
-
-bool IdeSupported() {
-    return IdeSha256() == kSupportedIde;
 }
 
 std::optional<std::wstring> ProjectPath(const std::wstring& window_title) {

@@ -23,7 +23,7 @@ json OrNull(const std::string& text) {
 }
 
 void RequireSupportedIde() {
-    static const std::string problem = project::Enable();
+    const std::string& problem = project::Enable();
     if (!problem.empty()) {
         throw ToolError("ELinker 不能读写或编译这个 IDE 里的工程：" + Sentence(problem));
     }

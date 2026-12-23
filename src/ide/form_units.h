@@ -32,6 +32,10 @@ bool OwnsParent(std::uint32_t type);
 // 扩展界面的“窗口EX”：设计器里它铺满整个窗口，不管记录里的位置和大小。
 bool CoversWindow(std::uint32_t type);
 
+// 支持库会问 IDE 某个窗口是不是易语言的组件（NAS_IS_EWIN），IDE 只认工程记录里的活动组件。选择夹EX 给出数据时逐个问里面的
+// 组件，不是的就不写进子夹归属。所以把临时组件摆成上下级之前要调用它，让 IDE 也认它们。做不到时返回 false。
+bool RecognizeHosted();
+
 // 用来临时创建组件的看不见的窗口，第一次用到时才建。组件都是它的子窗口。
 //
 // 销毁时要按创建的相反顺序逐个销毁组件，最后才是父窗口。直接销毁父窗口，或者按创建的顺序销毁，扩展界面支持库
@@ -46,12 +50,16 @@ public:
     // data 为空时得到默认的组件。失败返回 0。
     HUNIT Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::uint32_t form, std::uint32_t id, int width,
                  int height);
+    // 照设计器打开窗口时的做法，把 Create 创建的组件摆成上下级：先都创建好，再 Nest，最后按创建的先后各 Settle 一次。
+    // 支持库这时才认上下级，例如选择夹EX 找出里面的组件各属于哪个子夹，之后两边给出的数据里都有。
+    static void Nest(HUNIT unit, HUNIT container);
+    static void Settle(HUNIT unit);
     // 销毁最后创建的那个，返回这个窗口是不是也没了。
     bool DestroysWindow();
 
 private:
     HWND window_ = nullptr;
-    std::vector<HWND> made_;
+    std::vector<HWND> made_;  // 创建的先后
     UINT next_id_ = 1000;
 };
 

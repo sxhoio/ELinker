@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "ide/code_text.h"
+#include "ide/gbk.h"
 #include "text.h"
 
 namespace record_format {
@@ -285,6 +287,78 @@ std::string SetValue(Type type, const std::string& value, Record& constant) {
     constant.flags = flags;
     constant.body = std::move(body);
     return {};
+}
+
+std::map<int, std::size_t> ShowTextLengths(std::string& page, const std::vector<project::Record>& constants) {
+    constexpr std::string_view kHead = ".常量 ";
+    constexpr std::string_view kMark = ", \"<文本长度: ";
+    const auto name_of = [&](std::string_view line) { return line.substr(0, line.find(',')).substr(kHead.size()); };
+
+    struct Same {
+        std::vector<std::size_t> records;  // 叫这个名称的记录，按表里的先后
+        std::size_t lines = 0;             // 页里叫这个名称的行数
+        std::size_t next = 0;
+    };
+    std::map<std::string, Same, std::less<>> names;
+    Record record;
+    for (std::size_t i = 0; i < constants.size(); ++i) {
+        // 模块带来的和没有名称的，页里没有它们的行。
+        if (Split(project::PageType::kConstant, constants[i].content, record) && !(record.flags & kHidden) &&
+            !record.name.empty()) {
+            names[GbkToUtf8(record.name)].records.push_back(i);
+        }
+    }
+    const std::vector<std::string_view> lines = code_text::Lines(page);
+    for (const std::string_view line : lines) {
+        if (line.starts_with(kHead)) {
+            if (const auto found = names.find(name_of(line)); found != names.end()) {
+                ++found->second.lines;
+            }
+        }
+    }
+    std::map<int, std::size_t> shown;
+    std::string result;
+    std::size_t copied = 0;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const std::string_view line = lines[i];
+        if (!line.starts_with(kHead)) {
+            continue;
+        }
+        const std::string_view name = name_of(line);
+        const auto found = names.find(name);
+        if (found == names.end() || found->second.lines != found->second.records.size()) {
+            continue;
+        }
+        const std::size_t index = found->second.records[found->second.next++];
+        Split(project::PageType::kConstant, constants[index].content, record);
+        // 普通文本的值恰好是这几个字时，页里写的是“"“<文本长度: 5>”"”；无效的值靠类型区分。
+        const std::string_view rest = line.substr(kHead.size() + name.size());
+        if (TypeOf(record) != Type::kLongText || !rest.starts_with(kMark)) {
+            continue;
+        }
+        const std::size_t begin = static_cast<std::size_t>(rest.data() - page.data()) + kMark.size();
+        const std::size_t end = page.find_first_not_of("0123456789", begin);
+        if (end == begin || end == std::string::npos || page[end] != '>') {
+            continue;
+        }
+        // 直接在 GBK 上数，长文本很大时省掉一次转码。0x81 到 0xFE 开头的占两个字节。
+        const std::string value = ValueOf(record);
+        std::size_t characters = 0;
+        for (std::size_t k = 0; k < value.size(); ++k, ++characters) {
+            const auto byte = static_cast<unsigned char>(value[k]);
+            const unsigned char next = k + 1 < value.size() ? static_cast<unsigned char>(value[k + 1]) : 0;
+            if ((byte >= 0x81 && byte <= 0xFE && next >= 0x40) || (byte == '\r' && next == '\n')) {
+                ++k;
+            }
+        }
+        result.append(page, copied, begin - copied).append(std::to_string(characters));
+        copied = end;
+        shown.emplace(static_cast<int>(i) + 1, index);
+    }
+    if (copied) {
+        page = result.append(page, copied);
+    }
+    return shown;
 }
 
 std::string_view FileOf(const Record& resource) {

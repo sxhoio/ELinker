@@ -52,6 +52,10 @@ inline const auto SerializeProject = reinterpret_cast<void*(__thiscall*)(const v
 // 把工程存成文件，和用户存盘时相同，有密码就加密。path 是系统代码页的路径，view 为 1 时连打开着哪些页也存进去。
 // 返回 1 表示成功，这时工程的路径也变成了 path；失败时往错误列表里加一条。
 inline const auto SaveProject = reinterpret_cast<int(__thiscall*)(void* project, const char* path, int view)>(0x458020);
+// 执行一条不针对编辑器的命令，菜单和官方的 NES_RUN_FUNC 都走它。命令的编号和官方功能号相同，flags 照菜单传 0xF。
+// 返回 1 只表示归它管，不表示做成了。
+inline const auto RunHostCommand =
+    reinterpret_cast<int(__thiscall*)(void* host, int command, int flags, void*, void*)>(0x46A390);
 // 清空错误列表。
 inline const auto ClearErrors = reinterpret_cast<void(__thiscall*)(void* errors)>(0x486BF0);
 
@@ -164,7 +168,7 @@ inline const auto CommitUndo = reinterpret_cast<void(__thiscall*)(void* undo, Bu
 // 撤销（undo 为 1）或重做一步。quiet 为 1 时只还原数据，不恢复光标，也不打开或切换页。
 inline const auto StepUndo = reinterpret_cast<void(__thiscall*)(void* host, int undo, int quiet)>(0x4AE040);
 
-// 逐个核对上面入口的机器码。全部一致返回空，否则说明第一处不符（UTF-8）。
+// 逐个核对上面的入口，以及源码其他地方写死的主程序地址。全部一致返回空，否则说明第一处不符（UTF-8）。
 std::string Mismatch();
 
 }  // namespace entries

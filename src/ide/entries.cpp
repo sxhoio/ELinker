@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <string_view>
 
+#include "ide/guard.h"
+
 namespace entries {
 namespace {
 
@@ -12,12 +14,23 @@ struct Entry {
     const char* name;
     const void* address;
     std::string_view signature;  // 空格分隔的十六进制字节，?? 不比较
+    // 开头可以是别的插件挂钩写的跳转：我们也只是挂钩，或者调用时经过它的钩子也没有影响。
+    // 只跳过跳转占的 5 个字节，所以原来的开头必须正好在第 5 个字节处断开指令。
+    bool may_be_hooked = false;
 };
 
 template <class Function>
 const void* Address(Function function) {
     return reinterpret_cast<const void*>(function);
 }
+
+const void* At(std::uintptr_t address) {
+    return reinterpret_cast<const void*>(address);
+}
+
+// 能不能用只看这张表，不看主程序文件的哈希：加密狗版、学习版的文件各不相同，我们用到的地方一样就能用。
+// 所以源码里新写一个主程序的地址，必须同时加到这里。只取和我们有关的字节；绝对地址和跳转距离一般不比较，
+// 除非要靠它确认数据的位置，或者区分开头相同的两个函数。
 
 const Entry kEntries[] = {
     {"取行数", Address(GetRowCount), "83 EC 10 51 8D 4C 24 04 E8 ?? ?? ?? ?? 8D 4C 24 00"},
@@ -27,9 +40,12 @@ const Entry kEntries[] = {
     {"释放缓冲区", Address(FreeBuffer), "56 8B F1 8B 46 08 50 E8 ?? ?? ?? ?? 33 C0 89 46 08"},
     {"内存导出", Address(SerializeProject),
      "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 78 56"},
+    {"宿主命令", Address(RunHostCommand), "55 8B EC 8B 81 A4 08 00 00 53 85 C0 74 0A B8 01 00 00 00"},
     {"存成文件", Address(SaveProject),
-     "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC A8 00 00 00 53 56 8B D9"},
-    {"清空错误列表", Address(ClearErrors), "56 6A FF 8B F1 6A 00 E8 ?? ?? ?? ?? 8D 4E 14 E8 ?? ?? ?? ?? 5E C3"},
+     "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC A8 00 00 00 53 56 8B D9",
+     true},  // AutoLinker 挂在这里，它的钩子记下参数后转调原函数
+    {"清空错误列表", Address(ClearErrors), "56 6A FF 8B F1 6A 00 E8 ?? ?? ?? ?? 8D 4E 14 E8 ?? ?? ?? ?? 5E C3",
+     true},  // AutoLinker 也挂在这里，它的钩子先调原函数，编译时再记下错误
     {"追加缓冲区", Address(AppendBuffer), "56 57 8B 7C 24 10 85 FF 7E 3D 8B 71 10 8D 04 3E 50 E8 ?? ?? ?? ?? 85 C0"},
     {"构造文本包", Address(InitPackage),
      "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 51 89 4D F0 8B 4D F0 E8 ?? ?? ?? ?? "
@@ -42,7 +58,7 @@ const Entry kEntries[] = {
     {"追加记录", Address(AppendRecords), "83 EC 08 53 55 8B 6C 24 1C 56 85 ED 8B D9 0F 84 ?? ?? ?? ?? 8B 74 24 18"},
     {"析构子程序", Address(DestroySub),
      "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 51 89 4D F0 C7 45 FC 09 00 00 00"},
-    {"释放对象", Address(Delete), "FF 74 24 04 E8 ?? ?? ?? ?? 59 C3"},
+    {"释放对象", Address(Delete), "FF 74 24 04 E8 EC 06 F7 FF 59 C3"},
     {"移出数组", Address(RemoveFromArray), "8B 54 24 04 56 8B F1 57 8B 7C 24 10 8B 46 08 2B C2 2B C7 74 1A 8B 4E 04"},
     {"选择行", Address(SelectRows),
      "83 EC 0C 8B 44 24 10 53 56 57 8B F9 50 89 7C 24 10 E8 ?? ?? ?? ?? 8B 4C 24 20"},
@@ -60,10 +76,14 @@ const Entry kEntries[] = {
      "50 6C"},
     {"设置页标题", Address(SetPageTitle),
      "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 51 A1 ?? ?? ?? ?? 56 89 44 24 04 8B 74 24 18"},
-    {"插入空数据类型", Address(InsertDataType), "51 56 6A 00 6A 00 8D 44 24 0C 6A 00 8B F1 50 6A 00 8B 4E 74 6A 00 6A 00"},
-    {"插入空 DLL 命令", Address(InsertDllCommand), "51 56 6A 00 6A 00 8D 44 24 0C 6A 00 8B F1 50 6A 00 8B 4E 74 6A 00 6A 00"},
+    {"插入空数据类型", Address(InsertDataType),
+     "51 56 6A 00 6A 00 8D 44 24 0C 6A 00 8B F1 50 6A 00 8B 4E 74 6A 00 6A 00 6A 00 51 8B CE C7 44 24 28 FF "
+     "FF FF FF E8 86 7D FF FF"},
+    {"插入空 DLL 命令", Address(InsertDllCommand),
+     "51 56 6A 00 6A 00 8D 44 24 0C 6A 00 8B F1 50 6A 00 8B 4E 74 6A 00 6A 00 6A 00 51 8B CE C7 44 24 28 FF "
+     "FF FF FF E8 A6 7C FF FF"},
     {"屏蔽语句", Address(MaskStatements),
-     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 44"},
+     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 44 57"},
     {"检查语句", Address(CheckStatement),
      "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 83 EC 14 8D 44 24 04 8D 54 24 0C 53 55 56 8B 5C "
      "24 30"},
@@ -71,7 +91,8 @@ const Entry kEntries[] = {
      "56 8B 74 24 08 8A 06 50 E8 ?? ?? ?? ?? 83 C4 04 85 C0 75 07 B8 01 00 00 00 5E C3 57 8D 7E 01"},
     {"替换语句", Address(ReplaceStatement),
      "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC BC 03 00 00 8B 8C 24 D8 03 00 00 53"},
-    {"重建索引", Address(RebuildIndexes), "6A FF 68 58 11 5F 00 64 A1 00 00 00 00 50 64 89"},
+    {"重建索引", Address(RebuildIndexes),
+     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 24 53 55 8B E9"},
     {"构造字符串", Address(InitString), "A1 ?? ?? ?? ?? 53 8B 5C 24 08 56 8B F1 57 85 DB 89 06"},
     {"复制字符串", Address(CopyString), "56 8B F1 8B 4C 24 08 8B 01 83 78 F4 00 7C 0E 89 06"},
     {"析构字符串", Address(FreeString), "56 8B F1 8B 06 8D 48 F4 3B 0D ?? ?? ?? ?? 74 18 83 C0 F4"},
@@ -105,10 +126,129 @@ const Entry kEntries[] = {
      "53 55 56 8B F1 57 8B 46 04 83 F8 FF 0F 84 ?? ?? ?? ?? 3B 46 30 75 0E 8B CE"},
     {"撤销一步", Address(StepUndo),
      "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 81 EC E0 00 00 00 53 55 56 8B B4 24 FC"},
+    // 以下的地址写在用到它们的文件里。
+    {"字符串赋文字", At(0x5BC5AA),
+     "56 57 8B 7C 24 0C 8B F1 85 FF 75 04 33 C0 EB 07 57 FF 15 ?? ?? ?? ?? 57 50 8B CE E8 ?? ?? ?? ?? 8B C6 "
+     "5F 5E C2 04 00"},
+    {"输出一行", At(0x473EC0),
+     "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 08 53 56 57 8B F9 B8 01 00 "
+     "00 00 39 87 04 0A 00 00", true},
+    {"跳到代码行", At(0x4D0FE0), "51 8B 44 24 08 56 8B F1 33 C9 85 C0 89 4C 24 04", true},
+    {"改组件文字", At(0x510E10),
+     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 51 8B 0D 5C 62 67 00"},
+    {"改组件位置", At(0x511520),
+     "A1 5C 62 67 00 53 55 56 83 F8 FF 57 0F 84 ?? ?? ?? ?? 8B 44 24 18 85 C0 0F 84 ?? ?? ?? ?? 8B 5C 24 1C"},
+    {"改组件状态", At(0x511280),
+     "A1 5C 62 67 00 53 55 56 83 F8 FF 57 0F 84 ?? ?? ?? ?? 8B 44 24 18 85 C0 0F 84 ?? ?? ?? ?? 8B 6C 24 1C"},
+    {"改组件停留顺序", At(0x511410), "A1 5C 62 67 00 53 55 56 83 F8 FF 57 0F 84 ?? ?? ?? ?? 8B 6C 24 18"},
+    {"改组件鼠标指针", At(0x5110F0), "A1 5C 62 67 00 83 EC 08 83 F8 FF 53 55 56 57 0F 84 ?? ?? ?? ??"},
+    {"导出一条记录", At(0x4E7060),
+     "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 8B 44 24 14 64 89 25 00 00 00 00 83 EC 20 C7 40 10 00 00 00 "
+     "00"},
+    {"导出多条记录", At(0x4E6F80),
+     "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 83 EC 20 53 8B 5C 24 38"},
+    {"删除一条记录", At(0x4E6D40), "56 57 8B 7C 24 0C 6A 00 6A 00 8B F1 57 E8 ?? ?? ?? ?? 85 C0"},
+    {"删除多条记录", At(0x4E6D80), "83 EC 14 53 8B 5C 24 1C 55 56 8B 71 04 57 3B DE"},
+    {"插入多条记录", At(0x4E7220), "83 EC 08 53 55 56 57 8B 7C 24 28 8B E9 85 FF 0F 84 ?? ?? ?? ??"},
+    {"删除记录里的字节", At(0x4E6EE0), "56 8B F1 8B 46 18 85 C0 75 04 33 C9 EB 03 8B 4E 10 8B 46 04 85 C0 74 26"},
+    {"插入记录里的字节", At(0x4E6F30), "56 8B F1 8B 46 18 85 C0 75 04 33 C9 EB 03 8B 4E 10 8B 46 04 85 C0 74 2B"},
+    {"重建设计器", At(0x515E50),
+     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC 90 00 00 00 53"},
+    {"同步组件位置", At(0x5193E0), "83 EC 28 53 55 56 33 ED 57 8B D9 89 6C 24 10 E8 ?? ?? ?? ??"},
+    {"重建菜单", At(0x51D690), "51 56 8B F1 8D 44 24 04 8B 4E 4C 50 83 C1 14 E8 ?? ?? ?? ??"},
+    {"调整组件次序", At(0x51D6E0), "57 8B F9 8B 4C 24 08 8D 44 24 08 50 51 8B CF E8 ?? ?? ?? ??"},
+    {"取菜单高度", At(0x51D630), "8B 89 90 00 00 00 6A 00 6A 00 68 85 83 00 00 8B 41 1C"},
+    {"能不能有窗口", At(0x467110), "6A 00 E8 A9 FF FF FF C3"},
+    {"查工程类型", At(0x4670C0), "53 56 57 8B D9 E8 ?? ?? ?? ?? 8B F0 85 F6 74 34 8B 7C 24 10"},
+    {"插入窗口", At(0x50EA70),
+     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 28 53 55 56 57 8B E9"},
+    {"新建事件子程序", At(0x5107E0),
+     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 3C A1 ?? ?? ?? ?? 53 55 56 57"},
+    {"关闭页", At(0x409950),
+     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 18 53 55 8B E9 56 57"},
+    {"记下将要删除的记录", At(0x50E210),
+     "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 A1 5C 62 67 00 64 89 25 00 00 00 00 83 EC 14 83 F8 FF 0F 84 "
+     "?? ?? ?? ?? 53 56 57 8D 4C 24 0C E8 ?? ?? ?? ?? 8B 44 24 34"},
+    {"记下将要插入的记录", At(0x50F370),
+     "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 A1 5C 62 67 00 64 89 25 00 00 00 00 83 EC 14 83 F8 FF 56 0F "
+     "84 ?? ?? ?? ?? 8B 74 24 38 85 F6 0F 8E ?? ?? ?? ?? 57 8D 4C 24 08 E8 03 25 F8 FF"},
+    {"删除窗口", At(0x4E9E60), "51 53 8B 5C 24 0C 57 8D 44 24 10 6A 00 50 8B F9"},
+    {"放弃撤销事务", At(0x50BF00), "56 8B F1 8B 46 04 C7 46 34 00 00 00 00 83 F8 FF"},
+    {"刷新页标题", At(0x46DA10), "51 56 8B F1 8B 8E 50 09 00 00 8B 01 FF 50 54 85 C0"},
+    {"撤销记录改动", At(0x50C190),
+     "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 83 EC 14 53 8B 5C 24 30"},
+    {"重做记录改动", At(0x50C2C0), "51 8B 54 24 10 55 33 ED 56 3B D5 89 4C 24 08 74 03"},
+    {"匹配事件", At(0x4EF050), "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 1C 53 55 8B E9"},
+    {"是不是组件", At(0x475C60), "51 53 55 8B 6C 24 10 56 85 ED 57 8B F1 0F 84 ?? ?? ?? ?? 55"},
+    {"并入文本包", At(0x4AA570), "83 EC 20 53 55 8B 6C 24 30 56 57 8B 7C 24 34 6A 00"},
+    {"设置撤销视图", At(0x50BE10), "8B 41 30 83 C1 20 85 C0 75 04 33 C0 EB 03 8B 41 08"},
+    {"记下将要删除的程序集", At(0x50EFB0),
+     "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 78 A1 5C 62 67 00"},
+    {"删除程序集", At(0x4E9220), "56 57 8B 7C 24 0C 8D 44 24 0C 6A 00 50 8B F1 57"},
+    {"替换字节", At(0x50C440), "A1 5C 62 67 00 83 EC 18 83 F8 FF 53 8B 5C 24 20"},
+    {"取代码单元长度", At(0x4EE210), "56 8B 74 24 08 8A 06 50 E8 ?? ?? ?? ?? 83 C4 04 85 C0 75 09"},
+    {"刷新编辑器", At(0x4CA1A0), "53 56 57 8B F9 8B 07 FF 90 ?? ?? ?? ?? 8B 4F 1C 6A 00 6A 00"},
+    {"删除缓冲区字节", At(0x4922F0), "53 55 56 8B 74 24 10 83 FE FF 8B E9 75 21 8B 45 10"},
+    // 以下不调用，只确认引用这个地址的指令和预期相同，从而确认数据、返回地址的位置。
+    {"宿主对象", At(0x401C1E), "B9 E0 56 67 00 E8 ?? ?? ?? ?? B8 01 00 00 00"},
+    {"工程对象", At(0x401C73), "B9 A0 57 67 00 8B 42 08 50"},
+    {"主框架指针", At(0x4D0334), "A1 2C 60 67 00 05 B4 08 00 00 50"},
+    {"主框架里的当前设计器", At(0x51D7A8), "A1 2C 60 67 00 39 B0 A8 08 00 00"},
+    {"编辑器列表", At(0x4CA1EF), "8B 0D 34 5B 67 00 8B 0C B1 3B CF"},
+    {"编辑器个数", At(0x4CA1E1), "A1 38 5B 67 00 33 F6 8D 58 FF"},
+    {"当前编辑器", At(0x4FE9C3), "8B 0D 44 5B 67 00 E8 ?? ?? ?? ?? 5F 5E"},
+    {"文档模板", At(0x48D95F), "A1 30 60 67 00 8B 40 64"},
+    {"工程类型", At(0x4908D6), "A1 B8 57 67 00 50 E8 ?? ?? ?? ?? 83 C4 04"},
+    {"预设的输出文件名", At(0x43105F), "8B 55 0C 8B 02 8B 48 F8 85 C9 75 0E 8D 8E 04 04 00 00 51"},
+    {"是否列出支持库文件", At(0x475123), "39 3D AC 56 67 00 0F 85 ?? ?? ?? ??"},
+    {"静态编译标志", At(0x41D954), "A1 90 61 67 00 C1 EF 10 4F 85 C0"},
+    {"易包编译标志", At(0x4187F1), "A1 5C 61 67 00 64 89 25 00 00 00 00 56 8B F1"},
+    {"正在解析标志", At(0x4D59B4), "C7 05 60 26 68 00 01 00 00 00 50"},
+    {"安静检查标志", At(0x4D02D4), "8B 1D 94 61 67 00 51 8B 4C 24 40 52"},
+    {"正在导出标志", At(0x4592BE), "C7 05 4C 53 67 00 01 00 00 00 8B 11"},
+    {"撤销事务标志", At(0x50E21E), "A1 5C 62 67 00"},
+    {"撤销位置", At(0x4AE071), "8B 0D 60 62 67 00 33 C0 85 C9 0F 9E C0"},
+    {"撤销对象", At(0x4AE18D), "B9 58 62 67 00 50 68 ?? ?? ?? ??"},
+    {"名称输入方式", At(0x446E8E), "A0 5C 55 67 00 33 C9 3C 3B"},
+    {"支持库列表", At(0x462A3E), "8B 15 68 5B 67 00 8B 34 9A"},
+    {"支持库列表长度", At(0x50665F), "A1 88 5B 67 00 C1 E8 02"},
+    {"支持库文件名列表", At(0x524608), "8B 15 54 5B 67 00 0F BF CE 8D 04 8A"},
+    {"窗口记录集合的虚表", At(0x4E70E4), "BD 5C 7A 5F 00 33 DB 89 6C 24 10 89 5C 24 14"},
+    {"常量记录集合的虚表", At(0x40EBA6), "C7 01 8C 7B 5F 00 8B 45 FC 8B E5 5D"},
+    {"新窗口的默认宽度", At(0x4F0786), "8B 0D A4 55 67 00 51 8D 4C 24 28"},
+    {"新窗口的默认高度", At(0x4F0796), "8B 15 A8 55 67 00 8D 4C 24 24 52"},
+    {"通用事件表", At(0x4EF1D8), "BF A8 DD 66 00 8B 07 50 53"},
+    {"通用事件个数", At(0x4EF1ED), "A1 98 DE 66 00 46 83 C7 14 3B F0"},
+    {"快捷键列表函数", At(0x442E46), "FF 15 E0 5F 67 00 8B 08"},
+    {"待显示的提示", At(0x47800E), "B9 38 60 67 00 C6 45 FC 02"},
+    {"撤销记录上限", At(0x50C079), "8B 2D 44 55 67 00 85 ED 7E 6F 3B FD"},
+    {"窗口预览标志", At(0x517365), "A3 84 5F 67 00 E8 ?? ?? ?? ?? EB 26"},
+    {"错误列表", At(0x4D02B9), "B9 A0 61 67 00 E8 2D 69 FB FF"},
+    {"改名是否带上事件子程序", At(0x51813A), "83 3D 50 55 67 00 01 75 3B"},
+    {"转发消息的返回地址", At(0x5BE063),
+     "FF 75 14 FF 75 10 FF 75 0C 57 FF 75 E8 FF 15 ?? ?? ?? ?? 89 45 EC E9 ?? ?? ?? ??"},
+    {"派发消息的返回地址", At(0x5C18DD),
+     "56 8B F1 33 C0 57 50 8D 7E 30 50 50 57 FF 15 ?? ?? ?? ?? 85 C0 74 26 81 7E 34 6A 03 00 00 74 1A 8B 06 "
+     "57 8B CE FF 50 58 85 C0 75 0E 57 FF 15 ?? ?? ?? ?? 57 FF 15 ?? ?? ?? ?? 6A 01 58 5F 5E"},
+    {"取消息的返回地址", At(0x47DC0B), "8B 06 8B CE FF 50 5C 85 C0 74 2D"},
 };
 
 int HexDigit(char digit) {
     return digit <= '9' ? digit - '0' : digit - 'A' + 10;
+}
+
+// 第一个不符的字节的位置，全部一致返回 npos。
+std::size_t Compare(const Entry& entry) {
+    const auto* const code = static_cast<const unsigned char*>(entry.address);
+    constexpr unsigned char kJump = 0xE9;
+    constexpr std::size_t kJumpSize = 5;
+    for (std::size_t i = entry.may_be_hooked && code[0] == kJump ? kJumpSize : 0; i * 3 < entry.signature.size(); ++i) {
+        const char* const hex = &entry.signature[i * 3];
+        if (hex[0] != '?' && code[i] != HexDigit(hex[0]) * 16 + HexDigit(hex[1])) {
+            return i;
+        }
+    }
+    return std::string_view::npos;
 }
 
 }  // namespace
@@ -118,20 +258,24 @@ std::string Mismatch() {
         return "主程序没有装在 0x400000";
     }
     for (const Entry& entry : kEntries) {
-        const auto* code = static_cast<const unsigned char*>(entry.address);
-        for (std::size_t i = 0; i * 3 < entry.signature.size(); ++i) {
-            const char* hex = &entry.signature[i * 3];
-            if (hex[0] == '?') {
-                continue;
+        std::size_t at = 0;
+        int actual = 0;
+        // 别的版本可能没有这么大，读到不存在的内存不能让 IDE 崩溃。
+        const DWORD code = guard::Run([&] {
+            at = Compare(entry);
+            if (at != std::string_view::npos) {
+                actual = static_cast<const unsigned char*>(entry.address)[at];
             }
-            const int expected = HexDigit(hex[0]) * 16 + HexDigit(hex[1]);
-            if (code[i] != expected) {
-                char message[200];
-                std::snprintf(message, sizeof(message),
-                              "入口“%s”（0x%p）偏移 %zu 处应为 %02X，实际是 %02X，可能被其他插件改过", entry.name,
-                              entry.address, i, expected, code[i]);
-                return message;
-            }
+        });
+        char message[200];
+        if (code != 0) {
+            std::snprintf(message, sizeof(message), "入口“%s”（0x%p）读不到", entry.name, entry.address);
+            return message;
+        }
+        if (at != std::string_view::npos) {
+            std::snprintf(message, sizeof(message), "入口“%s”（0x%p）偏移 %zu 处应为 %.2s，实际是 %02X", entry.name, entry.address,
+                          at, &entry.signature[at * 3], actual);
+            return message;
         }
     }
     return {};

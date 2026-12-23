@@ -4,7 +4,7 @@
 
 ## 前提与约束
 
-- 环境要求：Windows 7 SP1+、易语言 5.95（实测 Windows 10；Windows 7 尚未实测；`e.exe` SHA-256 以 `368cbbd3` 开头）。
+- 环境要求：Windows 7 SP1+、易语言 5.95（实测 Windows 10；Windows 7 尚未实测）。安装脚本不检查 `e.exe` 的哈希，能不能用由 ELinker 启动后核对。
 - Windows 7 / 8 / 8.1 需先安装微软更新 KB2999226（通用 C 运行库），`install.ps1` 会检查，缺少时停止并说明。
 - **禁止强行结束用户的 `e.exe` 进程**（可能丢失未保存工程）；若检测到易语言正在运行，必须先请用户手动保存并关闭。
 - 脚本会自动备份原注册表与已有 `ELinker.fne` 至 `%LOCALAPPDATA%\ELinker\install-backup\`，禁止手动修改注册表替代脚本。
@@ -70,4 +70,4 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -IdeDir "<IdeDir>" 
 ### 5. 验证安装
 
 1. 请用户启动易语言 5.95，确认左侧出现“ELinker”页签且“状态”显示运行中与监听端口（如端口非 `19300`，同步更新 MCP URL）。
-2. 若当前会话已加载 `elinker` MCP，调用 `get_current_eide_info` 确认返回正常；否则提示用户重启/重载 AI 工具会话后验证。
+2. 若当前会话已加载 `elinker` MCP，调用 `get_current_eide_info` 确认返回正常且 `ide_supported` 为 true（为 false 时调用 `list_pages`，把返回的原因整段转给用户）；没有加载则提示用户重启/重载 AI 工具会话后验证。

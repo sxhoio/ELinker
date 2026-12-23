@@ -123,7 +123,7 @@ json DeleteResource(Workspace& workspace, const json& arguments) {
 constexpr WorkspaceTool kTools[] = {
     {"read_constants", "读取常量",
      "列出工程里的常量：名称、类型、值、备注和 item_hash；public 只在公开时出现。item_hash 只用于 write_constants。"
-     "超过 100 个字的文本默认只给开头 100 字，length 是全文字数（常量页的 <文本长度: N> 是 GBK 字节数，换行算 2）；要全文时用 full，最好同时用 filter 限定。"
+     "超过 100 个字的文本默认只给开头 100 字，length 是全文字数，换行算 1，和常量页里 <文本长度: N> 的 N 相同；要全文时用 full，最好同时用 filter 限定。"
      "type 为 invalid 表示填的内容 IDE 不认识。代码里用“#名称”引用。",
      R"({"additionalProperties":false,"type":"object","properties":{
        "filter":{"description":"只列出名称匹配的常量。* 代表任意多个字符，? 代表一个字符，不区分英文大小写","type":"string"},

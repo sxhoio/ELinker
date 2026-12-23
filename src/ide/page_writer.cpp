@@ -74,7 +74,7 @@ struct Signature {
     std::string_view bytes;
 };
 
-// 防止入口被别的插件改过。文件本身的 SHA-256 已经在 Enable 里核对过。
+// 防止入口被别的插件改过。第一次用到时 Enable 已经核对过，这里防的是后来才改的。
 const Signature kSignatures[] = {
     {0x50C440, {"\xA1\x5C\x62\x67\x00\x83\xEC\x18\x83\xF8\xFF\x53\x8B\x5C\x24\x20", 16}},
     {0x4EE210, {"\x56\x8B\x74\x24\x08\x8A\x06\x50\xE8\x83\xFF\xFF\xFF\x83\xC4\x04", 16}},

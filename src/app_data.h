@@ -12,6 +12,7 @@ struct Config {
     bool check_updates = true;      // 每天自动检查更新
     long long last_update_check = 0;  // 上次检查更新的时间，1970 年起的秒数
     std::string latest_version;       // 上次查到的最新版本，空表示没有查到
+    bool allow_save = false;          // 允许 AI 保存工程。save_project 每次都重新读
 };
 
 // 读取 config.json。文件不存在或内容不对时用默认值。

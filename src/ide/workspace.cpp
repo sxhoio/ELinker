@@ -11,6 +11,7 @@
 #include "ide/code_text.h"
 #include "ide/gbk.h"
 #include "ide/page_writer.h"
+#include "ide/project_save.h"
 #include "ide/record_format.h"
 #include "ide/record_store.h"
 #include "line_regex.h"
@@ -162,13 +163,6 @@ Workspace::PageText PartOfPage(const std::string& page, std::string_view text, i
     return {page, Join(lines, first, end), checks::Sha256(text), total, start_line};
 }
 
-void CheckPageHash(const std::string& page, const std::string& text, const std::string& base_hash) {
-    if (checks::Sha256(text) != code_text::AsciiLower(base_hash)) {
-        throw Workspace::Conflict("这一页的内容已经变了，没有修改。下面是最新的内容和 hash，请在它上面重新修改",
-                                  PartOfPage(page, text, 1, kConflictLines), false);
-    }
-}
-
 // 常量、图片和声音有自己的工具，它们的 item_hash 和页面里的那一行算出来的不是一回事，不按声明读写。
 void RejectRecordPage(project::PageType type) {
     if (type == project::PageType::kConstant) {
@@ -281,15 +275,6 @@ std::string NarrowPath(const std::filesystem::path& folder, const std::wstring& 
         }
     }
     return {};
-}
-
-// 有密码的工程文件：8 字节标记，32 字节由密码算出的校验，然后才是工程内容。标记后面全部加密，没加密时能认出内容的开头。
-bool IsEncrypted(const std::filesystem::path& path) {
-    constexpr std::string_view kMark("WTLE\1\0\0\0", 8);
-    constexpr std::string_view kContent = "CNWTEPRG";
-    constexpr std::size_t kBegin = 8 + 32;
-    const std::string head = ReadFileBytes(path.wstring(), kBegin + kContent.size());
-    return head.size() == kBegin + kContent.size() && head.starts_with(kMark) && !head.ends_with(kContent);
 }
 
 std::string LineAt(std::string_view text, int line) {
@@ -416,6 +401,44 @@ std::string Workspace::ReadRaw(const Target& page) {
 
 // ---------------------------------------------------------------- 读取
 
+std::map<int, std::size_t> Workspace::ShowTextLengths(const Target& page, std::string& text,
+                                                      std::vector<project::Record>* constants) {
+    if (page.id.type != PageType::kConstant || text.find("<文本长度: ") == std::string::npos) {
+        return {};  // 没有长文本时不用取记录
+    }
+    std::vector<project::Record> read;
+    try {
+        read = main_thread_.Call(project::ReadConstants);
+    } catch (const std::exception&) {
+        if (constants) {
+            throw;  // 搜索要用正文，不能漏掉了又不说
+        }
+        return {};  // 读不到原值时保留 IDE 的数
+    }
+    std::map<int, std::size_t> lines = record_format::ShowTextLengths(text, read);
+    if (constants) {
+        *constants = std::move(read);
+    }
+    return lines;
+}
+
+Workspace::PageText Workspace::ShownPart(const Target& target, const std::string& page, const std::string& text,
+                                         int start_line, int line_count) {
+    std::string shown = text;
+    ShowTextLengths(target, shown);
+    PageText part = PartOfPage(page, shown, start_line, line_count);
+    part.hash = checks::Sha256(text);  // hash 按 IDE 的原文
+    return part;
+}
+
+void Workspace::CheckPageHash(const Target& target, const std::string& page, const std::string& text,
+                              const std::string& base_hash) {
+    if (checks::Sha256(text) != code_text::AsciiLower(base_hash)) {
+        throw Conflict("这一页的内容已经变了，没有修改。下面是最新的内容和 hash，请在它上面重新修改",
+                       ShownPart(target, page, text, 1, kConflictLines), false);
+    }
+}
+
 Workspace::PageList Workspace::ListPages(const std::string& filter) {
     PageList list;
     list.project_path = GbkToUtf8(main_thread_.Call(project::GetState).path);
@@ -493,47 +516,34 @@ Workspace::SearchResult Workspace::Search(const SearchOptions& options) {
             std::ranges::none_of(raw_patterns, [&](const std::string& each) { return haystack.find(each) != haystack.npos; })) {
             continue;
         }
-        const std::string text = WithoutReturns(GbkToUtf8(raw));
+        std::string text = WithoutReturns(GbkToUtf8(raw));
+        std::vector<project::Record> constants;
+        std::map<int, std::size_t> long_lines;  // 常量页的行号 → 长文本在 constants 里的下标
+        if (has_long) {
+            long_lines = ShowTextLengths(page, text, &constants);  // 匹配和显示用同一份文字
+        }
         std::map<int, std::vector<int>> hits = find(text, nullptr);  // 行号 → 命中的文本
         std::map<int, Match::LongText> bodies;                       // 常量页的行号 → 正文里的命中
-        if (has_long) {
-            std::map<std::string, std::string> values;  // 名称 → 正文，都是 GBK
-            for (const project::Record& each : main_thread_.Call(project::ReadConstants)) {
-                record_format::Record record;
-                if (record_format::Split(PageType::kConstant, each.content, record) && !record.name.empty() &&
-                    !(record.flags & record_format::kHidden)) {
-                    values.emplace(record.name, record_format::ValueOf(record));
-                }
+        for (const auto& [row, index] : long_lines) {
+            record_format::Record record;
+            record_format::Split(PageType::kConstant, constants[index].content, record);
+            const std::string body = WithoutReturns(GbkToUtf8(record_format::ValueOf(record)));
+            std::map<int, int> columns;
+            const std::map<int, std::vector<int>> found = find(body, &columns);
+            if (found.empty()) {
+                continue;
             }
-            const std::string mark = GbkToUtf8(kLongMark);
-            const auto lines = code_text::Lines(text);
-            for (const code_text::Item& item : code_text::Items(text)) {
-                if (item.line.find(mark) == std::string_view::npos) {
-                    continue;
-                }
-                std::string bad;
-                const auto value = values.find(Utf8ToGbk(item.name, bad).value_or(std::string()));
-                if (value == values.end()) {
-                    continue;
-                }
-                const std::string body = WithoutReturns(GbkToUtf8(value->second));
-                std::map<int, int> columns;
-                const std::map<int, std::vector<int>> found = find(body, &columns);
-                if (found.empty()) {
-                    continue;
-                }
-                const int first = found.begin()->first;
-                const std::string_view body_line = code_text::Lines(body)[static_cast<std::size_t>(first) - 1];
-                bodies[item.first_line] = {std::string(item.name), first,
-                                           code_text::Excerpt(body_line, static_cast<std::size_t>(columns[first])),
-                                           static_cast<int>(found.size())};
-                std::vector<int>& matched = hits[item.first_line];
-                for (const auto& [line, which] : found) {
-                    matched.insert(matched.end(), which.begin(), which.end());
-                }
-                std::ranges::sort(matched);
-                matched.erase(std::unique(matched.begin(), matched.end()), matched.end());
+            const int first = found.begin()->first;
+            const std::string_view body_line = code_text::Lines(body)[static_cast<std::size_t>(first) - 1];
+            bodies[row] = {GbkToUtf8(record.name), first,
+                           code_text::Excerpt(body_line, static_cast<std::size_t>(columns[first])),
+                           static_cast<int>(found.size())};
+            std::vector<int>& matched = hits[row];
+            for (const auto& [line, which] : found) {
+                matched.insert(matched.end(), which.begin(), which.end());
             }
+            std::ranges::sort(matched);
+            matched.erase(std::unique(matched.begin(), matched.end()), matched.end());
         }
         if (hits.empty()) {
             continue;
@@ -564,7 +574,8 @@ Workspace::SearchResult Workspace::Search(const SearchOptions& options) {
 }
 
 Workspace::PageText Workspace::ReadPage(const std::string& page, int start_line, int line_count) {
-    return PartOfPage(page, WithoutReturns(GbkToUtf8(ReadRaw(FindPage(page)))), start_line, line_count);
+    const Target target = FindPage(page);
+    return ShownPart(target, page, WithoutReturns(GbkToUtf8(ReadRaw(target))), start_line, line_count);
 }
 
 Workspace::PageText Workspace::ReadItem(const std::string& page, const std::string& name, std::optional<int> occurrence) {
@@ -734,13 +745,18 @@ Workspace::WriteResult Workspace::EditItem(const ItemRef& item, const std::vecto
 }
 
 Workspace::WriteResult Workspace::EditPage(const std::string& page, const std::vector<Edit>& edits, bool dry_run) {
-    return Write(page, dry_run, [&](const Target&, const std::string& old_text) { return code_text::NarrowSpaces(old_text, ApplyEdits(old_text, edits)); });
+    return Write(page, dry_run, [&](const Target& target, const std::string& old_text) {
+        // 常量页反正不能这样改。old_text 按 read_page 显示的文字找，照旧得到“请改用 write_constants”。
+        std::string shown = old_text;
+        ShowTextLengths(target, shown);
+        return code_text::NarrowSpaces(old_text, ApplyEdits(std::move(shown), edits));
+    });
 }
 
 Workspace::WriteResult Workspace::WritePage(const std::string& page, const std::string& base_hash, const std::string& text,
                                             bool dry_run) {
-    return Write(page, dry_run, [&](const Target&, const std::string& old_text) {
-        CheckPageHash(page, old_text, base_hash);
+    return Write(page, dry_run, [&](const Target& target, const std::string& old_text) {
+        CheckPageHash(target, page, old_text, base_hash);
         return code_text::NarrowSpaces(old_text, WithoutVersion(WithoutReturns(text)));
     });
 }
@@ -755,7 +771,7 @@ Workspace::WriteResult Workspace::RestorePage(const std::string& page, const std
             throw Problem(snapshot_id.empty() ? "这一页没有可以恢复的快照。快照只保存在内存里，重新打开工程或太旧时会丢弃"
                                               : "这一页没有编号为“" + snapshot_id + "”的快照，它可能已经因为太旧被丢弃");
         }
-        CheckPageHash(page, old_text, base_hash);
+        CheckPageHash(target, page, old_text, base_hash);
         return WithoutReturns(GbkToUtf8(found->text));
     });
 }
@@ -781,6 +797,37 @@ void Workspace::CheckSession() {
     }
 }
 
+std::wstring Workspace::BackupStamp() {
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    wchar_t stamp[32];
+    swprintf_s(stamp, L"%04u%02u%02u-%02u%02u%02u-%03u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
+               now.wSecond, now.wMilliseconds);
+    return stamp;
+}
+
+// 首次写入前的备份和保存前的备份各留最近几份，互不影响：连着保存很多次，也不会挤掉动手之前的那一份。
+void Workspace::PruneBackups() const {
+    namespace fs = std::filesystem;
+    std::error_code ignored;
+    std::vector<fs::path> backups[2];
+    for (const auto& entry : fs::directory_iterator(backup_folder_, ignored)) {
+        if (entry.path().extension() == L".e") {
+            backups[entry.path().filename().wstring().ends_with(kBeforeSave)].push_back(entry.path());
+        } else if (entry.path().extension() == L".tmp" &&
+                   fs::file_time_type::clock::now() - entry.last_write_time(ignored) > std::chrono::minutes(1)) {
+            fs::remove(entry.path(), ignored);  // 易语言中途崩溃时留下的。太新的可能是别的易语言正在写
+        }
+    }
+    for (std::vector<fs::path>& kind : backups) {
+        while (kind.size() > kBackupsKept) {
+            const auto oldest = std::ranges::min_element(kind);
+            fs::remove(*oldest, ignored);
+            kind.erase(oldest);
+        }
+    }
+}
+
 // 这次打开工程后还没备份过就备份，返回备份文件的路径。失败时抛异常，不能写入。
 std::string Workspace::Backup() {
     if (!session_ && g_backed_up && *g_backed_up == main_thread_.Call(project::GetIdentity)) {
@@ -792,11 +839,7 @@ std::string Workspace::Backup() {
     namespace fs = std::filesystem;
     std::error_code ignored;
     fs::create_directories(backup_folder_, ignored);  // 失败时后面写文件也会失败，在那里一起报告
-    SYSTEMTIME now;
-    GetLocalTime(&now);
-    wchar_t stamp[32];
-    swprintf_s(stamp, L"%04u%02u%02u-%02u%02u%02u-%03u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
-               now.wSecond, now.wMilliseconds);
+    const std::wstring stamp = BackupStamp();
     // 先写成临时文件，不管哪一步出错都删掉。改名以后它就不在了。
     struct Partial {
         const fs::path path;
@@ -805,7 +848,7 @@ std::string Workspace::Backup() {
             fs::remove(path, gone);
         }
     };
-    const std::wstring partial_name = std::wstring(stamp) + L".tmp";
+    const std::wstring partial_name = stamp + L".tmp";
     const Partial partial{backup_folder_ / partial_name};
     const std::string narrow = NarrowPath(backup_folder_, partial_name);
     bool written = false;
@@ -824,12 +867,12 @@ std::string Workspace::Backup() {
     });
     if (image) {
         written = WriteFileBytes(partial.path.wstring(), image->bytes());
-    } else if (written && !IsEncrypted(partial.path)) {
+    } else if (written && !project::IsEncryptedFile(partial.path)) {
         throw Problem("工程有密码，但写出来的备份没有加密，不能留在磁盘上，所以没有修改");
     }
     const std::wstring project_name =
         project_path.empty() ? L"未保存的工程" : fs::path(FromUtf8(GbkToUtf8(project_path))).stem().wstring();
-    const fs::path path = backup_folder_ / (std::wstring(stamp) + L" " + project_name + L".e");
+    const fs::path path = backup_folder_ / (stamp + L" " + project_name + L".e");
     std::error_code error;
     if (written) {
         fs::rename(partial.path, path, error);
@@ -838,21 +881,7 @@ std::string Workspace::Backup() {
         throw Problem("写入前要先备份工程，但备份没有写成功，所以没有修改。请检查磁盘空间：" +
                       ToUtf8(backup_folder_.wstring()));
     }
-    // 文件名以时间开头，按名称排序就是按时间排序。
-    std::vector<fs::path> backups;
-    for (const auto& entry : fs::directory_iterator(backup_folder_, ignored)) {
-        if (entry.path().extension() == L".e") {
-            backups.push_back(entry.path());
-        } else if (entry.path().extension() == L".tmp" &&
-                   fs::file_time_type::clock::now() - entry.last_write_time(ignored) > std::chrono::minutes(1)) {
-            fs::remove(entry.path(), ignored);  // 易语言中途崩溃时留下的。太新的可能是别的易语言正在写
-        }
-    }
-    while (backups.size() > kBackupsKept) {
-        const auto oldest = std::ranges::min_element(backups);
-        fs::remove(*oldest, ignored);
-        backups.erase(oldest);
-    }
+    PruneBackups();
     if (main_thread_.Call(project::GetIdentity) != identity) {
         throw project::Error(project::Error::Reason::kBusy, "用户刚刚打开了别的工程，没有修改。请重新读取后再试");
     }

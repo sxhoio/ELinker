@@ -22,7 +22,6 @@ constexpr std::uintptr_t kMainFrame = 0x67602C;  // 主框架对象指针，对�
 constexpr std::uintptr_t kPreviewForm = 0x675F84;
 constexpr std::uintptr_t kStaticCompiling = 0x676190;
 constexpr std::uintptr_t kPackageCompiling = 0x67615C;
-constexpr std::uintptr_t kExporting = 0x67534C;  // 1 = IDE 正在导出工程，这时写出的程序集少一个字段
 
 std::atomic<bool> g_enabled = false;
 bool g_corrupted = false;  // 这两项只在主线程使用
@@ -214,13 +213,23 @@ std::size_t ImageSize(const char* data, std::size_t capacity) {
 
 }  // namespace
 
-std::string Enable() {
-    if (!IdeSupported()) {
-        return "主程序不是核对过的易语言 5.95，实际 SHA-256 是 " + IdeSha256();
-    }
-    std::string mismatch = entries::Mismatch();
-    g_enabled = mismatch.empty();
-    return mismatch;
+const std::string& Enable() {
+    static const std::string problem = [] {
+        std::string mismatch = entries::Mismatch();
+        if (mismatch.empty()) {
+            g_enabled = true;
+            return mismatch;
+        }
+        std::string hash;
+        try {
+            hash = IdeSha256();
+        } catch (const std::exception&) {
+            hash = "读不出来";
+        }
+        return "主程序和易语言 5.95 不同，或者被别的插件改过，读写和编译已停用。" + mismatch + "。e.exe 的 SHA-256：" + hash +
+               "。请把这段话发给 ELinker 的作者";
+    }();
+    return problem;
 }
 
 std::vector<Page> ListPages() {

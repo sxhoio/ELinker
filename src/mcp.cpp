@@ -26,7 +26,7 @@ constexpr char kInstructions[] = R"(ELinker 直接读写运行中的易语言 ID
 4. 被拒时页面没改：按返回的新内容改，别用旧内容重试。“用户正在编辑”5 秒后试。“*** 被屏蔽的程序块 ***”开头的整块别改（“.' ”屏蔽的语句可以改）。没收到结果可能已改好，先重读。
 5. 写入成功不代表语法对，用 compile 检查（不运行）。
 6. edit_code_item 改声明名即改名，引用自动更新；只改名（含常量）用 rename_item。edit_page、write_page 不算。
-7. 修改不保存工程。常量用 write_constants，图声用 add_resource；“.程序集”行和支持库不能改。
+7. 修改不自动保存。编译或核验通过，且用户明确要求保存时，才用 save_project。常量用 write_constants，图声用 add_resource；“.程序集”行和支持库不能改。
 8. 命令和类型别编，库和模块的用 search_commands 查。
 9. 窗口用 read_form、edit_form（事件先 bind 再写代码）、add_form、delete_form。
 10. 要通读全工程可用 export_project 导出成文本再读（改代码仍用上面的工具，改完重新导出）。

@@ -26,7 +26,7 @@ constexpr std::uintptr_t kCommonEvents = 0x66DDA8;  // EVENT_INFO 数组，所�
 constexpr std::uintptr_t kCommonEventCount = 0x66DE98;
 
 void CheckEntry() {
-    // 防止入口被别的插件改过。文件本身的 SHA-256 已经在 Enable 里核对过。
+    // 防止入口被别的插件改过。第一次用到时 Enable 已经核对过，这里防的是后来才改的。
     constexpr char kCode[] = "\x6A\xFF\x68\xA0\x12\x5F\x00\x64\xA1\x00\x00\x00\x00\x50\x64\x89\x25";
     if (std::memcmp(reinterpret_cast<const void*>(MatchEvent), kCode, sizeof(kCode) - 1) != 0) {
         throw Error(Reason::kDisabled, "内部入口 0x004EF050 和预期不同，可能被其他插件改过，不能读取窗口");

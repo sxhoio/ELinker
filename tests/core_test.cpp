@@ -63,13 +63,22 @@ void TestAppData(const std::filesystem::path& root) {
 
     CHECK(LoadConfig().allow_connections);  // 没有文件时用默认值
     SaveConfig({false});
-    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":false,"check_updates":true,"last_update_check":0,"latest_version":""})");
+    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":false,"allow_save":false,"check_updates":true,"last_update_check":0,"latest_version":""})");
     CHECK(!LoadConfig().allow_connections);
     SaveConfig({true});  // 覆盖，不留下旧内容
-    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":true,"check_updates":true,"last_update_check":0,"latest_version":""})");
+    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":true,"allow_save":false,"check_updates":true,"last_update_check":0,"latest_version":""})");
     for (const char* bad : {"", "{", "[false]", R"({"allow_connections":"false"})", R"({"allow_connections":0})"}) {
         CHECK(WriteFileBytes(config, bad) && LoadConfig().allow_connections);
     }
+
+    // 允许 AI 保存工程：默认不允许，内容不对时也不允许。改别的设置不影响它。
+    CHECK(!Config{}.allow_save && !LoadConfig().allow_save);
+    for (const char* bad : {R"({"allow_connections":true})", R"({"allow_save":"true"})", R"({"allow_save":1})"}) {
+        CHECK(WriteFileBytes(config, bad) && !LoadConfig().allow_save);
+    }
+    EditConfig([](Config& each) { each.allow_save = true; });
+    EditConfig([](Config& each) { each.latest_version = "9"; });
+    CHECK(LoadConfig().allow_save && LoadConfig().allow_connections && LoadConfig().latest_version == "9");
 
     // 读写整个文件：任意字节、超过一次读取的大小、追加、限制长度、打不开。
     const std::wstring file = (local / L"数据.bin").wstring();

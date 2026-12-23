@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "ide.h"
+#include "ide/project.h"
 #include "ide_info.h"
 #include "module.h"
 #include "text.h"
@@ -29,6 +30,7 @@ static_assert(BS_MULTILINE == SS_EDITCONTROL);
 enum Message : UINT {
     kRefresh = WM_APP,  // 服务状态变了，或者后台取到了工程路径和版本
     kProjectChanged,    // IDE 主窗口标题变了
+    kThemeCheck,        // eide 的配色可能变了；wParam 非零时直接重读，否则先看配置文件改没改
 };
 
 // 设计图按 12 像素高的宋体画，其他字号按比例放大。
@@ -86,6 +88,7 @@ SettingsPage::SettingsPage(HWND parent, HWND ide_window, McpService& service, Ba
     for (const wchar_t* item : kMenu) {
         SendMessageW(menu_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
     }
+    theme_.Add(menu_, Theme::kMenu);
     CreateStatus();
     CreateAccess();
     CreateAbout();
@@ -147,6 +150,7 @@ void SettingsPage::CreateStatus() {
     port_note_ = AddText(kStatus, L"");
     version_label_ = AddText(kStatus, L"IDE 版本");
     version_text_ = AddText(kStatus, L"");
+    copy_problem_ = AddLink(kStatus, L"复制这段话");
     project_label_ = AddText(kStatus, L"当前工程");
     project_text_ = AddText(kStatus, L"", SS_LEFTNOWORDWRAP | SS_PATHELLIPSIS | SS_NOTIFY);
     client_label_ = AddText(kStatus, L"最近连接");
@@ -154,6 +158,12 @@ void SettingsPage::CreateStatus() {
     line_ = Add(kStatus, WC_STATICW, nullptr, SS_ETCHEDHORZ);
     allow_ = Add(kStatus, WC_BUTTONW, L"允许 AI 工具连接", WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE | BS_TOP);
     SendMessageW(allow_, BM_SETCHECK, config_.allow_connections ? BST_CHECKED : BST_UNCHECKED, 0);
+    allow_save_ = Add(kStatus, WC_BUTTONW, L"允许 AI 保存工程", WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE | BS_TOP);
+    SendMessageW(allow_save_, BM_SETCHECK, config_.allow_save ? BST_CHECKED : BST_UNCHECKED, 0);
+    facts_->allow_save = config_.allow_save;
+    theme_.Add(line_, Theme::kLine);
+    theme_.Add(allow_, Theme::kCheckBox);
+    theme_.Add(allow_save_, Theme::kCheckBox);
 
     // 鼠标停留在工程路径上时显示完整路径。
     tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0,
@@ -163,6 +173,7 @@ void SettingsPage::CreateStatus() {
     tool.lpszText = empty;
     SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
     SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, Scale(500));
+    theme_.Add(tooltip_, Theme::kTooltip);
 }
 
 void SettingsPage::CreateAccess() {
@@ -176,6 +187,9 @@ void SettingsPage::CreateAccess() {
     command_ = Add(kAccess, WC_EDITW, nullptr, WS_TABSTOP | ES_MULTILINE | ES_READONLY, WS_EX_CLIENTEDGE);
     copy_ = Add(kAccess, WC_BUTTONW, L"复制", WS_TABSTOP | BS_PUSHBUTTON);
     copied_ = AddText(kAccess, L"");
+    theme_.Add(tool_, Theme::kCombo);
+    theme_.Add(command_, Theme::kEdit);
+    theme_.Add(copy_, Theme::kButton);
 }
 
 void SettingsPage::CreateAbout() {
@@ -213,6 +227,11 @@ void SettingsPage::CreateAbout() {
     add_component(L"CivetWeb", L"MIT");
     add_component(L"Microsoft Detours", L"MIT");
     open_logs_ = Add(kAbout, WC_BUTTONW, L"打开日志文件夹", WS_TABSTOP | BS_PUSHBUTTON);
+    theme_.Add(update_, Theme::kButton);
+    theme_.Add(auto_check_, Theme::kCheckBox);
+    theme_.Add(components_, Theme::kList);
+    theme_.Add(ListView_GetHeader(components_), Theme::kHeader);
+    theme_.Add(open_logs_, Theme::kButton);
 }
 
 // ---------------------------------------------------------------- 布局
@@ -316,13 +335,22 @@ void SettingsPage::LayoutStatus(int y) {
         y = PlaceRow(nullptr, port_note_, y, label_width_);
     }
     y = PlaceRow(version_label_, version_text_, y, label_width_);
+    const bool disabled = [&] {
+        const std::lock_guard lock(facts_->mutex);
+        return !facts_->ide_problem.empty();
+    }();
+    ShowWindow(copy_problem_, disabled ? SW_SHOWNA : SW_HIDE);
+    if (disabled) {
+        y = PlaceRow(nullptr, copy_problem_, y, label_width_);
+    }
     y = PlaceRow(project_label_, project_text_, y, label_width_);
     y = PlaceRow(client_label_, client_text_, y, label_width_);
 
     const int margin = Scale(kMargin);
     y += margin;
     Move(line_, margin, y, width_ - 2 * margin, 2);
-    PlaceCheckBox(allow_, y + 2 + margin);
+    y = PlaceCheckBox(allow_, y + 2 + margin);
+    PlaceCheckBox(allow_save_, y);
 }
 
 void SettingsPage::LayoutAccess(int y) {
@@ -439,7 +467,9 @@ void SettingsPage::RefreshStatus() {
     SetText(client_text_, client);
 
     const std::lock_guard lock(facts_->mutex);
-    SetText(version_text_, facts_->ide_version);
+    // 停用的原因要能发回来，所以整段显示，再给一个复制的链接。
+    SetText(version_text_, !facts_->checked ? L"" : facts_->ide_problem.empty() ? L"5.95（已支持）" : facts_->ide_problem);
+    SendMessageW(allow_save_, BM_SETCHECK, facts_->allow_save ? BST_CHECKED : BST_UNCHECKED, 0);
     std::wstring project = facts_->project.empty() ? L"无" : facts_->project;
     SetText(project_text_, project);
     TOOLINFOW tool{TTTOOLINFOW_V1_SIZE, TTF_IDISHWND | TTF_SUBCLASS, window_, reinterpret_cast<UINT_PTR>(project_text_)};
@@ -518,11 +548,14 @@ void SettingsPage::RefreshMenu() const {
 void SettingsPage::RequestFacts() {
     background_.Post([facts = facts_, window = window_, title = ide::WindowTitle(ide_window_)] {
         const std::wstring project = ProjectPath(title).value_or(L"");
-        const wchar_t* version = IdeSupported() ? L"5.95（已支持）" : L"未核对过的版本";
+        const bool allow_save = LoadConfig().allow_save;
+        const std::wstring problem = FromUtf8(project::Enable());
         {
             const std::lock_guard lock(facts->mutex);
             facts->project = project;
-            facts->ide_version = version;
+            facts->ide_problem = problem;
+            facts->checked = true;
+            facts->allow_save = allow_save;
         }
         PostMessageW(window, kRefresh, 0, 0);
     });
@@ -534,6 +567,7 @@ void SettingsPage::OnShow(bool shown) {
     if (shown) {
         // 标题变化说明打开、关闭或另存了工程。只在页面打开期间关心。
         SetWindowSubclass(ide_window_, IdeWindowProc, kSubclassId, reinterpret_cast<DWORD_PTR>(window_));
+        ApplyTheme();
         RequestFacts();
         updater_.CheckDaily();
         PostMessageW(window_, kRefresh, 0, 0);  // 这时窗口还没有真正显示
@@ -552,6 +586,16 @@ void SettingsPage::OnToggleAllow() {
     background_.Post([allow] { EditConfig([&](Config& config) { config.allow_connections = allow; }); });
 }
 
+void SettingsPage::OnToggleAllowSave() {
+    const bool allow = SendMessageW(allow_save_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    {
+        const std::lock_guard lock(facts_->mutex);
+        facts_->allow_save = allow;
+    }
+    background_.Post([allow] { EditConfig([&](Config& config) { config.allow_save = allow; }); });
+    RequestFacts();  // 排在写盘后面，写不进去时复选框变回磁盘上的样子
+}
+
 void SettingsPage::OnToggleAutoCheck() {
     const bool enabled = SendMessageW(auto_check_, BM_GETCHECK, 0, 0) == BST_CHECKED;
     updater_.SetAutoCheck(enabled);
@@ -566,10 +610,13 @@ void SettingsPage::OnUpdateButton() {
     }
 }
 
-void SettingsPage::OnCopy() {
-    const std::wstring text = ide::WindowTitle(command_);
+// 把 source 的文字放进剪贴板，成功后让 note 显示“已复制”。
+void SettingsPage::OnCopy(HWND source, HWND note) {
+    const std::wstring text = ide::WindowTitle(source);
     const size_t size = (text.size() + 1) * sizeof(wchar_t);
-    SetText(copied_, L"");
+    if (note == copied_) {
+        SetText(note, L"");
+    }
     const HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, size);
     if (!memory || !OpenClipboard(window_)) {
         GlobalFree(memory);
@@ -579,7 +626,7 @@ void SettingsPage::OnCopy() {
     GlobalUnlock(memory);
     EmptyClipboard();
     if (SetClipboardData(CF_UNICODETEXT, memory)) {
-        SetText(copied_, L"已复制");
+        SetText(note, L"已复制");
     } else {
         GlobalFree(memory);
     }
@@ -600,11 +647,18 @@ void SettingsPage::OpenInShell(const wchar_t* url) {
 
 void SettingsPage::DrawMenuItem(const DRAWITEMSTRUCT& item) const {
     const bool selected = item.itemState & ODS_SELECTED;
+    const Palette* const colors = theme_.colors();
     RECT rect = item.rcItem;
-    FillRect(item.hDC, &rect, GetSysColorBrush(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+    if (colors) {
+        const bool hot = static_cast<int>(item.itemID) == theme_.hot_item();
+        Theme::Fill(item.hDC, rect, selected ? colors->accent : hot ? colors->hot : colors->field);
+    } else {
+        FillRect(item.hDC, &rect, GetSysColorBrush(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+    }
     if (item.itemID < kSectionCount) {
         SetBkMode(item.hDC, TRANSPARENT);
-        SetTextColor(item.hDC, GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
+        SetTextColor(item.hDC, colors ? (selected ? colors->accent_text : colors->text)
+                                      : GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
         rect.left += Scale(5);
         wchar_t text[32] = L"";
         if (SendMessageW(menu_, LB_GETTEXTLEN, item.itemID, 0) < 32) {
@@ -613,40 +667,71 @@ void SettingsPage::DrawMenuItem(const DRAWITEMSTRUCT& item) const {
         DrawTextW(item.hDC, text, -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     }
     if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
-        SetTextColor(item.hDC, GetSysColor(COLOR_WINDOWTEXT));
-        DrawFocusRect(item.hDC, &item.rcItem);
+        if (colors) {
+            Theme::Focus(item.hDC, item.rcItem);
+        } else {
+            SetTextColor(item.hDC, GetSysColor(COLOR_WINDOWTEXT));
+            SetBkColor(item.hDC, GetSysColor(COLOR_WINDOW));
+            DrawFocusRect(item.hDC, &item.rcItem);
+        }
     }
 }
 
 void SettingsPage::DrawLink(const DRAWITEMSTRUCT& item) const {
+    const Palette* const colors = theme_.colors();
     RECT rect = item.rcItem;
-    FillRect(item.hDC, &rect, GetSysColorBrush(COLOR_BTNFACE));
+    if (colors) {
+        Theme::Fill(item.hDC, rect, colors->back);
+    } else {
+        FillRect(item.hDC, &rect, GetSysColorBrush(COLOR_BTNFACE));
+    }
     SetBkMode(item.hDC, TRANSPARENT);
-    SetTextColor(item.hDC, GetSysColor(COLOR_HOTLIGHT));
+    SetTextColor(item.hDC, colors ? colors->link : GetSysColor(COLOR_HOTLIGHT));
     const HGDIOBJ old = SelectObject(item.hDC, link_font_);
     DrawTextW(item.hDC, ide::WindowTitle(item.hwndItem).c_str(), -1, &rect, DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL);
     SelectObject(item.hDC, old);
     if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
-        SetTextColor(item.hDC, GetSysColor(COLOR_WINDOWTEXT));
-        DrawFocusRect(item.hDC, &item.rcItem);
+        if (colors) {
+            Theme::Focus(item.hDC, item.rcItem);
+        } else {
+            SetTextColor(item.hDC, GetSysColor(COLOR_WINDOWTEXT));
+            SetBkColor(item.hDC, GetSysColor(COLOR_BTNFACE));
+            DrawFocusRect(item.hDC, &item.rcItem);
+        }
     }
 }
 
 LRESULT SettingsPage::OnColor(HDC dc, HWND control) const {
-    COLORREF color = GetSysColor(COLOR_BTNTEXT);
+    const Palette* const colors = theme_.colors();
+    const COLORREF ok = colors ? colors->ok : kRunningColor;
+    COLORREF color = colors ? colors->text : GetSysColor(COLOR_BTNTEXT);
     if (control == service_text_ && service_.Status().state == ServiceStatus::State::kRunning) {
-        color = kRunningColor;
+        color = ok;
     } else if (control == update_text_) {
         const UpdateStatus::State state = updater_.Status().state;
         if (state == UpdateStatus::State::kUpToDate || state == UpdateStatus::State::kInstalled) {
-            color = kRunningColor;
+            color = ok;
         }
     } else if (control == port_note_) {
-        color = GetSysColor(COLOR_GRAYTEXT);
+        color = colors ? colors->dim : GetSysColor(COLOR_GRAYTEXT);
     }
     SetTextColor(dc, color);
+    if (colors) {
+        const bool field = control == command_ || control == menu_;
+        SetBkColor(dc, field ? colors->field : colors->back);
+        return reinterpret_cast<LRESULT>(field ? theme_.field_brush() : theme_.back_brush());
+    }
     SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
     return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+}
+
+// 有变化或者控件的颜色被别人改过时，把配色重新设上去并整页重画。
+void SettingsPage::ApplyTheme() {
+    const bool changed = theme_.Load();
+    theme_.Apply();
+    if (changed || theme_.colors()) {
+        RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
 }
 
 LRESULT SettingsPage::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) {
@@ -679,6 +764,29 @@ LRESULT SettingsPage::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         case WM_CTLCOLORSTATIC:
         case WM_CTLCOLORBTN:
             return OnColor(reinterpret_cast<HDC>(wparam), control);
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
+            if (theme_.colors()) {
+                return OnColor(reinterpret_cast<HDC>(wparam), control);
+            }
+            break;
+        case WM_ERASEBKGND:
+            if (theme_.colors()) {
+                RECT client;
+                GetClientRect(window_, &client);
+                FillRect(reinterpret_cast<HDC>(wparam), &client, theme_.back_brush());
+                return 1;
+            }
+            break;
+        case WM_THEMECHANGED:
+            // eide 切换主题时会对进程里的窗口调 SetWindowTheme，我们收到的就是这个。等它全部做完再读。
+            PostMessageW(window_, kThemeCheck, TRUE, 0);
+            break;
+        case kThemeCheck:
+            if (IsWindowVisible(window_) && (wparam || theme_.Changed())) {
+                ApplyTheme();
+            }
+            return 0;
         case WM_DRAWITEM: {
             const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
             if (item.hwndItem == menu_) {
@@ -699,10 +807,15 @@ LRESULT SettingsPage::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) {
                 Select(static_cast<Section>(SendMessageW(menu_, LB_GETCURSEL, 0, 0)));
             } else if (control == allow_) {
                 OnToggleAllow();
+            } else if (control == allow_save_) {
+                OnToggleAllowSave();
             } else if (control == tool_ && HIWORD(wparam) == CBN_SELCHANGE) {
                 Refresh();
             } else if (control == copy_) {
-                OnCopy();
+                OnCopy(command_, copied_);
+            } else if (control == copy_problem_) {
+                OnCopy(version_text_, copy_problem_);
+                Layout();
             } else if (control == open_logs_) {
                 OpenInShell(nullptr);
             } else if (control == update_) {
@@ -783,6 +896,9 @@ LRESULT CALLBACK SettingsPage::IdeWindowProc(HWND window, UINT message, WPARAM w
     const LRESULT result = DefSubclassProc(window, message, wparam, lparam);
     if (message == WM_SETTEXT) {
         PostMessageW(reinterpret_cast<HWND>(page), kProjectChanged, 0, 0);
+    } else if (message == WM_SIZE || message == LVM_UPDATE || message == LVM_SETITEMW) {
+        // eide 改完配置会给主窗口发 WM_SIZE；它的设置程序发后两个消息（借用了列表视图的消息号）。
+        PostMessageW(reinterpret_cast<HWND>(page), kThemeCheck, FALSE, 0);
     }
     return result;
 }

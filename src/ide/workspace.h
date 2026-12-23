@@ -15,6 +15,7 @@
 
 #include "ide/form_writer.h"
 #include "ide/project.h"
+#include "ide/record_store.h"
 #include "ide/records.h"
 #include "ide/rename.h"
 #include "main_thread.h"
@@ -207,6 +208,18 @@ public:
     // work 在调用线程执行。返回这次新做的工程备份的路径，没有新做时为空。
     std::string Modify(const std::function<void()>& work);
 
+    struct SaveResult {
+        std::string path;
+        unsigned long long size = 0;
+        std::string mtime;         // 带时区的 ISO 8601
+        bool had_changes = false;  // 保存前有没有没保存的修改
+        std::string backup;        // 被覆盖的旧文件的备份，本来没有这个文件时为空
+        std::string note;          // IDE 有提醒时才有
+    };
+    // 把工程保存到它自己的文件，和用户按 Ctrl+S 一样，绝不弹出对话框。expected_path 不为空时先核对工程路径。
+    // 每次都先备份磁盘上的旧文件。抛异常时没有保存，旧文件保持原样；还原不了时会说明备份在哪里。
+    SaveResult Save(const std::string& expected_path);
+
     // 常量、图片和声音，见 records.h。改动各是一步撤销，不打开页，不切换界面。
     // 名称不区分英文大小写。没有名称的常量行和模块带来的常量不会列出，也不会被改动。
     // hash 对不上，或者改已有的却没有带 hash 时，抛 Conflict，里面是现在的内容和 hash。
@@ -253,6 +266,12 @@ private:
     std::vector<Target> FindPages(const std::string& pattern);
     Target FindPage(const std::string& name);
     std::string ReadRaw(const Target& page);
+    // 常量页的文字返回给调用者之前经过这里，见 record_format::ShowTextLengths。别的页不动。
+    // constants 不为空时得到全部常量记录，这时读不到就抛异常。
+    std::map<int, std::size_t> ShowTextLengths(const Target& page, std::string& text,
+                                               std::vector<project::Record>* constants = nullptr);
+    PageText ShownPart(const Target& target, const std::string& page, const std::string& text, int start_line, int line_count);
+    void CheckPageHash(const Target& target, const std::string& page, const std::string& text, const std::string& base_hash);
     void RequireIdle() const;
     // 由 change(页, 最新的整页内容) 核对并得出新内容，再写入。change 可能调用几次。
     // written 不为空时，得到写入后的整页内容；dry_run 时是预计的内容。
@@ -285,6 +304,10 @@ private:
     project::FormServices FormServicesOf();
     void CheckSession();
     std::string Backup();
+    std::filesystem::path BackUpOldFile(const std::filesystem::path& file);  // 在 workspace_save.cpp
+    static constexpr wchar_t kBeforeSave[] = L"（保存前）.e";  // 保存前的备份，文件名都这样结尾
+    static std::wstring BackupStamp();  // 备份文件名开头的时间，按名称排序就是按时间排序
+    void PruneBackups() const;
     template <class Plan>
     std::string ChangeRecords(project::PageType type, Plan plan);
 

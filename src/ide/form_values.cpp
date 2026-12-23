@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -131,14 +132,56 @@ const LIB_DATA_TYPE_INFO& RequireType(const UnitData& unit) {
 }
 
 // 执行会进入支持库的工作。临时窗口的销毁也会进入支持库，所以也要保护。
+using Hosts = std::list<units::Host>;
 template <class Work>
-void WithHost(Work work) {
-    std::optional<units::Host> host;
-    host.emplace();
-    const DWORD code = guard::Run([&] { work(*host); });
-    if (guard::Run([&] { host.reset(); }) != 0 || code != 0) {
+void WithHosts(Work work) {
+    Hosts hosts;
+    const DWORD code = guard::Run([&] { work(hosts); });
+    const DWORD closed = guard::Run([&] {
+        while (!hosts.empty()) {
+            hosts.pop_back();
+        }
+    });
+    if (closed != 0 || code != 0) {
         FailLibrary();
     }
+}
+template <class Work>
+void WithHost(Work work) {
+    WithHosts([&](Hosts& hosts) { work(hosts.emplace_back()); });
+}
+
+HUNIT CreateUnit(units::Host& host, const UnitData& unit, std::string_view data) {
+    const LIB_DATA_TYPE_INFO* const type = FindComponentType(unit.type);
+    return type ? host.Create(*type, data, unit.form, unit.id, unit.width, unit.height) : 0;
+}
+
+// 连同它的选择夹和里面的组件一起创建，步骤和 IDE 打开设计器时（0x515E50）一样：先都建在窗口上，再移进容器，最后各发两个消息。
+HUNIT CreateInPlace(units::Host& host, const UnitData& unit, std::string_view data) {
+    std::vector<HUNIT> made;
+    for (const UnitData& container : unit.container) {
+        made.push_back(CreateUnit(host, container, container.data));
+    }
+    const HUNIT created = made.emplace_back(CreateUnit(host, unit, data));
+    if (std::ranges::find(made, 0) != made.end()) {
+        return 0;
+    }
+    if (made.size() > 1) {
+        units::Host::Nest(created, made.front());
+    }
+    for (const UnitData& each : unit.inside) {
+        if (!FindComponentType(each.type)) {  // 所在的支持库没有载入，设计器里也不会有它
+            continue;
+        }
+        const HUNIT child = CreateUnit(host, each, each.data);
+        if (!child) {
+            return 0;
+        }
+        units::Host::Nest(child, created);
+        made.push_back(child);
+    }
+    std::ranges::for_each(made, units::Host::Settle);
+    return created;
 }
 
 constexpr std::size_t kFaceName = offsetof(LOGFONTA, lfFaceName);
@@ -453,14 +496,23 @@ bool ChangeLiveUnit(const UnitData& unit, const std::string& data, std::uint32_t
 ChangedData ChangeProperties(const UnitData& unit, const std::vector<PropertyEdit>& edits) {
     CheckAccess();
     const LIB_DATA_TYPE_INFO& type = RequireType(unit);
+    const bool related = !unit.container.empty() || !unit.inside.empty();
+    if (related && !units::RecognizeHosted()) {
+        throw Error(Reason::kUnsupported, "内部入口 0x475C60 和预期不同，可能被其他插件改过，改了会弄丢它的子夹归属，没有修改");
+    }
     ChangedData result;
     bool done = false;
-    WithHost([&](units::Host& host) {
+    WithHosts([&](Hosts& hosts) {
+        units::Host& host = hosts.emplace_back();
         const std::vector<PropertyInfo> properties = units::Describe(type);
         const auto notify = units::Interface<PFN_NOTIFY_PROPERTY_CHANGED>(type, ITF_NOTIFY_PROPERTY_CHANGED);
         const auto get_all = units::Interface<PFN_GET_ALL_PROPERTY_DATA>(type, ITF_GET_ALL_PROPERTY_DATA);
         const auto create = [&](std::string_view data) {
             return host.Create(type, data, unit.form, unit.id, unit.width, unit.height);
+        };
+        // 要改的那个。读属性做比较的总是单独创建的：子夹归属里有活动组件的指针，每次都不同。
+        const auto place = [&](std::string_view data) {
+            return related ? CreateInPlace(hosts.emplace_back(), unit, data) : create(data);
         };
         const auto save = [&](HUNIT created) {
             const HGLOBAL all = get_all(created);
@@ -476,6 +528,9 @@ ChangedData ChangeProperties(const UnitData& unit, const std::vector<PropertyEdi
             return;
         }
         const std::vector<PropertyValue> before = units::ReadValues(type, properties, created);
+        if (related && !(created = place(unit.data))) {
+            return;
+        }
         bool changed = false;
         for (const PropertyEdit& edit : edits) {
             const PropertyInfo& property = properties[static_cast<std::size_t>(edit.index)];
@@ -489,7 +544,7 @@ ChangedData ChangeProperties(const UnitData& unit, const std::vector<PropertyEdi
             UNIT_PROPERTY_VALUE raw = ToRaw(property.type, value);
             LPTSTR tip = nullptr;
             // 返回真表示要按新的数据重新创建，外形才会变。
-            if (notify(created, edit.index, &raw, &tip) && (!save(created) || !(created = create(result.data)))) {
+            if (notify(created, edit.index, &raw, &tip) && (!save(created) || !(created = place(result.data)))) {
                 return;
             }
         }
@@ -516,6 +571,9 @@ ChangedData ChangeProperties(const UnitData& unit, const std::vector<PropertyEdi
         }
         done = true;
     });
+    if (!done && related) {
+        throw Error(Reason::kUnsupported, "支持库没能把它和选择夹里的组件一起创建出来，改了会弄丢子夹归属，没有修改。请让用户在 IDE 里改");
+    }
     if (!done) {
         FailLibrary();
     }

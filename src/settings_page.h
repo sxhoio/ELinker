@@ -10,6 +10,7 @@
 #include "app_data.h"
 #include "background.h"
 #include "mcp_service.h"
+#include "theme.h"
 #include "updater.h"
 
 // 设置页面：上面是菜单列表，下面显示选中那一项的内容。
@@ -34,13 +35,15 @@ private:
     struct Facts {
         std::mutex mutex;
         std::wstring project;  // 空表示没有工程或无法确定
-        std::wstring ide_version;
+        bool checked = false;  // 入口核对过了
+        std::wstring ide_problem;  // 停用的原因，空表示能用
+        bool allow_save = false;  // 磁盘上的设置，别的 IDE 也会改
     };
 
     HWND Add(Section section, const wchar_t* class_name, const wchar_t* text, DWORD style, DWORD ex_style = 0);
     HWND AddText(Section section, const wchar_t* text, DWORD style = 0);
     HWND AddLink(Section section, const wchar_t* text);
-    bool IsLink(HWND control) const { return control == home_ || control == releases_; }
+    bool IsLink(HWND control) const { return control == home_ || control == releases_ || control == copy_problem_; }
     void CreateStatus();
     void CreateAccess();
     void CreateAbout();
@@ -66,10 +69,12 @@ private:
     void SetText(HWND control, const std::wstring& text) const;
     void OnShow(bool shown);
     void OnToggleAllow();
+    void OnToggleAllowSave();
     void OnToggleAutoCheck();
     void OnUpdateButton();
-    void OnCopy();
+    void OnCopy(HWND source, HWND note);
     void OpenInShell(const wchar_t* url);
+    void ApplyTheme();
     void DrawMenuItem(const DRAWITEMSTRUCT& item) const;
     void DrawLink(const DRAWITEMSTRUCT& item) const;
     LRESULT OnColor(HDC dc, HWND control) const;
@@ -83,6 +88,7 @@ private:
     McpService& service_;
     Background& background_;
     Updater& updater_;
+    Theme theme_;  // eide 的配色；控件销毁在先，它销毁在后
     const std::shared_ptr<Facts> facts_ = std::make_shared<Facts>();
     const Config config_;  // 打开页面时的设置，只用来决定复选框一开始的样子
 
@@ -104,10 +110,12 @@ private:
     HWND address_label_ = nullptr, address_text_ = nullptr;
     HWND port_note_ = nullptr;
     HWND version_label_ = nullptr, version_text_ = nullptr;
+    HWND copy_problem_ = nullptr;  // 只在停用时显示
     HWND project_label_ = nullptr, project_text_ = nullptr;
     HWND client_label_ = nullptr, client_text_ = nullptr;
     HWND line_ = nullptr;
     HWND allow_ = nullptr;
+    HWND allow_save_ = nullptr;
     HWND tooltip_ = nullptr;
     // 接入
     HWND tool_label_ = nullptr, tool_ = nullptr;

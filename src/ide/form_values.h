@@ -44,6 +44,10 @@ std::vector<ComponentClass::Event> ListEvents(std::uint32_t type);
 std::vector<std::string> ListHotKeys();
 
 // 一个组件现在的数据。
+//
+// container 和 inside 只在支持库自己记子夹归属时填（见 form_plan.cpp 的 OwnTabs）：组件在这种选择夹里时，container 是那个
+// 选择夹；组件自己是这种选择夹时，inside 是里面的组件，从最下层开始。归属要有上下级才给得出来，ChangeProperties 会把它们一起
+// 临时创建，只取这个组件自己的数据。
 struct UnitData {
     std::uint32_t form;
     std::uint32_t id;
@@ -51,6 +55,8 @@ struct UnitData {
     int width;
     int height;
     std::string data;
+    std::vector<UnitData> container;  // 最多一个
+    std::vector<UnitData> inside;
 };
 struct PropertyEdit {
     int index;  // PropertyInfo::index

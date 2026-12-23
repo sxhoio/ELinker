@@ -199,9 +199,9 @@ constexpr char kEditDescription[] =
     "修改窗口。edits 按顺序执行，全部成功或全部不改，是一步撤销；不会自动保存工程。form_hash 用 read_form 返回的。"
     "属性名和值的写法同 read_form（布尔也可写 true/false）。各种操作：\n"
     "{\"op\":\"set\",\"component\":\"按钮1\",\"properties\":{\"标题\":\"登录\",\"左边\":20,\"字体\":\"宋体, 10, 粗体\"}}  "
-    "可加 rect:[左,顶,宽,高]；copy_from:\"同类组件\" 加 copy:[属性名] 照搬外观\n"
+    "可加 rect:[左,顶,宽,高]；copy_from:\"同类组件\" 或 \"窗口名.组件名\" 加 copy:[属性名] 照搬外观\n"
     "{\"op\":\"add\",\"type\":\"编辑框\",\"name\":\"账号框\",\"rect\":[16,24,120,24],\"parent\":\"分组框1\"}  "
-    "可加 tab(选择夹第几个子夹)、properties、like:\"同类组件\"\n"
+    "可加 tab(选择夹第几个子夹)、properties、like(写法同 copy_from)\n"
     "{\"op\":\"delete\",\"component\":\"标签1\"}  子组件一起删，事件子程序保留（kept_subs）\n"
     "{\"op\":\"move\",\"component\":\"按钮1\",\"parent\":\"选择夹1\",\"tab\":2}  parent 为 \"\" 是窗口；"
     "叠放次序用 above:\"组件\"、to_top、to_bottom；改坐标用 set\n"
@@ -209,7 +209,7 @@ constexpr char kEditDescription[] =
     "{\"op\":\"bind\",\"component\":\"登录按钮\",\"event\":\"被单击\"}  新建空的事件子程序，再用 edit_code_item 写内容\n"
     "{\"op\":\"unbind\",\"component\":\"按钮1\",\"event\":\"被单击\",\"new_name\":\"改成的子程序名\"}  不给 new_name 只删空子程序\n"
     "{\"op\":\"menu\",\"text\":\"文件菜单 \\\"文件(&F)\\\"\\n  退出菜单 \\\"退出\\\" 快捷键=Ctrl+Q\"}  整个菜单一次换掉，缩进两格是下一级，"
-    "改菜单名写 原名=旧名称\n"
+    "改菜单名写 原名=旧名称；项末尾写 事件:被选择 会建事件子程序\n"
     "component 写窗口名表示窗口自己。第三方组件的自定义数据（皮肤等，读到的是“（N字节）”）不能直接写，用 copy_from；"
     "有些选择夹的子夹不能改。图片属性给文件完整路径。";
 

@@ -9,6 +9,7 @@
 #include "compile_tool.h"
 #include "export_tool.h"
 #include "ide.h"
+#include "ide/project.h"
 #include "ide_info.h"
 #include "text.h"
 #include "tool_support.h"
@@ -35,7 +36,7 @@ json EideInfo(MainThread& main_thread, int port) {
             {"port", port},
             {"ide_path", ToUtf8(IdePath())},
             {"ide_sha256", IdeSha256()},
-            {"ide_supported", IdeSupported()},
+            {"ide_supported", project::Enable().empty()},
             {"plugin_version", kVersion},
             {"window_title", ToUtf8(title)},
             {"project_path", ProjectPathJson(title)}});
@@ -64,7 +65,7 @@ json PageInfo(MainThread& main_thread) {
 std::vector<Tool> MakeTools(MainThread& main_thread) {
     std::vector<Tool> tools = {
         {"get_current_eide_info", "当前易语言 IDE",
-         "返回所连接的易语言 IDE 的信息：进程号、服务端口、主程序路径和版本是否受支持、窗口标题、当前工程的完整路径。"
+         "返回所连接的易语言 IDE 的信息：进程号、服务端口、主程序路径和能不能读写（ide_supported）、窗口标题、当前工程的完整路径。"
          "没有打开工程、工程没保存过或无法确定时，project_path 为 null。开始工作前先调用它，确认连的是正确的 IDE。",
          [&main_thread](int port, const json&) { return EideInfo(main_thread, port); }},
         {"get_current_page_info", "当前页面",

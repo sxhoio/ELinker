@@ -48,6 +48,7 @@ constexpr Expected kTools[] = {
     {"edit_form", "dry_run edits* form* form_hash*", 'w'},
     {"add_form", "like name* text", 'w'},
     {"delete_form", "form* form_hash*", 'd'},
+    {"save_project", "expected_project_path", 'w'},
     {"compile", "output_path* static target", 'w'},
     {"search_commands", "library limit query*", 'r'},
     {"export_project", "folder_path*", 'w'},

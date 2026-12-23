@@ -243,9 +243,15 @@ void TestLifecycle(const wchar_t* path, const std::string& project) {
     CHECK(library.notify(NL_ADD_NEW_ELEMENT, NAN_NEW_SUB, 0) == 0);
 
     const auto info = CallWhile(port, "get_current_eide_info", true).Json()["result"]["structuredContent"];
-    CHECK(info["port"] == port && info["project_path"] == project && info["plugin_version"] == "1.5.5");
+    CHECK(info["port"] == port && info["project_path"] == project && info["plugin_version"] == "1.5.6");
     CHECK(info["ide_supported"] == false && info["ide_sha256"].get<std::string>().size() == 64);
     CHECK(info["window_title"].get<std::string>().starts_with("易语言 - "));
+
+    // 停用时要说清是哪一项不符，并带上主程序的 SHA-256，用户才能把信息发回来。
+    const auto disabled = CallWhile(port, "list_pages", true).Json()["result"];
+    const auto reason = disabled["content"][0]["text"].get<std::string>();
+    CHECK(disabled["isError"] == true && reason.find("读写和编译已停用") != std::string::npos);
+    CHECK(reason.find(info["ide_sha256"].get<std::string>()) != std::string::npos);
 
     const auto page = CallWhile(port, "get_current_page_info", true).Json()["result"]["structuredContent"];
     CHECK(page["project_path"] == project && page["open"] == true && page["type"] == "code");
@@ -481,18 +487,20 @@ void TestAbout(const wchar_t* path, const fs::path& data) {
     const HWND page = FindWindowExW(tab, nullptr, L"ELinkerSettingsPage", nullptr);
     const HWND menu = GetWindow(page, GW_CHILD);
     PumpFor(300ms);
-    wchar_t item[64];
-    SendMessageW(menu, LB_GETTEXT, 2, reinterpret_cast<LPARAM>(item));
-    CHECK(std::wstring_view(item) == L"关于（有新版本）" && SendMessageW(menu, LB_GETCURSEL, 0, 0) == 0);
-    SendMessageW(menu, LB_SETCURSEL, 2, 0);
-    SendMessageW(page, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(menu), LBN_SELCHANGE), reinterpret_cast<LPARAM>(menu));
-
     const auto find = [&](const wchar_t* text) -> HWND {
         for (HWND control = menu; control; control = GetWindow(control, GW_HWNDNEXT)) {
             if (TextOf(control) == text && (GetWindowLongW(control, GWL_STYLE) & WS_VISIBLE)) return control;
         }
         return nullptr;
     };
+    // 这个程序不是易语言，“状态”里要说明停用的原因，并且能复制。
+    CHECK(find(L"复制这段话"));
+    wchar_t item[64];
+    SendMessageW(menu, LB_GETTEXT, 2, reinterpret_cast<LPARAM>(item));
+    CHECK(std::wstring_view(item) == L"关于（有新版本）" && SendMessageW(menu, LB_GETCURSEL, 0, 0) == 0);
+    SendMessageW(menu, LB_SETCURSEL, 2, 0);
+    SendMessageW(page, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(menu), LBN_SELCHANGE), reinterpret_cast<LPARAM>(menu));
+
     const auto click = [&](HWND control) {
         for (const UINT message : {WM_LBUTTONDOWN, WM_LBUTTONUP}) {
             MSG msg{control, message, message == WM_LBUTTONDOWN ? MK_LBUTTON : 0u, MAKELPARAM(3, 3), 0, {}};
@@ -537,6 +545,44 @@ void TestAbout(const wchar_t* path, const fs::path& data) {
     std::string config;
     std::getline(std::ifstream(data / "config.json"), config);
     CHECK(config.find(R"("check_updates":true)") != std::string::npos && config.find("9.9") != std::string::npos);
+
+    // 允许 AI 保存工程：默认不勾，在“状态”里，键盘和鼠标都能改，重新显示时以磁盘上的设置为准。
+    const auto read_config = [&] {
+        std::string text;
+        std::getline(std::ifstream(data / "config.json"), text);
+        return text;
+    };
+    const HWND list = GetWindow(page, GW_CHILD);
+    const auto select = [&](WPARAM section) {
+        SendMessageW(list, LB_SETCURSEL, section, 0);
+        SendMessageW(page, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(list), LBN_SELCHANGE), reinterpret_cast<LPARAM>(list));
+        PumpFor(300ms);
+    };
+    select(0);
+    const HWND allow = find(L"允许 AI 工具连接");
+    const HWND save = find(L"允许 AI 保存工程");
+    CHECK(allow && save && GetNextDlgTabItem(page, allow, FALSE) == save);
+    CHECK(SendMessageW(save, BM_GETCHECK, 0, 0) == BST_UNCHECKED);
+    click(save);
+    CHECK(SendMessageW(save, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    CHECK(read_config().find(R"("allow_save":true)") != std::string::npos);
+    {
+        SetFocus(save);
+        MSG down{save, WM_KEYDOWN, VK_SPACE, 1, 0, {}};
+        MSG up{save, WM_KEYUP, VK_SPACE, static_cast<LPARAM>(0xC0000001), 0, {}};
+        IsDialogMessageW(bar, &down);
+        IsDialogMessageW(bar, &up);
+        PumpFor(300ms);
+    }
+    CHECK(SendMessageW(save, BM_GETCHECK, 0, 0) == BST_UNCHECKED);
+    config = read_config();
+    CHECK(config.find(R"("allow_save":false)") != std::string::npos && config.find("9.9") != std::string::npos);
+    config.replace(config.find(R"("allow_save":false)"), 18, R"("allow_save":true)");  // 别的 IDE 改了
+    std::ofstream(data / "config.json") << config;
+    ShowWindow(page, SW_HIDE);
+    ShowWindow(page, SW_SHOW);
+    PumpFor(300ms);
+    CHECK(SendMessageW(save, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
     library.notify(NL_UNLOAD_FROM_IDE, 0, 0);
     CHECK(PluginThreadsAtMost(0));

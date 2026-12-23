@@ -1,9 +1,13 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
+#include "ide/record_store.h"
 #include "ide/records.h"
 
 // 常量、图片和声音记录的原始格式。不接触 IDE，可以在任意线程使用。
@@ -36,6 +40,11 @@ records::Type TypeOf(const Record& constant);
 std::string ValueOf(const Record& constant);
 // 填入类型和值，text 类型的 value 是 GBK 原文，其他是易语言的写法。值不对时返回原因（UTF-8）。
 std::string SetValue(records::Type type, const std::string& value, Record& constant);
+
+// 常量页里长文本写成“<文本长度: N>”，IDE 的 N 是 GBK 字节数。把它换成字数（换行算 1），和 read_constants 一致。
+// page 是整页文本（UTF-8，换行 \n），constants 是全部常量记录。只改给调用者看的文字，hash 和写入要用原文。
+// 同名的按先后对应；行数和记录数对不上的名称保持原样。返回长文本所在的行号 → 它在 constants 里的下标。
+std::map<int, std::size_t> ShowTextLengths(std::string& page, const std::vector<project::Record>& constants);
 
 // 图片和声音里的文件。
 std::string_view FileOf(const Record& resource);
