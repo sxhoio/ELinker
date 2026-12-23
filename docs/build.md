@@ -64,12 +64,12 @@ Remove-Item $zip -Force
 
 **触发发布**
 
-- **打标签自动发布**：确认 `src\version.h` 版本号与标签一致后，推送 `v*` 标签（如 `git tag v1.5 && git push github v1.5`），Runner 会自动编译 Release、运行全部单元测试、校验体积 ≤ 1 MiB，并创建 GitHub Release 上传 `ELinker.fne`、`ELinker-v1.5-win32.zip`（含插件、安装脚本、文档与第三方许可）和 `SHA256SUMS.txt`。
+- **打标签自动发布**：确认 `src\version.h` 版本号与标签一致后，推送 `v*` 标签（如 `git tag v1.5 && git push github v1.5`），Runner 会自动编译 Release、运行全部单元测试、并创建 GitHub Release 上传 `ELinker.fne`、`ELinker-v1.5-win32.zip`（含插件、安装脚本、文档与第三方许可）和 `SHA256SUMS.txt`。
 - **手动触发**：在 GitHub Actions 页面运行 `Release` 工作流，可留空标签仅测试构建并产出 Artifact，或指定标签创建草稿 Release。
 
 本地单独打包产物可运行 `.\scripts\package_release.ps1`。
 
-## 体积控制（上限 1 MB）
+## 体积控制
 
 修改 `CMakeLists.txt` 或新增代码时请保留以下约束（查体积分布可在链接时加 `/MAP`）：
 

@@ -8,14 +8,14 @@
 .PARAMETER OutDir
 输出目录，默认 dist\release。
 .PARAMETER MaxSizeBytes
-ELinker.fne 体积上限，默认 1048576（1 MiB）。
+ELinker.fne 体积上限，默认 4194304（4 MiB）：已发布版本的自动更新不接受更大的文件。
 #>
 [CmdletBinding()]
 param(
     [string]$Version = '',
     [string]$FnePath = '',
     [string]$OutDir = '',
-    [int]$MaxSizeBytes = 1048576
+    [int]$MaxSizeBytes = 4194304
 )
 
 Set-StrictMode -Version 2.0
