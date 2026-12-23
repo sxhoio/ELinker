@@ -1,6 +1,28 @@
 /.reference/
 /.tools/
 /build/
+# 本地开发约定、内部文档、逆向笔记与本机测试脚本
+/Agent.md
+/CLAUDE.md
+/docs/ide-internals.md
+/docs/internals/
+/docs/acceptance-*.md
+/docs/benchmark.md
+/docs/close-freeze.md
+/docs/compile.md
+/docs/design/
+/docs/next/
+/docs/reference-notes.md
+/docs/settings-page.md
+/docs/stability.md
+/docs/test-matrix.md
+/docs/window-editing.md
+/scripts/perf.ps1
+/tests/ide/
+/tests/ide_probe/
+/tests/compile_probe/
+# 构建产物（改由自动构建发布）
+/dist/
 # clangd 索引缓存
 .cache/
 __pycache__/

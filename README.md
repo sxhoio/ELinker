@@ -144,7 +144,7 @@ AutoLinker 的功能范围更广，体积和占用更大很正常。这张表只
 
 ## 安装和接入
 
-仓库里带着编译好的 [dist/ELinker.fne](dist/ELinker.fne)，也可以自己[编译](docs/build.md)。保存工程、关掉易语言，在仓库根目录执行（目录换成你的易语言目录）：
+仓库不直接提交编译产物，请先按[构建说明](docs/build.md)编译出 `ELinker.fne`（或使用 Releases 中的发布包）。保存工程、关掉易语言，在仓库根目录执行（目录和文件路径换成你的）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -IdeDir "C:\易语言目录" -File dist\ELinker.fne
@@ -181,6 +181,6 @@ ELinker 可以和 AutoLinker 一起启用，端口不冲突，1.0 版测过编�
 - [nlohmann/json](https://github.com/nlohmann/json)：JSON 读写，3.11.3
 - [Microsoft Detours](https://github.com/microsoft/Detours)：编译期间临时拦截 IDE 的函数，固定在提交 `f9204902`
 
-上面说的 e-packager 是可选的独立程序（固定 v1.2.32，MIT），不打包在插件里。版本和许可证的细节在 [docs/dependencies.md](docs/dependencies.md)。ELinker 自己的许可证还没有定。
+上面说的 e-packager 是可选的独立程序（固定 v1.2.32，MIT），不打包在插件里。版本和许可证的细节在 [docs/dependencies.md](docs/dependencies.md)。ELinker 采用[非商业许可协议](LICENSE)：允许非商业使用、修改和再分发，禁止未经许可的商业用途。
 
 编译需要 Visual Studio 2026、CMake，以及易语言自带的支持库 SDK，步骤见 [docs/build.md](docs/build.md)。MCP 服务的端口、安全和工具约定见 [docs/mcp-service.md](docs/mcp-service.md)。

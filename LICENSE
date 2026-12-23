@@ -1,0 +1,46 @@
+ELinker 非商业许可协议
+
+Copyright (c) 2026 管某
+
+本协议仅授予非商业用途的许可，未明确授予的权利均予以保留。
+
+一、允许的行为
+在遵守本协议的前提下，你可以免费为非商业目的使用、复制、修改本软件源代码，或以非商业方式重新分发本软件及其修改版本。
+
+“非商业目的”指不以获取直接或间接经济利益为主要目的的用途，例如个人学习、技术研究、教学演示、非营利性内部使用或开源社区交流。
+
+二、禁止的行为
+未经版权所有者事先书面许可，不得将本软件或其任何部分（包括修改版本和编译产物）用于任何商业用途，包括但不限于：
+- 出售、出租、收费分发或作为付费产品/服务的一部分提供；
+- 嵌入商业软件或用于以营利为目的的对外产品、服务及商业交付；
+- 将本软件打包收费或变相收费。
+
+三、分发要求
+重新分发本软件源代码或编译产物时，必须保留上述版权声明、本协议全文以及第三方组件各自的许可证声明（见 third_party/ 目录与 docs/dependencies.md）。
+
+四、免责声明
+本软件按“原样”提供，不附带任何明示或默示的担保，包括但不限于适销性、特定用途适用性及不侵权担保。在任何情况下，版权所有者均不对因使用或无法使用本软件而产生的任何直接、间接、附带或后果性损害承担责任。
+
+---
+
+Non-Commercial License
+
+Copyright (c) 2026 管某 (sxhoio)
+
+Permission is hereby granted, free of charge, to use, copy, modify, and
+redistribute this software and its modifications solely for non-commercial
+purposes, provided that this copyright notice, this license text, and all
+third-party license notices (see third_party/ and docs/dependencies.md) are
+preserved in all copies or substantial portions of the software.
+
+Commercial use of this software or any derivative work—including selling,
+licensing for a fee, or incorporating it into commercial products or
+paid services—is prohibited without prior written permission from the
+copyright holder.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY,
+ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
