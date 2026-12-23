@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 
 namespace project::units {
 
@@ -93,6 +94,27 @@ std::vector<PropertyValue> ReadValues(const LIB_DATA_TYPE_INFO& type, const std:
     return values;
 }
 
+bool OwnsParent(std::uint32_t type) {
+    static std::map<const LIB_DATA_TYPE_INFO*, bool> known;
+    const LIB_DATA_TYPE_INFO* const info = HIWORD(type) > 1 ? access::FindComponentType(type) : nullptr;  // 1 是核心支持库
+    if (!info) {
+        return false;
+    }
+    const auto [place, added] = known.emplace(info, false);
+    if (added) {
+        Host host;
+        if (host.Create(*info, {}, 0, 0, 32, 32)) {
+            place->second = host.DestroysWindow();
+        }
+    }
+    return place->second;
+}
+
+bool CoversWindow(std::uint32_t type) {
+    const LIB_DATA_TYPE_INFO* const info = HIWORD(type) > 1 ? access::FindComponentType(type) : nullptr;
+    return info && LibraryText(info->m_szName) == "\xB4\xB0\xBF\xDA" "EX";  // GBK 的“窗口EX”
+}
+
 Host::~Host() {
     for (; !made_.empty(); made_.pop_back()) {
         DestroyWindow(made_.back());
@@ -120,6 +142,12 @@ HUNIT Host::Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::u
         made_.push_back(access::Field<HWND>(reinterpret_cast<const void*>(unit), kWindowHandle));
     }
     return unit;
+}
+
+bool Host::DestroysWindow() {
+    DestroyWindow(made_.back());
+    made_.pop_back();
+    return !IsWindow(window_);
 }
 
 }  // namespace project::units

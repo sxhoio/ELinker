@@ -2,6 +2,7 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "ide/page_writer.h"
@@ -15,7 +16,7 @@ struct Item {
     std::string_view name;
     std::string_view line;  // 声明所在的那一行
     int first_line;
-    int last_line;          // 含；不算末尾的空行
+    int last_line;          // 含；不算末尾的空行，但没有语句的子程序要算上声明后面的那一个，它是分隔
     bool is_sub;
 };
 
@@ -38,7 +39,7 @@ std::string AsciiLower(std::string_view text);
 //      少写了 IDE 会补上。
 // 对 UTF-8 和 GBK 都适用，换行是 \n 或 \r\n 都行。
 bool SameCode(std::string_view a, std::string_view b);
-// 第一处不同在两段代码里的行号，用来说明差异。没有对应的行时是 0。
+// 第一处不同在两段代码里的行号，用来说明差异。没有对应的行时是 0。有别的不同时不说空行。
 struct Difference {
     int line_a = 0;
     int line_b = 0;
@@ -60,7 +61,14 @@ std::string ShowMaskedSwitch(std::string_view text);
 // 被屏蔽的流程语句去掉行首行尾空格和屏蔽后的写法，没有屏蔽时返回空。UTF-8 和 GBK 都可以。
 std::string Unmask(std::string_view line);
 
+// 给没有写分隔的子程序补上声明和语句之间的那一个空行。用在整个重写的声明上：省掉分隔时，后面的空行都是内容。
+std::string AddGaps(std::string_view text);
+
+// 把第 first 行的空行挪到第 second 行后面，总行数不变。UTF-8 和 GBK 都可以。
+std::string MoveBlanks(std::string_view text, const std::vector<std::pair<int, int>>& moves);
+
 // 比较修改前后的整页文本，得出最小的声明块改动，并转成 GBK。
+// 分隔用的空行因为插入了别的行而不在原处时，会放回去，记在 change.moved 里，不会变成多出来的空行。
 // 有任何一处不能写入就返回原因，说明是第几行；可以写入时返回空。
 std::string PlanChange(project::PageType type, std::string_view old_text, std::string_view new_text,
                        project::PageChange& change);

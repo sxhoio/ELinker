@@ -9,6 +9,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -18,6 +20,7 @@
 #include "ide/code_text.h"
 #include "ide/entries.h"
 #include "ide/gbk.h"
+#include "ide/rename.h"
 #include "text.h"
 
 namespace project {
@@ -33,9 +36,15 @@ constexpr std::size_t kCaretRow = 0x74;
 constexpr std::size_t kCaretColumn = 0x78;
 constexpr std::size_t kSelectStart = 0x7C;    // 行内选择的起点
 constexpr std::size_t kCaretPosition = 0x80;  // 光标在行内的字符位置
-constexpr std::size_t kSelectionBytes = 0xC8;  // 选中的行的数据长度，0 表示没有选中整行
+constexpr std::size_t kSelection = 0xC0;       // 选中的行，若干对首行和末行
+constexpr std::size_t kSelectionBytes = 0xC8;  // 它的长度，0 表示没有选中整行
 
 constexpr std::uintptr_t kCurrentEditor = 0x675B44;  // 用户正在用的编辑器
+
+// 全部打开着的编辑器。
+std::span<void* const> OpenEditors() {
+    return {At<void* const*>(0x675B34), static_cast<std::size_t>(std::max(At<int>(0x675B38), 0))};
+}
 
 // 调用对象的虚函数，slot 是虚表里的字节偏移。
 template <class Result, class... Arguments>
@@ -53,8 +62,6 @@ int RowCount(void* editor) {
 // 把缓冲区里从 offset 起的 old_size 字节换成 data，并记入撤销。用在子程序的代码上，撤销和重做时 IDE 会自己重建索引。
 const auto ReplaceBytes = reinterpret_cast<void(__thiscall*)(entries::Buffer* code, int offset, int old_size, const void* data,
                                                              int size, std::uint32_t sub_id)>(0x50C440);
-// 按代码重建子程序的各个索引：行、流程块、引用。offset 不大于 0 时全部重建。
-const auto RebuildIndexes = reinterpret_cast<int(__thiscall*)(void* sub, int offset)>(0x4EBE10);
 // 代码里一个单元的字节数：语句的全部数据，或者 1 字节的标记。
 const auto GetUnitSize = reinterpret_cast<int(__stdcall*)(const char* unit)>(0x4EE210);
 // 内容变了以后重算布局并重画，all 为 1 时其他打开着的页也重画。
@@ -70,7 +77,6 @@ struct Signature {
 // 防止入口被别的插件改过。文件本身的 SHA-256 已经在 Enable 里核对过。
 const Signature kSignatures[] = {
     {0x50C440, {"\xA1\x5C\x62\x67\x00\x83\xEC\x18\x83\xF8\xFF\x53\x8B\x5C\x24\x20", 16}},
-    {0x4EBE10, {"\x6A\xFF\x68\x58\x11\x5F\x00\x64\xA1\x00\x00\x00\x00\x50\x64\x89", 16}},
     {0x4EE210, {"\x56\x8B\x74\x24\x08\x8A\x06\x50\xE8\x83\xFF\xFF\xFF\x83\xC4\x04", 16}},
     {0x4CA1A0, {"\x53\x56\x57\x8B\xF9\x8B\x07\xFF\x90\xDC\x00\x00\x00\x8B\x4F\x1C", 16}},
     {0x4922F0, {"\x53\x55\x56\x8B\x74\x24\x10\x83\xFE\xFF\x8B\xE9\x75\x21\x8B\x45", 16}},
@@ -318,11 +324,10 @@ private:
 
 Editor::Editor(PageId id) {
     void* const assembly = id.type == PageType::kCode ? Table(Part(kAssemblies)).find(id.object) : nullptr;
-    void** const editors = At<void**>(0x675B34);
-    for (int i = 0; i < At<int>(0x675B38); ++i) {
-        const auto& view = Field<entries::PageView>(editors[i], 0);
+    for (void* const editor : OpenEditors()) {
+        const auto& view = Field<entries::PageView>(editor, 0);
         if (view.type == static_cast<std::uint32_t>(id.type) && (!assembly || view.assembly == assembly)) {
-            editor_ = editors[i];
+            editor_ = editor;
             return;
         }
     }
@@ -435,7 +440,48 @@ private:
     POINT caret_{};
 };
 
-// 打开着的页的光标和滚动位置，修改后按行数变化移到对应的位置。
+using RowKeys = std::vector<std::string>;  // 每一行一项，内容相同就是同一行
+
+// 按先后顺序配对改动前后的行，尽量多配上。返回原来的每一行现在是第几行，被改掉或去掉的是 -1。
+std::vector<int> MatchRows(const RowKeys& before, const RowKeys& after) {
+    std::vector<int> result(before.size(), -1);
+    std::size_t first = 0;
+    std::size_t before_end = before.size();
+    std::size_t after_end = after.size();
+    for (; first < before_end && first < after_end && before[first] == after[first]; ++first) {
+        result[first] = static_cast<int>(first);
+    }
+    while (before_end > first && after_end > first && before[before_end - 1] == after[after_end - 1]) {
+        result[--before_end] = static_cast<int>(--after_end);
+    }
+    const std::size_t rows = before_end - first;
+    const std::size_t columns = after_end - first;
+    constexpr std::size_t kLimit = 1'000'000;  // 再多就不细分，中间整段都算改掉了
+    if (rows == 0 || columns == 0 || rows * columns > kLimit) {
+        return result;
+    }
+    // length(i, j) 是 before 从 i 起、after 从 j 起最多能配上几行。
+    std::vector<std::uint32_t> table((rows + 1) * (columns + 1));
+    const auto length = [&](std::size_t i, std::size_t j) -> std::uint32_t& { return table[i * (columns + 1) + j]; };
+    for (std::size_t i = rows; i-- > 0;) {
+        for (std::size_t j = columns; j-- > 0;) {
+            length(i, j) = before[first + i] == after[first + j] ? length(i + 1, j + 1) + 1
+                                                                 : std::max(length(i + 1, j), length(i, j + 1));
+        }
+    }
+    for (std::size_t i = 0, j = 0; i < rows && j < columns;) {
+        if (before[first + i] == after[first + j]) {
+            result[first + i++] = static_cast<int>(first + j++);
+        } else if (length(i + 1, j) >= length(i, j + 1)) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+    return result;
+}
+
+// 打开着的页的光标、选中的行和滚动位置，修改后跟着原来的那一行走。
 class Position {
 public:
     explicit Position(void* editor)
@@ -444,34 +490,94 @@ public:
           column_(Field<int>(editor, kCaretColumn)),
           select_start_(Field<int>(editor, kSelectStart)),
           position_(Field<int>(editor, kCaretPosition)),
-          top_(entries::GetScroll(editor, 1)) {}
-
-    // 从第 first 行起的 removed 行换成了 added 行。
-    void Shift(int first, int removed, int added) {
-        for (int* row : {&row_, &top_}) {
-            if (*row >= first + removed) {
-                *row += added - removed;
-            } else if (*row >= first) {
-                *row = std::min(*row, first + std::max(added - 1, 0));
-            }
+          top_(entries::GetScroll(editor, 1)) {
+        const auto* const rows = Field<const int*>(editor, kSelection);
+        for (std::uint32_t i = 0; i + 1 < Field<std::uint32_t>(editor, kSelectionBytes) / sizeof(int); i += 2) {
+            selected_.emplace_back(rows[i], rows[i + 1]);
         }
     }
+
+    // 有没有哪个位置在从第 first 行起的 count 行里。没有时不用逐行对照。
+    bool Within(int first, int count) const {
+        const auto within = [&](int begin, int end) { return begin < first + count && end >= first; };
+        return within(row_, row_) || within(top_, top_) ||
+               std::ranges::any_of(selected_, [&](const auto& each) { return within(each.first, each.second); });
+    }
+
+    // 从第 first 行起的 removed 行换成了 added 行，这些行里没有要跟着走的位置。
+    void Shift(int first, int removed, int added) {
+        Move(first, std::vector<int>(static_cast<std::size_t>(removed), -1), added);
+    }
+
+    // 从第 first 行起的 before 换成了 after。
+    void Follow(int first, const RowKeys& before, const RowKeys& after) {
+        Move(first, MatchRows(before, after), static_cast<int>(after.size()));
+    }
+
+    int row() const { return row_; }
 
     void Restore() const {
         entries::MoveCaret(editor_, row_, column_, 0, 1, 1);
         Field<int>(editor_, kSelectStart) = select_start_;
         Field<int>(editor_, kCaretPosition) = position_;
         entries::FixCaret(editor_, nullptr);
+        for (const auto& [first, last] : selected_) {
+            entries::SelectRows(editor_, first, last);
+        }
         entries::ScrollToRow(editor_, top_);
     }
 
 private:
+    // moved 是从第 first 行起的每一行现在是其中的第几行，-1 表示被改掉或去掉了。它们一共变成了 added 行。
+    void Move(int first, const std::vector<int>& moved, int added) {
+        const int removed = static_cast<int>(moved.size());
+        // 没变的那一行现在在哪里，被改掉或去掉时是 -1。
+        const auto find = [&](int row) {
+            if (row < first || row >= first + removed) {
+                return row < first ? row : row + added - removed;
+            }
+            const int at = moved[static_cast<std::size_t>(row - first)];
+            return at < 0 ? -1 : first + at;
+        };
+        // 选中的行只要有一行变了，或者中间多了、少了，就不再选着，免得用户接着删掉没看过的内容。
+        std::erase_if(selected_, [&](std::pair<int, int>& each) {
+            const int begin = find(each.first);
+            for (int row = each.first; row <= each.second; ++row) {
+                if (begin < 0 || find(row) != begin + row - each.first) {
+                    return true;
+                }
+            }
+            each = {begin, begin + each.second - each.first};
+            return false;
+        });
+        for (int* const row : {&row_, &top_}) {
+            if (const int found = find(*row); found >= 0) {
+                *row = found;
+                continue;
+            }
+            // 这一行自己变了，放到前后两个没变的行之间的对应位置。中间没有剩下的行时，放到后面那一行。
+            int above = *row - 1;
+            while (above >= first && find(above) < 0) {
+                --above;
+            }
+            int below = *row + 1;
+            while (find(below) < 0) {
+                ++below;
+            }
+            const int begin = above < first ? first : find(above) + 1;
+            const int end = find(below);
+            const int target = begin < end ? std::min(begin + *row - above - 1, end - 1) : begin;
+            *row = std::min(target, first + std::max(added - 1, 0));
+        }
+    }
+
     void* const editor_;
     int row_;
     int column_;
     int select_start_;
     int position_;
     int top_;
+    std::vector<std::pair<int, int>> selected_;  // 选中的几段行：首行和末行
 };
 
 // ---------------------------------------------------------------- 声明占的行
@@ -717,6 +823,18 @@ std::uint32_t BlockSize(const char* statement) {
                : 0;
 }
 
+// 子程序里每一行语句自己的数据，不含后面的标记。
+RowKeys CodeKeys(const void* sub) {
+    const std::string_view code = CodeOf(sub);
+    const int* const rows = Field<const int*>(sub, kRowOffsets);
+    RowKeys keys;
+    for (int i = 0; i < CodeRows(sub); ++i) {
+        const char* const unit = code.data() + rows[i];
+        keys.emplace_back(unit, IsStatement(*unit) ? static_cast<std::size_t>(GetUnitSize(unit)) : 1);
+    }
+    return keys;
+}
+
 // 参数和局部变量：work(编号, 名称)。
 template <class Work>
 void ForEachLocal(void* sub, Work work) {
@@ -821,6 +939,7 @@ bool Relocate(std::string& statement, const OldSub& source, void* target) {
 struct Composed {
     std::string code;
     std::vector<int> unmasked;  // 还要屏蔽的流程语句是第几行
+    std::vector<int> fresh;     // 新写的语句在 code 里的位置，不含空行
 };
 
 // 拼出子程序的新代码：parsed 是 IDE 解析新文本得到的，流程的结构以它为准；没改的语句用原来的数据；空行按要求补齐。
@@ -867,6 +986,8 @@ std::optional<Composed> Compose(std::string_view parsed, const std::vector<CodeL
         }
         if (line.masked && !reused) {
             result.unmasked.push_back(static_cast<int>(i));
+        } else if (!reused && IsStatement(statement[0])) {
+            result.fresh.push_back(static_cast<int>(result.code.size()));
         }
         result.code += statement;
         ends.push_back(result.code.size());
@@ -893,11 +1014,11 @@ std::optional<Composed> Compose(std::string_view parsed, const std::vector<CodeL
     return result;
 }
 
-// 把子程序的代码换成 code，只记录和替换有变化的一段。返回编辑器里从第几行语句起、换掉了几行。
-std::pair<int, int> ReplaceCode(const Slot& slot, std::string_view code) {
+// 把子程序的代码换成 code，只记录和替换有变化的一段。
+void ReplaceCode(const Slot& slot, std::string_view code) {
     const std::string_view old = CodeOf(slot.sub);
     if (old == code) {
-        return {0, 0};
+        return;
     }
     // 去掉两头相同的部分，都退到一行的边界上。
     const auto same = [&](std::size_t limit, auto a, auto b) {
@@ -920,16 +1041,10 @@ std::pair<int, int> ReplaceCode(const Slot& slot, std::string_view code) {
     for (std::size_t i = units.size(); i-- > 0 && units[i].begin >= old.size() - tail;) {
         end = units[i].begin;
     }
-    const int* const rows = Field<const int*>(slot.sub, kRowOffsets);
-    const auto row_at = [&](std::size_t offset) {
-        return static_cast<int>(std::lower_bound(rows, rows + CodeRows(slot.sub), static_cast<int>(offset)) - rows);
-    };
-    const std::pair<int, int> changed{row_at(begin), row_at(end) - row_at(begin)};
     const std::string_view replacement = code.substr(begin, code.size() - (old.size() - end) - begin);
     ReplaceBytes(&Field<entries::Buffer>(slot.sub, kCode), static_cast<int>(begin), static_cast<int>(end - begin),
                  replacement.data(), static_cast<int>(replacement.size()), slot.id);
-    RebuildIndexes(slot.sub, -1);
-    return changed;
+    entries::RebuildIndexes(slot.sub, -1);
 }
 
 // 屏蔽刚写入的流程语句。lines 是子程序里的第几行语句。有不能屏蔽的就返回第一条，没有时为空。
@@ -1090,6 +1205,131 @@ std::vector<SubStep> PlanSteps(const BlockChange& change, std::vector<SubChange>
     return steps;
 }
 
+// ---------------------------------------------------------------- 名称指向谁
+
+struct Declared {
+    std::uint32_t id;
+    std::string name;
+};
+
+// 一页里的全部声明，不含参数、局部变量和 DLL 命令的参数。
+std::vector<Declared> DeclaredIn(PageId id) {
+    std::vector<Declared> found;
+    const auto add_vars = [&](void* records) {
+        for (int i = 0; i < RecordCount(records); ++i) {
+            const auto [number, name] = VarAt(records, i);
+            found.push_back({number, name});
+        }
+    };
+    if (id.type == PageType::kCode) {
+        if (void* const assembly = Table(Part(kAssemblies)).find(id.object)) {
+            add_vars(&Field<std::byte>(assembly, 0x0C));
+            const Table subs(Part(kSubs));
+            for (std::uint32_t i = 0; i < subs.count; ++i) {
+                if (Field<std::uint32_t>(subs.object(i), 0x0C) == id.object) {
+                    found.push_back({subs.ids[i], std::string(Text(subs.object(i), 0))});
+                }
+            }
+        }
+    } else if (id.type == PageType::kGlobalVar) {
+        add_vars(Part(kGlobalVars));
+    } else {
+        const Table table(Part(id.type == PageType::kDataType ? kDataTypes : kDllCommands));
+        for (std::uint32_t i = 0; i < table.count; ++i) {
+            found.push_back({table.ids[i], std::string(Text(table.object(i), 0))});
+            if (id.type == PageType::kDataType) {
+                add_vars(&Field<std::byte>(table.object(i), 0x0C));
+            }
+        }
+    }
+    return found;
+}
+
+// 用户正在里面打字的是哪一页。
+std::optional<PageId> TypingPage(const UndoPoint& point) {
+    if (!point.typing()) {
+        return std::nullopt;
+    }
+    const auto& view = Field<entries::PageView>(point.typing(), 0);
+    PageId page{static_cast<PageType>(view.type), 0};
+    const Table assemblies(Part(kAssemblies));
+    for (std::uint32_t i = 0; i < assemblies.count && page.type == PageType::kCode; ++i) {
+        page.object = assemblies.object(i) == view.assembly ? assemblies.ids[i] : page.object;
+    }
+    return page;
+}
+
+// 编辑器的第 row 行是一条还是原文的语句时，返回子程序的编号、语句在代码里的位置和文字。
+struct LooseRow {
+    std::pair<std::uint32_t, int> place;
+    std::string text;
+};
+std::optional<LooseRow> LooseAt(void* editor, int row) {
+    if (Field<entries::PageView>(editor, 0).type != static_cast<std::uint32_t>(PageType::kCode)) {
+        return std::nullopt;
+    }
+    for (const Slot& slot : BlockSlots({PageType::kCode, 0}, editor)) {
+        const int index = row - (slot.row + slot.rows - (slot.folded ? 0 : CodeRows(slot.sub)));
+        if (row < slot.row || row >= slot.row + slot.rows || index < 0) {
+            continue;
+        }
+        const int offset = Field<const int*>(slot.sub, 0x60)[index];
+        const char* const statement = CodeOf(slot.sub).data() + offset;
+        constexpr int kHead = 13;
+        if (!(Field<std::uint16_t>(statement, 7) & 0x40) || entries::GetStatementSize(statement) <= kHead) {
+            return std::nullopt;
+        }
+        return LooseRow{{slot.id, offset}, statement + kHead};
+    }
+    return std::nullopt;
+}
+
+// 比较写入前后的声明，得出哪些是新加的，哪些被换掉以后编号变了、名称没变。
+void CompareDeclared(PageId id, const std::vector<Declared>& before, BindRequest& request) {
+    const std::vector<Declared> after = DeclaredIn(id);
+    const auto ids = [](const std::vector<Declared>& list) {
+        std::set<std::uint32_t> found;
+        for (const Declared& each : list) {
+            found.insert(each.id);
+        }
+        return found;
+    };
+    const std::set<std::uint32_t> old_ids = ids(before);
+    const std::set<std::uint32_t> new_ids = ids(after);
+    std::map<std::string, std::vector<std::uint32_t>> gone;  // 名称前面加上种类
+    const auto key = [](const Declared& each) { return static_cast<char>(each.id >> 24) + names::Fold(each.name); };
+    for (const Declared& each : before) {
+        if (!new_ids.contains(each.id)) {
+            gone[key(each)].push_back(each.id);
+        }
+    }
+    constexpr std::uint32_t kSubKind = 0x04;
+    for (const Declared& each : after) {
+        if (old_ids.contains(each.id) || each.name.empty()) {
+            continue;
+        }
+        request.declared.push_back(each.name);
+        const auto old = gone.find(key(each));
+        if (old != gone.end() && old->second.size() == 1 && id.type != PageType::kDataType) {
+            request.replaced[old->second.front()] = each.id;
+            gone.erase(old);
+        } else if (each.id >> 24 == kSubKind) {
+            request.added.push_back(each.id);
+        }
+    }
+}
+
+// 检查语句以后，除了有几行重新排版，别的都不能变。
+bool OnlyReformatted(std::string_view before, std::string_view after, int checked) {
+    const auto a = code_text::Lines(before);
+    const auto b = code_text::Lines(after);
+    int changed = 0;
+    for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        changed += a[i] != b[i];
+    }
+    return a.size() == b.size() && changed <= checked;
+}
+
 // 数据类型和 DLL 命令：插入点就是选中的第一项，选中的会被删掉。
 void ChangeObjects(PageId id, void* editor, Slots slots, Range range, bool insert, Package& package) {
     if (slots.empty()) {
@@ -1184,31 +1424,35 @@ std::string View(void* editor) {
 }
 
 // 最近一步是用户在光标所在的地方改的，或者他刚撤销了在这里改的一步。改完离开了这一行的不算。
-bool EditedHere(void* editor) {
+// moved 为真时，改完以后在这一格里移动过光标，或者又去改了别的页的也算。
+bool EditedHere(void* editor, bool moved = false) {
     // 视图状态：页、行、列，然后是 4 字节的选择起点和 4 字节的光标位置，再后面是选中的行。
     constexpr std::size_t kPosition = 8;
+    constexpr std::size_t kPage = 5;  // 1 字节类型，4 字节编号
     const std::string view = View(editor);
     if (Field<std::uint32_t>(editor, kSelectionBytes) != 0 || view.size() < kPosition) {
         return false;
     }
     const std::string_view cell = std::string_view(view).substr(0, view.size() - kPosition);
+    const auto is_here = [&](std::string_view state) { return moved ? state.starts_with(cell) : state == view; };
     const auto by_user = [&](const Step& step) {
         return !step.own && (step.new_row || (step.begun.starts_with(cell) && step.ended.starts_with(cell)));
     };
     const std::string_view log(UndoLog().data, UndoLog().length);
     const auto position = static_cast<std::size_t>(std::max(UndoPosition(), 0));
     std::size_t at = 0;
+    bool here = false;
     while (at < position) {
         const std::optional<Step> done = NextStep(log, at);
         if (!done) {
             return false;
         }
-        if (at == position && done->ended == view && by_user(*done)) {
-            return true;
+        if (moved ? done->ended.starts_with(cell.substr(0, kPage)) : at == position) {
+            here = is_here(done->ended) && by_user(*done);
         }
     }
-    const std::optional<Step> undone = NextStep(log, at);
-    return undone && undone->begun == view && by_user(*undone);
+    const std::optional<Step> undone = here ? std::nullopt : NextStep(log, at);
+    return here || (undone && is_here(undone->begun) && by_user(*undone));
 }
 
 struct Typing {
@@ -1244,6 +1488,32 @@ bool IsTyping(void* editor) {
         g_typing = {std::move(state), GetTickCount64()};
     }
     return GetTickCount64() - g_typing.since < kPause;
+}
+
+// 用户在各个打开着的页里最近打的字，还是原文的一条语句。
+std::map<void*, std::string> g_unfinished;
+
+// 我们写入以后就看不出光标所在的行是谁打的了，所以每次写入之前记下。
+void NoteUnfinished() {
+    const std::span<void* const> editors = OpenEditors();
+    std::erase_if(g_unfinished, [&](const auto& each) { return std::ranges::find(editors, each.first) == editors.end(); });
+    for (void* const editor : editors) {
+        if (std::optional<LooseRow> row = LooseAt(editor, Field<int>(editor, kCaretRow)); row && EditedHere(editor, true)) {
+            g_unfinished[editor] = std::move(row->text);
+        }
+    }
+}
+
+// 各个打开着的页里，光标还停在上面、用户没写完的语句。AI 写的不算。written 是刚写入的页，它的光标还没放回去，应该在第 row 行。
+std::vector<std::pair<std::uint32_t, int>> UnfinishedRows(const void* written = nullptr, int row = 0) {
+    std::vector<std::pair<std::uint32_t, int>> places;
+    for (const auto& [editor, text] : g_unfinished) {
+        const std::optional<LooseRow> now = LooseAt(editor, editor == written ? row : Field<int>(editor, kCaretRow));
+        if (now && now->text == text) {
+            places.push_back(now->place);
+        }
+    }
+    return places;
 }
 
 bool Overlaps(const Slots& slots, Range range, int row) {
@@ -1282,6 +1552,7 @@ UndoPoint::UndoPoint()
         redo_ = std::string_view(log.data, log.length).substr(static_cast<std::size_t>(position_));
         void* const current = At<void*>(kCurrentEditor);
         typing_ = current && IsTyping(current) ? current : nullptr;
+        NoteUnfinished();
     });
 }
 
@@ -1299,7 +1570,8 @@ UndoPoint::~UndoPoint() {
 }
 
 void UndoPoint::Return() {
-    if (At<int>(kUndoTransaction) != -1) {  // 中途出错。先提交，已经做了的才能撤销
+    const bool midway = At<int>(kUndoTransaction) != -1;  // 中途出错
+    if (midway) {  // 先提交，已经做了的才能撤销
         entries::CommitUndo(entries::kUndo, nullptr);
     }
     while (UndoPosition() > position_) {
@@ -1315,9 +1587,17 @@ void UndoPoint::Return() {
         entries::AppendBuffer(&UndoLog(), redo_.data(), static_cast<int>(redo_.size()));
         Field<int>(kProject, kForceModified) = forced_;
     }
+    if (midway) {
+        // IDE 换语句的数据时，先换数据，再改行、引用的位置表。在这中间出错，撤销只还原数据，位置表就不完整了。
+        const Table subs(Part(kSubs));
+        for (std::uint32_t i = 0; i < subs.count; ++i) {
+            entries::RebuildIndexes(subs.object(i), -1);
+        }
+    }
 }
 
 void UndoPoint::Crashed(const char* action, DWORD code, FunctionRef<bool()> same) {
+    ClearBusyFlags();
     bool restored = false;
     guard::Run([&] {
         Return();
@@ -1341,18 +1621,24 @@ std::string RowText(void* editor, int row) {
     return RowTextOf(editor, row);
 }
 
-WriteResult WritePage(PageId id, const std::string& expected, const PageChange& change, const std::string& wanted) {
+namespace {
+
+// bind 为假时，新写的语句都留着原文。
+WriteResult Write(PageId id, const std::string& expected, const PageChange& change, const std::string& requested, bool bind) {
     CheckWritable();
     if (const std::uintptr_t address = ChangedEntry()) {
         char message[120];
         std::snprintf(message, sizeof(message), "内部入口 0x%08X 和预期不同，可能被其他插件改过，不能修改代码", static_cast<unsigned>(address));
         throw Error(Reason::kDisabled, message);
     }
-    WriteResult result{false, {}};
+    const std::string wanted = code_text::MoveBlanks(requested, change.moved);
+    WriteResult result{false, {}, {}};
     std::string problem;
     Reason reason = Reason::kUnsupported;
     bool touched = false;
+    bool misread = false;  // 检查语句以后，内容和检查前不是一回事
     UndoPoint point;
+    const ExactNames exact;
     const auto unchanged = [&] {
         std::string text;
         return FormatPage(id, text) && text == expected;
@@ -1433,6 +1719,8 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
             return;
         }
 
+        const std::vector<Declared> declared = DeclaredIn(id);
+        BindRequest names;
         touched = true;
         const PauseDrawing pause(editor);
         Position position(editor);
@@ -1441,13 +1729,29 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
             BeginOwnStep(view.get());
         }
         entries::ClearSelection(editor, nullptr, 1, 0);
-        // 记录行数变化，好把用户的光标移到对应的位置。
+        // 对照改动前后的行，好让用户的光标留在原来的那一行。
+        const auto follow = [&](int first, int removed, auto keys, auto count, auto work) {
+            const bool within = !page.hidden() && position.Within(first, removed);
+            const RowKeys before = within ? keys(first, removed) : RowKeys();
+            work();
+            if (within) {
+                position.Follow(first, before, keys(first, count()));
+            } else {
+                position.Shift(first, removed, count());
+            }
+        };
+        const auto row_texts = [&](int first, int count) {
+            RowKeys texts;
+            for (int row = first; row < first + count; ++row) {
+                texts.push_back(RowTextOf(editor, row));
+            }
+            return texts;
+        };
         const auto apply = [&](const Slots& before, Range part, int empty_row, auto work) {
             const int rows = RowCount(editor);
             const int first = part.begin < static_cast<int>(before.size()) ? before[part.begin].row : EndRow(before, empty_row);
             const int removed = part.end > part.begin ? before[part.end - 1].row + before[part.end - 1].rows - first : 0;
-            work();
-            position.Shift(first, removed, removed + RowCount(editor) - rows);
+            follow(first, removed, row_texts, [&] { return removed + RowCount(editor) - rows; }, work);
         };
         if (!change.vars.empty()) {
             apply(var_slots, *var_range, kEmptyTableHead,
@@ -1467,8 +1771,13 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
             if (step->code) {
                 const Slot& slot = slots[static_cast<std::size_t>(part.begin)];
                 const int rows = CodeRows(slot.sub);
-                const auto [first, removed] = ReplaceCode(slot, step->code->code);
-                position.Shift(slot.row + slot.rows - rows + first, removed, removed + CodeRows(slot.sub) - rows);
+                follow(slot.row + slot.rows - rows, rows, [&](int, int) { return CodeKeys(slot.sub); },
+                       [&] { return CodeRows(slot.sub); }, [&] { ReplaceCode(slot, step->code->code); });
+                if (!step->code->fresh.empty() && step->code->unmasked.empty()) {
+                    names.code.push_back({slot.id, step->code->fresh});
+                } else if (!step->code->fresh.empty()) {
+                    names.code.push_back({slot.id, {}});  // 屏蔽以后位置会变
+                }
                 RefreshEditor(editor, 1, 0);
                 mask(part.begin, *step->code);
                 continue;
@@ -1483,6 +1792,7 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
                     if (code) {  // 对不上时不用管，下面核对结果时会发现
                         ReplaceCode(slot, code->code);
                         mask(index, *code);
+                        names.code.push_back({slot.id, {}});
                     }
                 }
                 RefreshEditor(editor, 1, 0);
@@ -1498,6 +1808,25 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
                 }
             });
         }
+        FormatPage(id, result.text);
+        result.matched = unchecked.empty() && code_text::SameCode(result.text, wanted);
+        if (result.matched && bind) {
+            CompareDeclared(id, declared, names);
+            names.typing = TypingPage(point);
+            names.carets = UnfinishedRows(editor, position.row());
+            BindResult bound = BindNames(names);
+            std::string text;
+            if (bound.checked > 0) {
+                RefreshEditor(editor, 1, 0);
+                if (current && current != editor && Field<entries::PageView>(current, 0).type != static_cast<std::uint32_t>(PageType::kForm)) {
+                    entries::FixCaret(current, nullptr);  // 光标所在的行可能重新排版了
+                }
+            }
+            misread = !bound.ok || (bound.checked > 0 && !(FormatPage(id, text) && OnlyReformatted(result.text, text, bound.checked)));
+            result.matched = !misread;
+            result.text = bound.checked > 0 ? std::move(text) : std::move(result.text);
+            result.notes = std::move(bound.notes);
+        }
         entries::ClearSelection(editor, nullptr, 1, 0);
         entries::FixCaret(editor, nullptr);
         if (!page.hidden()) {
@@ -1507,9 +1836,6 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
             ViewState view(editor);
             entries::CommitUndo(entries::kUndo, view.get());
         }
-
-        FormatPage(id, result.text);
-        result.matched = unchecked.empty() && code_text::SameCode(result.text, wanted);
         if (!result.matched) {
             point.Return();
             if (!unchanged()) {
@@ -1530,6 +1856,62 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
     if (!problem.empty()) {
         throw Error(reason, problem);
     }
+    return misread ? Write(id, expected, change, requested, false) : result;
+}
+
+}  // namespace
+
+WriteResult WritePage(PageId id, const std::string& expected, const PageChange& change, const std::string& requested) {
+    return Write(id, expected, change, requested, true);
+}
+
+WriteResult CheckNewPage(PageId id, const std::string& text) {
+    WriteResult result{true, text, {}};
+    if (ChangedEntry() != 0) {
+        return result;  // 留着原文
+    }
+    bool same = true;
+    bool touched = false;
+    const int position = UndoPosition();
+    UndoPoint point;
+    const ExactNames exact;
+    const auto unchanged = [&] {
+        std::string now;
+        return FormatPage(id, now) && now == text;
+    };
+    const DWORD code = guard::Run([&] {
+        BindRequest names;
+        CompareDeclared(id, {}, names);
+        names.typing = TypingPage(point);
+        names.carets = UnfinishedRows();
+        for (const std::uint32_t sub : names.added) {
+            names.code.push_back({sub, {}});
+        }
+        touched = true;
+        BeginOwnStep(nullptr);
+        BindResult bound = BindNames(names);
+        entries::RefreshEditors(kHost, 0, nullptr, 0, 0);
+        entries::CommitUndo(entries::kUndo, nullptr);
+        if (!bound.ok || !FormatPage(id, result.text) || !OnlyReformatted(text, result.text, bound.checked)) {
+            point.Return();
+            same = unchanged();
+            result.text = text;
+        } else {
+            result.notes = std::move(bound.notes);
+        }
+    });
+    if (code != 0) {
+        if (touched) {
+            point.Crashed("检查新页的语句", code, unchanged);
+        }
+        Fail("检查新页的语句", code, false);
+    }
+    if (!same) {
+        throw Error(Reason::kFailed, "检查新页的语句以后，没能恢复原来的内容。请让用户检查这一页，必要时用备份恢复");
+    }
+    if (UndoPosition() > position) {
+        JoinLastSteps();
+    }
     return result;
 }
 
@@ -1549,7 +1931,7 @@ void RestoreBlankLines(entries::Package& package, const std::string& source) {
             auto& buffer = Field<entries::Buffer>(sub, kCode);
             entries::FreeBuffer(&buffer);
             entries::AppendBuffer(&buffer, code->code.data(), static_cast<int>(code->code.size()));
-            RebuildIndexes(sub, -1);
+            entries::RebuildIndexes(sub, -1);
         }
     }
 }

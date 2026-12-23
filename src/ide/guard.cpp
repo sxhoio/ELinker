@@ -19,4 +19,12 @@ DWORD Run(void (*work)(void*), void* context) {
     return 0;
 }
 
+void Finally(void (*work)(void*), void* context, void (*last)(void*), void* last_context) {
+    __try {
+        work(context);
+    } __finally {
+        last(last_context);
+    }
+}
+
 }  // namespace guard

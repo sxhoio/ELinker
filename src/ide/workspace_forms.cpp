@@ -226,7 +226,8 @@ project::FormServices Workspace::FormServicesOf() {
 
 // ---------------------------------------------------------------- 接口
 
-forms::View Workspace::ReadForm(const std::string& form, const std::vector<std::string>& components) {
+forms::View Workspace::ReadForm(const std::string& form,
+                                const std::function<std::vector<std::uint32_t>(const forms::View&)>& choose) {
     const Target target = FindForm(form);
     forms::View view;
     std::vector<project::ComponentKind> kinds = main_thread_.Call([&] {
@@ -234,23 +235,12 @@ forms::View Workspace::ReadForm(const std::string& form, const std::vector<std::
         return project::DescribeKinds(view.data);
     });
     view.form = project::ParseForm(view.data);
-    std::vector<std::uint32_t> wanted;
-    const auto& all = view.form.components;
-    for (const std::string& name : components) {
-        const std::string folded = code_text::AsciiLower(name);
-        auto found = std::ranges::find_if(all, [&](const project::FormItem& item) {
-            return code_text::AsciiLower(GbkToUtf8(&item == &all.front() ? view.data.name : item.name)) == folded;
-        });
-        while (found != all.end() && std::ranges::find(wanted, found->id) == wanted.end()) {
-            wanted.push_back(found->id);
-            found = found->parent ? std::ranges::find(all, found->parent, &project::FormItem::id) : all.end();
-        }
-    }
     std::vector<std::string> digests;
     forms::Version version = VersionOf(view.data, &digests);
     view.hash = version.hash;
     Remember(std::move(version));
-    if (components.empty() || !wanted.empty()) {
+    const std::vector<std::uint32_t> wanted = choose(view);
+    if (!wanted.empty()) {  // 空的交给 PropertyReader 会变成全部都读
         project::PropertyReader reader(view.data, digests, std::move(kinds), wanted);
         while (!reader.done()) {  // 组件多时分几次读，让 IDE 有机会处理别的消息
             main_thread_.Call([&] { return reader.Read(kReadBudget), true; });
@@ -328,6 +318,7 @@ forms::Written Workspace::EditForm(const std::string& form, const std::string& h
             continue;
         }
         DescribeSteps(plan, data, changed.references, written);
+        std::ranges::move(changed.notes, std::back_inserter(written.notes));
         for (const std::string& line : changed.unclear) {
             written.notes.push_back("这一行本来就有错，看不出指向谁，名称没有改：" + line);
         }
@@ -417,6 +408,7 @@ forms::Written Workspace::AddForm(const forms::NewForm& form) {
         forms::Written written;
         Describe(plan, written);
         DescribeSteps(plan, data, changed.references, written);
+        std::ranges::move(changed.notes, std::back_inserter(written.notes));
         written.assembly = GbkToUtf8(changed.data.assembly);
         written.backup = backup;
         forms::Version version = VersionOf(changed.data);

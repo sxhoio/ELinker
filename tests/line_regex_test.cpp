@@ -1,6 +1,8 @@
 #include "check.h"
 #include "line_regex.h"
 
+#include <detours.h>
+
 #include <psapi.h>
 
 #include <chrono>
@@ -18,19 +20,42 @@ std::vector<int> Lines(const std::string& pattern, const std::string& text, bool
     return lines;
 }
 
-// 返回错误说明，并打印用时；没出错返回空串。
-std::string Failure(const std::string& pattern, const std::string& text) {
-    const auto begin = std::chrono::steady_clock::now();
+// 本线程用掉的 CPU 时间。查耗时用它：电脑很忙时墙上时间会变长，它不会跟着变。
+std::chrono::milliseconds CpuTime() {
+    FILETIME created, exited, kernel, user;
+    GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user);
+    const auto ticks = [](FILETIME time) {
+        return (static_cast<unsigned long long>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+    };
+    return std::chrono::milliseconds((ticks(kernel) + ticks(user)) / 10000);
+}
+
+// 不是在测时间上限的用例用它：产品的上限按墙上时间算，电脑很忙时会提前到。
+constexpr std::chrono::milliseconds kAmple{60'000};
+
+// 返回错误说明，并打印用掉的 CPU 时间；没出错返回空串。
+std::string Failure(const std::string& pattern, const std::string& text,
+                    std::chrono::milliseconds limit = LineRegex::kTimeLimit, int max_cpu_ms = 2000) {
+    const auto begin = CpuTime();
     std::string message;
     try {
-        Lines(pattern, text);
+        LineRegex({pattern}, false, limit).Find(text);
     } catch (const LineRegex::Error& error) {
         message = error.what();
     }
-    const auto used = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin);
+    const auto used = CpuTime() - begin;
     std::printf("     %s -> %lld ms %s\n", pattern.substr(0, 40).c_str(), used.count(), message.c_str());
-    CHECK(used.count() < 2000);
+    CHECK(used.count() < max_cpu_ms);
     return message;
+}
+
+// 很长的行要能匹配成功，而且用的 CPU 时间在产品的时间上限以内。
+bool MatchesFirstLine(const std::string& pattern, const std::string& text) {
+    const auto begin = CpuTime();
+    const bool found = LineRegex({pattern}, false, kAmple).Find(text).contains(1);
+    const auto used = CpuTime() - begin;
+    std::printf("     %s -> %lld ms\n", pattern.c_str(), used.count());
+    return found && used < LineRegex::kTimeLimit;
 }
 
 SIZE_T PrivateBytes() {
@@ -43,7 +68,30 @@ bool Has(const std::string& text, const char* part) { return text.find(part) != 
 
 }  // namespace
 
-int main() {
+// 装成没有 ICU 的旧系统：Windows 7 不装补丁时，不认识“只从系统目录加载”这个标志，会直接报参数错误。
+auto g_load_library = LoadLibraryExW;
+HMODULE WINAPI OldLoadLibrary(LPCWSTR name, HANDLE file, DWORD flags) {
+    if (flags & LOAD_LIBRARY_SEARCH_SYSTEM32) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    return g_load_library(name, file, flags);
+}
+
+int TestWithoutIcu() {
+    DetourTransactionBegin();
+    DetourAttach(&g_load_library, OldLoadLibrary);
+    CHECK(DetourTransactionCommit() == NO_ERROR);
+    const std::string message = Failure("a", "a");
+    CHECK(Has(message, "Windows 10") && Has(message, "去掉 regex"));
+    CHECK(Failure("(", "a") == message);  // 每次都要说清楚，不只是第一次
+    return Failures();
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--no-icu") {
+        return TestWithoutIcu();  // ICU 加载后会一直留着，所以要单独一个进程
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     SetConsoleOutputCP(CP_UTF8);
 
@@ -102,10 +150,10 @@ int main() {
     // 超长的行。
     {
         const std::string huge(2'000'000, 'a');
-        CHECK(Lines("b$", huge + "b") == std::vector<int>{1});
-        CHECK(Lines("^a+$", std::string(200'000, 'a')) == std::vector<int>{1});
-        CHECK(Has(Failure("^a+$", huge), "内存上限"));
-        CHECK(Has(Failure("^(a|b)*$", huge), "内存上限"));
+        CHECK(MatchesFirstLine("b$", huge + "b"));
+        CHECK(MatchesFirstLine("^a+$", std::string(200'000, 'a')));
+        CHECK(Has(Failure("^a+$", huge, kAmple), "内存上限"));
+        CHECK(Has(Failure("^(a|b)*$", huge, kAmple), "内存上限"));
     }
 
     // 非法写法：说明是第几个、哪个位置。
@@ -129,7 +177,8 @@ int main() {
     CHECK(Has(Failure("a*a*a*a*b", many), "时间上限"));
     CHECK(Has(Failure(".*.*.*=.*x", std::string(20000, '=')), "时间上限"));
     CHECK(Has(Failure("a.*b", std::string(300'000, 'a')), "时间上限"));
-    CHECK(Has(Failure("^(a+)\\1+b", std::string(100'000, 'a')), "上限"));
+    // 反向引用每一步要比较很长一段，ICU 隔很多步才回调一次，所以超过时间上限后还要多跑一阵。
+    CHECK(Has(Failure("^(a+)\\1+b", std::string(100'000, 'a'), LineRegex::kTimeLimit, 4000), "上限"));
     CHECK(Has(Failure("(?:(?:(?:a?){100}){100}){100}b", many), "上限"));
     CHECK(Has(Failure("x*", std::string(3'000'000, 'a')), "") );
 
@@ -137,7 +186,7 @@ int main() {
     {
         LineRegex regex({"(a+)+$"}, false, std::chrono::milliseconds(200));
         const std::string page = std::string(18, 'a') + "!\n";
-        const auto begin = std::chrono::steady_clock::now();
+        const auto begin = CpuTime();
         bool stopped = false;
         for (int i = 0; i < 100'000 && !stopped; ++i) {
             try {
@@ -146,7 +195,7 @@ int main() {
                 stopped = true;
             }
         }
-        const auto used = std::chrono::steady_clock::now() - begin;
+        const auto used = CpuTime() - begin;
         CHECK(stopped);
         CHECK(used < std::chrono::milliseconds(600));
     }

@@ -1,6 +1,6 @@
 #include "ide/rename.h"
 
-#include <windows.h>
+#include <epl_sdk.h>
 
 #include <algorithm>
 #include <cstring>
@@ -116,6 +116,18 @@ std::vector<Token> Tokens(std::string_view line) {
         last = mark == '.' || mark == '&' || mark == '#' ? mark : '\0';
     }
     return tokens;
+}
+
+std::size_t RemarkBegin(std::string_view text) {
+    bool in_text = false;
+    for (std::size_t i = 0; i < text.size(); i += CharSize(text, i)) {
+        const char mark = Punctuation(CodeAt(text, i));
+        if (mark == '\'' && !in_text) {
+            return i;
+        }
+        in_text ^= mark == '"';
+    }
+    return text.size();
 }
 
 std::string Fold(std::string_view text) {
@@ -374,9 +386,10 @@ struct Sub {
     int offset(int index) const { return Field<const int*>(object, 0x60)[index]; }
     const char* data(int index) const { return code().data() + offset(index); }
     // 还是原文、没有检查过的语句的文字；检查过的返回空。
-    std::string_view loose(int index) const {
-        const char* statement = data(index);
-        const bool unchecked = entries::GetStatementSize(statement) > 13 && Field<std::uint16_t>(statement, 7) & 0x40;
+    std::string_view loose(int index) const { return loose_at(offset(index)); }
+    std::string_view loose_at(int at) const {
+        const char* statement = code().data() + at;
+        const bool unchecked = Field<std::uint16_t>(statement, 7) & 0x40 && entries::GetStatementSize(statement) > 13;
         return unchecked ? std::string_view(statement + 13, std::strlen(statement + 13)) : std::string_view();
     }
 };
@@ -388,6 +401,35 @@ std::vector<Sub> AllSubs() {
         subs.push_back({table.ids[i], table.object(i)});
     }
     return subs;
+}
+
+// 依次处理代码里的每条语句：work(位置, 长度)。skip_blocks 为真时跳过整块屏蔽的代码：它前面的注释里记着长度，
+// 里面的语句变长就对不上了。work 里不能改变语句的长度。
+template <class Work>
+void ForEachStatement(std::string_view code, bool skip_blocks, Work work) {
+    constexpr std::uint16_t kBlock = 0x08;
+    for (std::size_t at = 0; at < code.size();) {
+        const char mark = code[at];
+        if (mark != 0x6A && mark != 0x6B && mark != 0x6C && mark != 0x6E && mark != 0x70 && mark != 0x71) {
+            ++at;
+            continue;
+        }
+        const char* const statement = &code[at];
+        const auto size = static_cast<std::size_t>(entries::GetStatementSize(statement));
+        work(static_cast<int>(at), size);
+        const bool block = Field<std::uint16_t>(statement, 5) == 0xFFFF && Field<std::uint16_t>(statement, 7) & kBlock;
+        at += size + (skip_blocks && block ? Field<std::uint32_t>(statement, 1) : 0);
+    }
+}
+
+// 换掉一条语句的数据，并记入撤销。
+void ReplaceData(const Sub& sub, int offset, const std::string& data) {
+    entries::Buffer buffer;
+    entries::InitBuffer(&buffer);
+    if (entries::AppendBuffer(&buffer, data.data(), static_cast<int>(data.size()))) {
+        entries::ReplaceStatement(sub.id, sub.object, offset, &buffer);
+    }
+    entries::FreeBuffer(&buffer);
 }
 
 struct Lost {
@@ -406,13 +448,19 @@ std::vector<Lost> LostNames() {
     return found;
 }
 
+// 声明删掉以后又撤销回来的，编号还留在对照表里，但是并没有失效。
+bool IsBack(std::uint32_t id) {
+    return Table(Part(kSubs)).find(id) || Table(Part(kDllCommands)).find(id);
+}
+
 bool IsClass(std::uint32_t assembly) {
     return assembly >> 28 == 4;  // 普通程序集是 0，窗口程序集是 1
 }
 
-// 各个窗口程序集里的事件子程序可以同名，例如几个窗口都有“_按钮1_被单击”。
+// 各个窗口程序集里的事件子程序可以同名，例如几个窗口都有“_按钮1_被单击”。程序的入口只能有一个。
 bool AreEventTwins(std::uint32_t assembly, std::uint32_t other, std::string_view name) {
-    return assembly != other && assembly >> 28 == 1 && other >> 28 == 1 && name.starts_with('_');
+    static const std::string entry = ToGbk(L"_启动子程序");
+    return assembly != other && assembly >> 28 == 1 && other >> 28 == 1 && name.starts_with('_') && name != entry;
 }
 
 // 按名称关联时能互相代替的归为一组，例如删掉 DLL 命令后又建了同名的子程序。
@@ -596,20 +644,6 @@ struct Parsed {
     std::string data;  // 正式语句的内容，里面用编号表示各个名称
 };
 
-// 用户在“系统配置”里选的名称输入方式：默认按拼音或首拼匹配，同名的东西有几个时会弹框让人选。
-// 设成单引号就只找写法完全相同的，由近到远：局部变量、参数、程序集变量、窗口组件、全局变量。
-class ExactNames {
-public:
-    ExactNames() : saved_(std::exchange(At<char>(kInputMode), '\'')) {}
-    ~ExactNames() { At<char>(kInputMode) = saved_; }
-    ExactNames(const ExactNames&) = delete;
-    ExactNames& operator=(const ExactNames&) = delete;
-
-private:
-    static constexpr std::uintptr_t kInputMode = 0x67555C;
-    const char saved_;
-};
-
 // 让 IDE 检查写在 sub 里的一段代码，但不写入工程，也不提示错误。
 Parsed Check(const Sub& sub, const std::string& text) {
     const ExactNames exact;
@@ -652,6 +686,187 @@ Refers RefersTo(const Sub& sub, const std::string& text, const std::vector<names
     return parsed.data.find(Bytes(target.id)) != std::string::npos ? Refers::kYes : Refers::kNo;
 }
 
+// ---------------------------------------------------------------- 编译时每处调用实际调用谁
+
+// 正式语句里的调用记着子程序的编号，但是编译时总按名称重新找：先找自己程序集里的，类再依次找基类，没有就取工程里最前面的，
+// 不算别的类里的。写成“对象.方法 ()”“窗口.子程序 ()”的，从对象的类或窗口程序集找起；对象可能是子类的，运行时调用的是子类里同名的。
+// 只有取地址的“&子程序”和指明基类的“基类.方法 ()”按编号，不受同名的影响。
+struct Call {
+    const Sub* from;                    // 写在哪个子程序里
+    int at;                             // 在它代码里的位置，指着编号前面的那个字节
+    std::uint32_t id;                   // 语句里记的编号，可能已经失效
+    std::string name;                   // 转成小写的
+    bool by_object;
+    std::vector<std::uint32_t> places;  // 从哪些程序集或类找起，有几个时都可能
+    std::vector<const Sub*> reached;    // 依次找到的，找不到的是空
+};
+
+// 一个编号现在叫什么。失效的编号没有 sub。
+struct Callee {
+    std::uint32_t id;
+    std::string name;  // 转成小写的
+    const Sub* sub;
+    std::vector<std::uint32_t> places;  // 写成“对象.方法 ()”时从哪里找起
+};
+
+// 没有基类时返回 0。
+std::uint32_t BaseOf(std::uint32_t assembly) {
+    const Table assemblies(Part(kAssemblies));
+    const void* const object = IsClass(assembly) ? assemblies.find(assembly) : nullptr;
+    const std::uint32_t base = object ? Field<std::uint32_t>(object, 0x44) : 0;
+    return assemblies.find(base) ? base : 0;
+}
+constexpr int kMaxDepth = 32;  // 最多往上找几层基类
+
+class CallResolver {
+public:
+    // subs 是要考虑的子程序，按工程里的先后排列。
+    explicit CallResolver(std::vector<const Sub*> subs) : subs_(std::move(subs)) {}
+
+    const std::vector<const Sub*>& subs() const { return subs_; }
+
+    // 每次都取子程序现在的名称，所以试改名称以后也能用。
+    std::vector<const Sub*> Reach(const Call& call, const std::string& name) const {
+        std::vector<const Sub*> reached;
+        for (const std::uint32_t place : call.places) {
+            reached.push_back(Find(place, name, call.by_object));
+        }
+        return reached;
+    }
+
+    // all 的代码里，对 callees 的全部调用。
+    std::vector<Call> Collect(const std::vector<Sub>& all, const std::vector<Callee>& callees) const {
+        constexpr char kAddressOf = 0x1E;
+        constexpr char kNoObject = 0x36;
+        constexpr std::uint16_t kNamedBase = 0x10;  // “基类.方法 ()”
+        std::vector<Call> calls;
+        for (const Sub& sub : all) {
+            const std::string_view code = sub.code();
+            const auto& places = Field<entries::Buffer>(sub.object, 0x80);  // 各处调用的位置
+            for (std::uint32_t i = 0; i + 4 <= places.length && !code.empty(); i += 4) {
+                const auto at = static_cast<std::size_t>(Field<int>(places.data, i));
+                const auto found = at + 5 <= code.size() ? std::ranges::find(callees, Field<std::uint32_t>(&code[at], 1), &Callee::id)
+                                                         : callees.end();
+                if (found == callees.end()) {
+                    continue;
+                }
+                const Callee& callee = *found;
+                Call call{&sub, static_cast<int>(at), callee.id, callee.name, false, {}, {}};
+                if (code[at] == kAddressOf) {
+                    if (callee.sub) {
+                        continue;
+                    }
+                } else {
+                    if (at + 9 > code.size() ||
+                        (callee.sub && IsClass(sub.owner()) && Field<std::uint16_t>(&code[at], 7) & kNamedBase)) {
+                        continue;
+                    }
+                    std::size_t end = at + 9;  // 后面是两段文字，各有 4 字节长度，然后是对象
+                    for (int skipped = 0; skipped < 2 && end + 4 <= code.size(); ++skipped) {
+                        end += 4 + Field<std::uint32_t>(&code[end], 0);
+                    }
+                    call.by_object = end < code.size() && code[end] != kNoObject;
+                }
+                for (const std::uint32_t place : call.by_object ? callee.places : std::vector{sub.owner()}) {
+                    call.places.push_back(place);
+                    const Sub* const first = Find(place, call.name, call.by_object);
+                    if (first && IsClass(place) && IsClass(first->owner())) {
+                        AddDerived(place, call.places);
+                    }
+                }
+                call.reached = Reach(call, call.name);
+                calls.push_back(std::move(call));
+            }
+        }
+        return calls;
+    }
+
+private:
+    const Sub* Find(std::uint32_t place, const std::string& name, bool by_object) const {
+        const auto first = [&](auto matters) {
+            const auto found = std::ranges::find_if(subs_, [&](const Sub* sub) { return matters(sub->owner()) && SameName(sub->name(), name); });
+            return found == subs_.end() ? nullptr : *found;
+        };
+        std::uint32_t from = place;
+        for (int depth = 0; depth < kMaxDepth && from; ++depth, from = BaseOf(from)) {
+            if (const Sub* const own = first([&](std::uint32_t owner) { return owner == from; })) {
+                return own;
+            }
+        }
+        return by_object ? nullptr : first([](std::uint32_t owner) { return !IsClass(owner); });
+    }
+
+    static void AddDerived(std::uint32_t base, std::vector<std::uint32_t>& places) {
+        const Table assemblies(Part(kAssemblies));
+        for (std::uint32_t i = 0; i < assemblies.count; ++i) {
+            std::uint32_t from = BaseOf(assemblies.ids[i]);
+            for (int depth = 0; depth < kMaxDepth && from && from != base; ++depth) {
+                from = BaseOf(from);
+            }
+            if (from == base) {
+                places.push_back(assemblies.ids[i]);
+            }
+        }
+    }
+
+    std::vector<const Sub*> subs_;
+};
+
+// 一处调用原来调用 before，现在变成了 after。after 可以是空。
+struct Moved {
+    const Call* call;
+    const Sub* before;
+    const Sub* after;
+};
+
+std::optional<Moved> Compare(const Call& call, const std::vector<const Sub*>& now) {
+    for (std::size_t i = 0; i < now.size(); ++i) {
+        if (call.reached[i] && call.reached[i] != now[i]) {  // 原来就找不到的，编译本来就不能通过
+            return Moved{&call, call.reached[i], now[i]};
+        }
+    }
+    return std::nullopt;
+}
+
+// 在哪个程序集里。
+std::string OwnerText(const Sub& sub) {
+    const void* const assembly = Table(Part(kAssemblies)).find(sub.owner());
+    const std::string_view name = assembly ? Text(assembly, 0) : std::string_view();
+    return name.empty() || name.starts_with("__") ? std::string("模块") : "“" + GbkToUtf8(name) + "”";  // 模块的在隐藏的程序集里
+}
+
+std::string PlaceText(const Sub& sub) {
+    const void* const assembly = Table(Part(kAssemblies)).find(sub.owner());
+    return "“" + (assembly ? GbkToUtf8(Text(assembly, 0)) + "”的“" : std::string()) + GbkToUtf8(sub.name()) + "”";
+}
+
+// 是窗口程序集里的子程序时，返回能指定它的写法，例如“窗口1._按钮1_被单击 ()”。
+std::string WindowCall(const Sub& sub) {
+    const void* const assembly = Table(Part(kAssemblies)).find(sub.owner());
+    const void* const form = assembly ? Table(Part(kForms)).find(Field<std::uint32_t>(assembly, 0x40)) : nullptr;
+    return form ? "“" + GbkToUtf8(Text(form, kFormName)) + "." + GbkToUtf8(sub.name()) + " ()”" : std::string();
+}
+
+// 这处调用在哪里、怎么写的。
+std::string CallText(const Call& call) {
+    const Sub& sub = *call.from;
+    int index = 0;
+    while (index + 1 < sub.statements() && sub.offset(index + 1) <= call.at) {
+        ++index;
+    }
+    String shown;
+    entries::GetStatementText(sub.object, sub.offset(index), shown.get());
+    const std::string text = shown.text();
+    constexpr std::size_t kShown = 80;
+    std::size_t end = 0;
+    while (end < text.size() && end < kShown) {
+        end += names::CharSize(text, end);
+    }
+    return PlaceText(sub) + "里的“" + GbkToUtf8(std::string_view(text).substr(0, end)) + (end < text.size() ? "…" : "") + "”";
+}
+
+constexpr const char* kLookup = "有同名的子程序时，编译总是先取自己程序集里的，没有再取工程里最前面的";
+
 // 一条还是原文、需要核对的语句。
 struct Loose {
     Sub sub;
@@ -663,6 +878,8 @@ struct Loose {
 };
 
 // ---------------------------------------------------------------- 改名
+
+constexpr std::size_t kMaxNotes = 5;
 
 struct Problem {
     Reason reason;
@@ -683,6 +900,8 @@ public:
     void Prepare();
     // 在名称已经试改的状态下核对，统计每页改几处。
     void CheckTrial(RenameOutcome& outcome);
+    // 名称换回旧的以后，说明哪些调用会换成别的子程序。不能接受时抛出 Problem。
+    void JudgeCalls(RenameOutcome& outcome) const;
     // 把名称换成新的或换回旧的，不记撤销，也不刷新界面。
     void SetNames(bool renamed) const;
     // 正式改名。要放在撤销事务里。
@@ -706,13 +925,14 @@ private:
     std::vector<Sub> ScopeOf(const Target& target) const;
     void FindLoose();
     void FindLost(const Target& target);
+    void FindCalls();
+    void CompareCalls();
     void CheckDuplicate(const Target& target) const;
     void CheckMeaning(const Target& target, bool renamed) const;
     std::vector<Sub> Samples(const Target& target) const;
     bool Uses(const Sub& sub, const Target& target) const;
     bool Affected(PageId page) const;
     bool Unique(const Target& target) const;
-    std::string Place(const Sub& sub) const;
 
     const RenameRequest& request_;
     std::vector<Target> targets_;
@@ -722,12 +942,10 @@ private:
     std::vector<Lost> lost_;             // 名称要跟着改的失效编号
     std::vector<std::string> unclear_;
     bool fills_entry_ = false;  // 要给 DLL 命令补上“库中对应命令名”
+    std::optional<CallResolver> resolver_;  // 叫旧名称或新名称的子程序，包括要改名的。只有它自己时是空的
+    std::vector<Call> calls_;               // 对这些子程序的调用，以及改名前实际调用谁
+    std::vector<Moved> moved_;              // 改名后会换成别的子程序的调用
 };
-
-std::string Renamer::Place(const Sub& sub) const {
-    const void* assembly = Table(Part(kAssemblies)).find(sub.owner());
-    return "“" + (assembly ? GbkToUtf8(Text(assembly, 0)) + "”的“" : std::string()) + GbkToUtf8(sub.name()) + "”";
-}
 
 std::vector<Sub> Renamer::ScopeOf(const Target& target) const {
     std::vector<Sub> scope;
@@ -783,7 +1001,7 @@ void Renamer::FindLoose() {
             }
             loose.after.append(text, copied);
             if (unclear) {
-                unclear_.push_back(Place(sub) + "：" + GbkToUtf8(text));
+                unclear_.push_back(PlaceText(sub) + "：" + GbkToUtf8(text));
             }
             loose_.push_back(std::move(loose));
         }
@@ -828,7 +1046,7 @@ void Renamer::FindLost(const Target& target) {
     const std::string name = Fold(target.change->old_name);
     std::vector<Lost> candidates;
     for (Lost& lost : LostNames()) {
-        if (lost.id != target.id && GroupOf(lost.id) == GroupOf(target.id) && Fold(lost.name) == name) {
+        if (lost.id != target.id && GroupOf(lost.id) == GroupOf(target.id) && Fold(lost.name) == name && !IsBack(lost.id)) {
             candidates.push_back(std::move(lost));
         }
     }
@@ -868,7 +1086,7 @@ void Renamer::FindLost(const Target& target) {
                     yes += refers == Refers::kYes;
                     if (refers == Refers::kNo) {
                         ++no;
-                        other = Place(sub);
+                        other = PlaceText(sub);
                     }
                 }
             }
@@ -907,7 +1125,7 @@ void Renamer::CheckMeaning(const Target& target, bool renamed) const {
         return;
     }
     const std::string name = Fold(target.change->new_name);
-    // 别的窗口也有同名的事件子程序时，检查过的语句按编号引用，不受影响；还是原文的语句编译时 IDE 会弹框问是哪一个。
+    // 别的窗口也有同名的事件子程序时，还是原文的语句编译时 IDE 会弹框问是哪一个。正式语句见 CompareCalls。
     if (target.kind() == NameKind::kSub && std::ranges::any_of(subs_, [&](const Sub& sub) {
             return AreEventTwins(sub.owner(), target.owner, target.change->new_name) && SameName(sub.name(), name);
         })) {
@@ -915,11 +1133,11 @@ void Renamer::CheckMeaning(const Target& target, bool renamed) const {
         if (called == loose_.end()) {
             return;
         }
-        throw Problem{Reason::kUnsupported, Place(called->sub) + "里直接调用了" + target.shown_old() + "，而别的窗口也有" + target.shown_new() +
+        throw Problem{Reason::kUnsupported, PlaceText(called->sub) + "里直接调用了" + target.shown_old() + "，而别的窗口也有" + target.shown_new() +
                                                 "，编译时分不清是哪一个，没有修改。请先编译一次再改，或者换一个名称"};
     }
     const auto fail = [&](const Sub& sub, const std::string& what) {
-        throw Problem{Reason::kUnsupported, "在" + Place(sub) + "里，" + target.shown_new() + what + "，没有修改。请换一个名称"};
+        throw Problem{Reason::kUnsupported, "在" + PlaceText(sub) + "里，" + target.shown_new() + what + "，没有修改。请换一个名称"};
     };
     if (!renamed) {
         // 前后都有空格时，解析器把这些当成运算符。
@@ -974,6 +1192,104 @@ void Renamer::Prepare() {
         FindLost(target);
         CheckMeaning(target, false);
     }
+    FindCalls();
+}
+
+// 有别的子程序叫旧名称或新名称时，找出对它们的全部调用，记下现在实际调用谁。
+void Renamer::FindCalls() {
+    const Target& target = targets_.front();
+    if (target.kind() != NameKind::kSub) {
+        return;  // 别的东西，正式语句里都按编号
+    }
+    const std::string old_name = Fold(target.change->old_name);
+    const std::string new_name = Fold(target.change->new_name);
+    std::vector<const Sub*> named;
+    for (const Sub& sub : subs_) {
+        if (SameName(sub.name(), old_name) || SameName(sub.name(), new_name)) {
+            named.push_back(&sub);
+        }
+    }
+    if (named.size() < 2) {
+        return;  // 只有它自己
+    }
+    std::vector<Callee> callees;
+    for (const Sub* const sub : named) {
+        callees.push_back({sub->id, Fold(sub->name()), sub, {sub->owner()}});
+    }
+    for (const Lost& lost : LostNames()) {
+        const std::string name = Fold(lost.name);
+        if (GroupOf(lost.id) != Group::kCall || (name != old_name && name != new_name) || IsBack(lost.id)) {
+            continue;
+        }
+        const bool own = std::ranges::any_of(lost_, [&](const Lost& each) { return each.id == lost.id; });
+        Callee callee{lost.id, name, nullptr, {}};
+        for (const Sub* const sub : named) {
+            if ((sub->id == target.id) == own && SameName(sub->name(), name)) {
+                callee.places.push_back(sub->owner());
+            }
+        }
+        callees.push_back(std::move(callee));
+    }
+    resolver_.emplace(std::move(named));
+    calls_ = resolver_->Collect(subs_, callees);
+}
+
+// 名称已经试改，看哪些调用换成了别的子程序。
+void Renamer::CompareCalls() {
+    if (calls_.empty()) {
+        return;
+    }
+    const Target& target = targets_.front();
+    const std::string new_name = Fold(target.change->new_name);
+    std::vector<const Sub*> last = resolver_->subs();
+    const auto own = std::ranges::find(last, target.id, &Sub::id);
+    std::rotate(own, own + 1, last.end());
+    const CallResolver moved_last(std::move(last));
+    for (const Call& call : calls_) {
+        const bool renamed = call.id == target.id || std::ranges::any_of(lost_, [&](const Lost& lost) { return lost.id == call.id; });
+        const std::string& name = renamed ? new_name : call.name;
+        std::optional<Moved> moved = Compare(call, resolver_->Reach(call, name));
+        if (!moved && request_.moves_last) {
+            moved = Compare(call, moved_last.Reach(call, name));
+        }
+        if (moved) {
+            moved_.push_back(*moved);
+        }
+    }
+}
+
+void Renamer::JudgeCalls(RenameOutcome& outcome) const {
+    const Target& target = targets_.front();
+    const auto refused = std::ranges::find_if(moved_, [&](const Moved& moved) {
+        // 以前因为同名调用了别的，改名后正好是语句里记着的那一个。类的方法本来就会互相代替，不算。
+        const bool repaired = moved.after && moved.after->id == moved.call->id && !IsClass(moved.after->owner());
+        return !repaired || !request_.shows_notes;
+    });
+    if (refused == moved_.end()) {
+        for (const Moved& moved : moved_) {
+            if (outcome.notes.size() == kMaxNotes) {
+                break;
+            }
+            outcome.notes.push_back(CallText(*moved.call) + "以前因为有同名的，编译时调用的是" + OwnerText(*moved.before) + "里的，改名后调用" +
+                                    OwnerText(*moved.after) + "里的");
+        }
+        return;
+    }
+    const bool in_class = IsClass(refused->before->owner());
+    const std::string new_name = Fold(target.change->new_name);
+    const bool taken = std::ranges::any_of(resolver_->subs(), [&](const Sub* sub) { return sub->id != target.id && SameName(sub->name(), new_name); });
+    std::string text = CallText(*refused->call) + "调用的是" + OwnerText(*refused->before) + "里的，改名后" +
+                       (refused->after ? "会变成调用" + OwnerText(*refused->after) + "里的" : std::string("就找不到了")) + "：";
+    text += in_class ? "类的方法靠名称互相代替，对象是子类的时，调用的是子类里同名的" : kLookup;
+    text += (moved_.size() > 1 ? "。会变的调用共 " + std::to_string(moved_.size()) + " 处" : "") + "。没有修改。";
+    if (in_class) {
+        text += taken ? "请换一个名称" : "请用 edit_page 把这几个同名的方法和调用它们的地方一起改";
+    } else {
+        const std::string window = WindowCall(*refused->before);
+        text += taken ? "请换一个名称，或者先改掉这处调用" : "请先给另外几个同名的改名，或者先改掉这处调用";
+        text += window.empty() ? "" : "，例如写成" + window + "，就总是调用这个窗口里的";
+    }
+    throw Problem{Reason::kUnsupported, text};
 }
 
 void Renamer::SetNames(bool renamed) const {
@@ -1063,9 +1379,10 @@ void Renamer::CheckTrial(RenameOutcome& outcome) {
         CheckDuplicate(target);
         CheckMeaning(target, true);
     }
+    CompareCalls();
     for (const Loose& loose : loose_) {
         if (loose.parsed.ok && Check(loose.sub, loose.after).data != loose.parsed.data) {
-            throw Problem{Reason::kUnsupported, Place(loose.sub) + "里的“" + GbkToUtf8(loose.text) +
+            throw Problem{Reason::kUnsupported, PlaceText(loose.sub) + "里的“" + GbkToUtf8(loose.text) +
                                                     "”改名后意思会变，新名称可能和别的东西重复，没有修改。请换一个名称"};
         }
     }
@@ -1131,12 +1448,7 @@ void Renamer::Write() const {
         const auto size = static_cast<std::uint32_t>(loose.after.size() + 1);
         data.replace(13, loose.text.size(), loose.after);
         std::memcpy(&data[9], &size, sizeof(size));
-        entries::Buffer buffer;
-        entries::InitBuffer(&buffer);
-        if (entries::AppendBuffer(&buffer, data.data(), static_cast<int>(data.size()))) {
-            entries::ReplaceStatement(loose.sub.id, loose.sub.object, loose.sub.offset(loose.index), &buffer);
-        }
-        entries::FreeBuffer(&buffer);
+        ReplaceData(loose.sub, loose.sub.offset(loose.index), data);
     }
 }
 
@@ -1220,12 +1532,545 @@ void Renamer::AddNotes(RenameOutcome& outcome) const {
             return false;
         };
         for (const Sub& sub : subs_) {
-            if (sub.id != target.id && IsClass(sub.owner()) && Fold(sub.name()) == Fold(old_name) &&
-                sub.owner() != target.owner && (derives(sub.owner(), target.owner) || derives(target.owner, sub.owner()))) {
-                outcome.notes.push_back(Place(sub) + "是基类或子类里的同名方法，靠名称互相代替，改名后不再是同一个");
+            const bool was_same = SameName(sub.name(), Fold(old_name));
+            const bool is_same = SameName(sub.name(), Fold(new_name));
+            if (sub.id != target.id && IsClass(sub.owner()) && was_same != is_same && sub.owner() != target.owner &&
+                (derives(sub.owner(), target.owner) || derives(target.owner, sub.owner()))) {
+                outcome.notes.push_back(PlaceText(sub) + (was_same ? "是基类或子类里的同名方法，靠名称互相代替，改名后不再是同一个"
+                                                                   : "是基类或子类里的方法，改名后和它同名，会互相代替"));
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- 写入代码以后
+
+// 毫秒。期间 IDE 没有响应，超过了就留着剩下的原文，编译时再检查。检查一条要不到 1 毫秒，子程序越多越慢。
+constexpr ULONGLONG kCheckLimit = 2000;
+constexpr ULONGLONG kWasteLimit = 300;  // 其中检查不通过的最多花这么久
+
+struct LibraryList {
+    const LIB_INFO* const* list;
+    int count;
+};
+
+// 加载了的支持库，第一个是核心库。
+LibraryList LoadedLibraries() {
+    const int count = static_cast<int>(At<std::uint32_t>(0x675B88) / sizeof(void*));
+    return {count ? At<const LIB_INFO* const*>(0x675B68) : nullptr, count};
+}
+
+// 支持库里的中文名或英文名是不是 folded。
+bool IsNamed(const char* chinese, const char* english, const std::string& folded) {
+    const auto same = [&](const char* name) {
+        return reinterpret_cast<std::uintptr_t>(name) >= 0x10000 && strnlen(name, folded.size() + 1) == folded.size() &&
+               Fold(name) == folded;
+    };
+    return same(chinese) || same(english);
+}
+
+class Binder {
+public:
+    explicit Binder(const BindRequest& request) : request_(request), subs_(AllSubs()) {}
+    BindResult Run();
+
+private:
+    struct Used {
+        std::string name;  // 转成小写的
+        Sub sub;           // 在哪个子程序里用到
+        bool is_constant;
+        bool is_new;       // 不是用到，是新加的子程序
+        bool is_address;   // 写成“&名称”
+    };
+
+    void MoveReferences() const;
+    void ResolveTypes();
+    void CheckAt(const Sub& sub, int offset);
+    bool IsMissing(const Sub& sub, const std::string& name);
+    void Use(const Used& used);
+    std::string SubNote(const Used& used) const;
+    std::string ConstantNote(const Used& used) const;
+    void NoteMoved();
+
+    const BindRequest& request_;
+    const std::vector<Sub> subs_;
+    BindResult result_;
+    std::map<std::pair<std::uint32_t, std::string>, bool> missing_;  // （程序集，命令名）→ 找不到。查一次要几毫秒
+    const ULONGLONG begun_ = GetTickCount64();
+    ULONGLONG wasted_ = 0;
+    std::vector<std::pair<std::uint32_t, int>> carets_ = request_.carets;
+    std::optional<InheritedMethods> methods_;  // 用到时才有
+    std::vector<Used> used_;  // 同一个程序集里相同的名称只记一次
+};
+
+// 引用了被换掉的声明的语句，旧编号改成新编号。长度不变，所以整块屏蔽的代码里也可以改。
+void Binder::MoveReferences() const {
+    const auto is_call = [](const auto& each) { return GroupOf(each.first) == Group::kCall; };
+    const auto calls = std::ranges::count_if(request_.replaced, is_call);
+    const bool variables = calls < static_cast<std::ptrdiff_t>(request_.replaced.size());
+    for (const Sub& sub : subs_) {
+        const std::string_view code = calls || variables ? sub.code() : std::string_view();
+        std::map<std::size_t, std::uint32_t> changes;  // 编号在代码里的位置 → 新编号
+        const auto look = [&](std::size_t at) {
+            const auto found = at + 4 <= code.size() ? request_.replaced.find(Field<std::uint32_t>(&code[at], 0))
+                                                     : request_.replaced.end();
+            if (found != request_.replaced.end()) {
+                changes[at] = found->second;
+            }
+        };
+        if (calls && !code.empty()) {
+            // 各处调用的位置，指着编号前面的那个字节。取地址的“&子程序”也在里面。
+            const auto& places = Field<entries::Buffer>(sub.object, 0x80);
+            for (std::uint32_t i = 0; i + 4 <= places.length; i += 4) {
+                look(static_cast<std::size_t>(Field<int>(places.data, i)) + 1);
+            }
+        }
+        if (variables) {
+            constexpr char kVariable = 0x38;  // 后面跟着变量编号。IDE 记的位置里没有数组下标用到的，所以自己找
+            for (std::size_t at = code.find(kVariable); at != std::string_view::npos; at = code.find(kVariable, at + 1)) {
+                look(at + 1);
+            }
+        }
+        if (changes.empty()) {
+            continue;
+        }
+        const std::string copy(code);
+        ForEachStatement(copy, false, [&](int at, std::size_t size) {
+            const auto begin = static_cast<std::size_t>(at);
+            auto change = changes.lower_bound(begin);
+            if (change == changes.end() || change->first >= begin + size) {
+                return;
+            }
+            std::string data = copy.substr(begin, size);
+            for (; change != changes.end() && change->first < begin + size; ++change) {
+                Field<std::uint32_t>(&data[change->first - begin], 0) = change->second;
+            }
+            ReplaceData(sub, at, data);
+        });
+        // 用户可以把一条语句的参数展开成几行，上面的函数会把它们收成一行，显示就错了。
+        entries::RebuildIndexes(sub.object, -1);
+    }
+}
+
+// 声明里只有名称、还没有认出来的类型。粘贴全局变量、程序集变量、数据类型和 DLL 命令时，IDE 留到编译前才认；
+// 子程序的参数和变量，类型写进来的时候还没有这个类型，也是这样。那时同名的有几个同样会弹框。
+void Binder::ResolveTypes() {
+    struct Unknown {
+        int cell;
+        void* object;  // 记录集合，或者有返回类型的声明
+        std::uint32_t owner;
+        std::uint32_t id;  // 是返回类型时为 0
+        std::uint32_t type;
+    };
+    std::vector<Unknown> unknown;
+    const auto typing = [&](PageType type, std::uint32_t object) { return request_.typing == PageId{type, object}; };
+    const auto look = [&](int cell, void* object, std::size_t offset, std::uint32_t owner) {
+        void* const records = Inside(object, offset);
+        const int count = RecordCount(records);
+        const auto* const data = Field<const std::uint32_t*>(records, 0x10);
+        for (int i = 0; i < count; ++i) {
+            const auto* const record = reinterpret_cast<const std::byte*>(data + 2 * count) + data[count + i] + 4;
+            constexpr std::uint16_t kNameOnly = 0x80;
+            if (Field<std::uint16_t>(record, 4) & kNameOnly) {
+                unknown.push_back({cell, records, owner, data[i], Field<std::uint32_t>(record, 0)});
+            }
+        }
+    };
+    constexpr int kSubReturn = 687;
+    constexpr int kDllReturn = 52;
+    for (const Sub& sub : subs_) {
+        if (typing(PageType::kCode, sub.owner())) {
+            continue;
+        }
+        if (Field<std::uint32_t>(sub.object, 0x10) & 0x40) {
+            unknown.push_back({kSubReturn, sub.object, sub.id, 0, Field<std::uint32_t>(sub.object, 0x14)});
+        }
+        look(741, sub.object, 0x38, sub.id);
+        look(797, sub.object, 0x18, sub.id);
+    }
+    const Table commands(Part(kDllCommands));
+    for (std::uint32_t i = 0; i < commands.count && !typing(PageType::kDllCommand, 0); ++i) {
+        void* const command = commands.object(i);
+        if (Field<std::uint32_t>(command, 0x08) & 1) {
+            unknown.push_back({kDllReturn, command, commands.ids[i], 0, Field<std::uint32_t>(command, 0x0C)});
+        }
+        look(207, command, 0x10, commands.ids[i]);
+    }
+    const Table types(Part(kDataTypes));
+    for (std::uint32_t i = 0; i < types.count && !typing(PageType::kDataType, 0); ++i) {
+        look(314, types.object(i), 0x0C, types.ids[i]);
+    }
+    const Table assemblies(Part(kAssemblies));
+    for (std::uint32_t i = 0; i < assemblies.count; ++i) {
+        if (!typing(PageType::kCode, assemblies.ids[i])) {
+            look(633, assemblies.object(i), 0x0C, assemblies.ids[i]);
+        }
+    }
+    if (!typing(PageType::kGlobalVar, 0)) {
+        look(368, kProject, kGlobalVars, 0);
+    }
+    if (unknown.empty()) {
+        return;
+    }
+    std::map<std::uint32_t, std::string> names;
+    for (Lost& lost : LostNames()) {
+        names[lost.id] = std::move(lost.name);
+    }
+    std::map<std::string, std::uint32_t> found;
+    for (const Unknown& each : unknown) {
+        const std::string& name = names[each.type];
+        const auto [type, added] = found.insert({name, 0});
+        if (added && !name.empty()) {
+            type->second = entries::FindType(kProject, name.c_str(), 0, 1, 0, 1);
+        }
+        if (!type->second && !name.empty()) {
+            continue;  // 这个类型还没写
+        }
+        if (each.id) {
+            entries::SetVarType(each.cell, each.object, each.owner, each.id, type->second, 0);
+        } else {
+            entries::SetReturnType(each.cell, each.object, each.owner, type->second, 0);
+        }
+        ++result_.checked;  // 写成“int”的会显示成“整数型”
+    }
+}
+
+void Binder::Use(const Used& used) {
+    if (std::ranges::none_of(used_, [&](const Used& each) {
+            return each.name == used.name && each.is_constant == used.is_constant && each.is_address == used.is_address &&
+                   each.sub.owner() == used.sub.owner();
+        })) {
+        used_.push_back(used);
+    }
+}
+
+bool Binder::IsMissing(const Sub& sub, const std::string& name) {
+    const auto [found, added] = missing_.insert({{sub.owner(), Fold(name)}, false});
+    if (added) {
+        found->second = !Check(sub, name + " ()").ok;
+    }
+    return found->second;
+}
+
+// 语句里有没有“对象.方法 ()”，方法正好是某个类的。
+bool CallsMethod(const std::vector<Sub>& subs, const std::string& text) {
+    return std::ranges::any_of(names::Tokens(text), [&](const names::Token& token) {
+        const std::string name = token.before == '.' && token.after == '(' ? Fold(text.substr(token.begin, token.end - token.begin)) : std::string();
+        return !name.empty() && std::ranges::any_of(subs, [&](const Sub& sub) { return IsClass(sub.owner()) && SameName(sub.name(), name); });
+    });
+}
+
+// 检查一条还是原文的语句，通过就变成正式语句。
+void Binder::CheckAt(const Sub& sub, int offset) {
+    const std::string text(sub.loose_at(offset));
+    const auto flags = [&] { return Field<std::uint16_t>(sub.code().data() + offset, 7); };
+    constexpr std::uint16_t kMasked = 0x28;  // 单条屏蔽和整块屏蔽
+    if (text.empty() || flags() & kMasked || GetTickCount64() - begun_ > kCheckLimit) {
+        return;
+    }
+    // 语句变长以后，光标所在的语句会往后移。
+    struct FollowCaret {
+        ~FollowCaret() {
+            for (auto& [id, place] : carets) {
+                place += id == sub.id && offset < place ? static_cast<int>(sub.code().size()) - size : 0;
+            }
+        }
+        std::vector<std::pair<std::uint32_t, int>>& carets;
+        const Sub& sub;
+        const int offset;
+        const int size = static_cast<int>(sub.code().size());
+    } const follow{carets_, sub, offset};
+    const std::size_t remark = names::RemarkBegin(text);
+    if (text.find_first_not_of(' ') >= remark) {
+        // 只有注释。IDE 会去掉单引号后面的全部空格，缩进就乱了，所以自己写，只去掉它显示时会补上的那一个。
+        std::string note = text.substr(std::min(remark, text.size()));
+        note.erase(0, note.starts_with('\'') ? 1 : 2);
+        note.erase(0, note.starts_with(' ') ? 1 : 0);
+        if (remark < text.size()) {
+            note = (note.empty() ? " " : note) + '\0';  // 注释是空的时，IDE 会把整行变成空行
+        }
+        constexpr std::uint16_t kKept = 0x8784;  // IDE 检查时留着的标志
+        std::string data = "\x6A" + Bytes(0) + "\xFF\xFF" + Bytes(flags() & kKept).substr(0, 2) + Bytes(0) +
+                           Bytes(static_cast<std::uint32_t>(note.size())) + note + "\x36\x01";
+        ReplaceData(sub, offset, data);
+        ++result_.checked;
+        return;
+    }
+
+    const std::vector<names::Token> tokens = names::Tokens(text);
+    const auto name_of = [&](const names::Token& token) { return text.substr(token.begin, token.end - token.begin); };
+    const auto is_call = [](const names::Token& token) { return token.after == '(' && !token.before; };
+    if (wasted_ > kWasteLimit || std::ranges::any_of(tokens, [&](const names::Token& token) {
+            const auto found = is_call(token) ? missing_.find({sub.owner(), Fold(name_of(token))}) : missing_.end();
+            return found != missing_.end() && found->second;
+        })) {
+        return;
+    }
+    // 流程命令没写前面的点。IDE 检查时会补出整个流程，那就不是原来的内容了。
+    if (sub.code()[static_cast<std::size_t>(offset)] == 0x6A && !tokens.empty() && is_call(tokens[0])) {
+        const std::string name = Fold(name_of(tokens[0]));
+        const LibraryList libraries = LoadedLibraries();
+        for (int i = 0; libraries.count > 0 && i < libraries.list[0]->m_nCmdCount; ++i) {
+            const CMD_INFO& command = libraries.list[0]->m_pBeginCmdInfo[i];
+            constexpr int kLastFlow = 11;  // 1～11 依次是如果、如果真、判断和四种循环的首尾
+            if (command.m_wReserved >= 1 && command.m_wReserved <= kLastFlow && IsNamed(command.m_szName, command.m_szEgName, name)) {
+                return;
+            }
+        }
+    }
+
+    const int count = sub.statements();
+    const ULONGLONG started = GetTickCount64();
+    // 和编译前的检查走同一条路：没有结果缓冲区时直接写入，并记入撤销。安静方式下，不通过也不提示。
+    entries::CheckText(sub.id, sub.object, offset, text.c_str(), 1, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0);
+    if (sub.statements() == count && !sub.loose_at(offset).empty() && CallsMethod(subs_, text)) {
+        if (!methods_) {
+            methods_.emplace();
+        }
+        methods_->During([&] { entries::CheckText(sub.id, sub.object, offset, text.c_str(), 1, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0); });
+    }
+    result_.ok = result_.ok && sub.statements() == count;
+    if (!result_.ok) {
+        return;
+    }
+    if (!sub.loose_at(offset).empty()) {
+        for (const names::Token& token : tokens) {
+            if (is_call(token) && IsMissing(sub, name_of(token))) {
+                break;
+            }
+        }
+        wasted_ += GetTickCount64() - started;
+        return;
+    }
+    ++result_.checked;
+    for (const names::Token& token : tokens) {
+        const bool specified = token.end < text.size() && (text[token.end] == '#' || text[token.end] == '@');
+        if (token.before == '#' || token.before == '&' || (is_call(token) && !specified)) {
+            Use({Fold(name_of(token)), sub, token.before == '#', false, token.before == '&'});
+        }
+    }
+}
+
+// 叫这个名称的子程序、DLL 命令和支持库命令一共有几个时，说明现在指的是哪一个。只有一个时返回空。
+std::string Binder::SubNote(const Used& used) const {
+    std::vector<const Sub*> same;  // 在 used 那里能用的同名子程序
+    for (const Sub& sub : subs_) {
+        if ((!IsClass(sub.owner()) || sub.owner() == used.sub.owner()) && SameName(sub.name(), used.name)) {
+            same.push_back(&sub);
+        }
+    }
+    if (same.empty() || (used.is_new && std::ranges::all_of(same, [&](const Sub* sub) {
+                             return sub->id == used.sub.id || AreEventTwins(sub->owner(), used.sub.owner(), used.name);
+                         }) && same.size() > 1)) {
+        return {};
+    }
+    bool dll = false;
+    const Table commands(Part(kDllCommands));
+    for (std::uint32_t i = 0; i < commands.count; ++i) {
+        dll = dll || SameName(Text(commands.object(i), 0), used.name);
+    }
+    const LIB_INFO* library = nullptr;
+    const LibraryList libraries = LoadedLibraries();
+    for (int i = 0; i < libraries.count && !library; ++i) {
+        const LIB_INFO* const info = libraries.list[i];
+        for (int k = 0; k < info->m_nCmdCount && !library; ++k) {
+            const CMD_INFO& command = info->m_pBeginCmdInfo[k];
+            const bool usable = command.m_shtCategory != -1 && !(command.m_wState & (CT_IS_HIDED | CT_IS_ERROR));
+            library = usable && IsNamed(command.m_szName, command.m_szEgName, used.name) ? info : nullptr;
+        }
+    }
+    if (same.size() < 2 && !dll && !library) {
+        return {};
+    }
+    const std::string name = GbkToUtf8(same.front()->name());
+    // “&名称”和“名称 ()”的规则不同，所以照原来的写法问 IDE。
+    const Parsed parsed = Check(used.sub, used.is_address ? "&" + std::string(same.front()->name()) : std::string(same.front()->name()) + " ()");
+    const auto found = std::ranges::find_if(same, [&](const Sub* sub) { return parsed.data.find(Bytes(sub->id)) != std::string::npos; });
+    if (found == same.end()) {
+        return {};
+    }
+    const Sub* const target = *found;
+    std::string note = "“" + name + "”不止一个：";
+    constexpr std::size_t kShown = 5;
+    for (std::size_t i = 0; i < same.size() && i < kShown; ++i) {
+        note += (i ? "、" : "") + OwnerText(*same[i]);
+    }
+    note += (same.size() > kShown ? "等 " + std::to_string(same.size()) + " 个程序集" : "") + "的子程序";
+    note += dll ? "，DLL 命令" : "";
+    note += library ? "，支持库“" + GbkToUtf8(library->m_szName) + "”的命令" : "";
+    note += "。在" + OwnerText(used.sub) + "里写" + (used.is_address ? "“&" + name + "”" : std::string("它")) + "，指的是" + OwnerText(*target) + "的子程序。";
+    if (used.is_address) {
+        note += "取地址时不先取自己程序集里的，总是取最前面的；写好以后就固定了，以后再有同名的也不变。";
+    } else if (same.size() > 1) {
+        note += "编译时总按名称重新取，以前写的也一样：先取自己程序集里的，没有再取最前面的。只有窗口里的能指定，写成“窗口名." + name + " ()”。";
+    }
+    if (dll && !used.is_address) {
+        note += "写成“" + name + "@ (…)”是 DLL 命令。";
+    }
+    return note + (same.size() > 1 || library ? "要用另外的，请先给子程序改名" : "");
+}
+
+std::string Binder::ConstantNote(const Used& used) const {
+    const int own = CountName(Part(kConstants), used.name);
+    const LibraryList libraries = LoadedLibraries();
+    for (int i = 0; own > 0 && i < libraries.count; ++i) {
+        const LIB_INFO& info = *libraries.list[i];
+        for (int k = 0; k < info.m_nLibConstCount; ++k) {
+            const LIB_CONST_INFO& constant = info.m_pLibConst[k];
+            if (IsNamed(constant.m_szName, constant.m_szEgName, used.name)) {
+                return "常量“#" + GbkToUtf8(used.name) + "”在工程里和支持库“" + GbkToUtf8(info.m_szName) +
+                       "”里都有，现在指的是工程里的。要用支持库的，请先给工程里的改名";
+            }
+        }
+    }
+    return {};
+}
+
+// 新加的子程序和别的同名，或者换掉声明以后排到了最后，都会让以前写的调用换成别的子程序。
+void Binder::NoteMoved() {
+    std::map<std::uint32_t, std::uint32_t> old_ids;  // 新加的是 0
+    for (const std::uint32_t id : request_.added) {
+        old_ids[id] = 0;
+    }
+    for (const auto& [from, to] : request_.replaced) {
+        if (from >> 24 == to >> 24 && GroupOf(to) == Group::kCall) {
+            old_ids[to] = from;
+        }
+    }
+    std::set<std::string> names;
+    for (const Sub& sub : subs_) {
+        if (old_ids.contains(sub.id)) {
+            names.insert(Fold(sub.name()));
+        }
+    }
+    if (names.empty()) {
+        return;
+    }
+    std::vector<const Sub*> named;
+    for (const Sub& sub : subs_) {
+        if (names.contains(Fold(sub.name()))) {
+            named.push_back(&sub);
+        }
+    }
+    if (named.size() <= names.size()) {
+        return;  // 没有同名的
+    }
+    // 写入以前的先后。编号越来越大，新的总排在最后，所以按旧编号就能知道原来在哪里。
+    std::vector<const Sub*> before;
+    std::ranges::copy_if(named, std::back_inserter(before), [&](const Sub* sub) { return !old_ids.contains(sub->id); });
+    for (const Sub* const sub : named) {
+        const auto old = old_ids.find(sub->id);
+        if (old != old_ids.end() && old->second) {
+            before.insert(std::ranges::find_if(before, [&](const Sub* each) { return each->id > old->second; }), sub);
+        }
+    }
+    std::vector<Callee> callees;
+    for (const Sub* const sub : before) {
+        callees.push_back({sub->id, Fold(sub->name()), sub, {sub->owner()}});
+    }
+    for (const Lost& lost : LostNames()) {
+        Callee callee{lost.id, Fold(lost.name), nullptr, {}};
+        for (const Sub* const sub : before) {
+            if (GroupOf(lost.id) == Group::kCall && SameName(sub->name(), callee.name) && !IsBack(lost.id)) {
+                callee.places.push_back(sub->owner());
+            }
+        }
+        if (!callee.places.empty()) {
+            callees.push_back(std::move(callee));
+        }
+    }
+    const CallResolver now(std::move(named));
+    const std::vector<Call> calls = CallResolver(std::move(before)).Collect(subs_, callees);
+    struct Changed {
+        Moved first;
+        int count;
+    };
+    std::vector<Changed> changed;  // 每个名称一项
+    for (const Call& call : calls) {
+        // 这次写的代码在 SubNote 里说明。
+        if (std::ranges::any_of(request_.code, [&](const NewCode& code) { return code.sub == call.from->id; })) {
+            continue;
+        }
+        if (const std::optional<Moved> found = Compare(call, now.Reach(call, call.name))) {
+            const auto same = std::ranges::find_if(changed, [&](const Changed& each) { return each.first.call->name == call.name; });
+            if (same == changed.end()) {
+                changed.push_back({*found, 1});
+            } else {
+                ++same->count;
+            }
+        }
+    }
+    for (const auto& [first, count] : changed) {
+        const bool in_class = IsClass(first.before->owner());
+        const std::string window = WindowCall(*first.before);
+        result_.notes.push_back(
+            "以前写的调用变了：" + CallText(*first.call) + "原来调用的是" + OwnerText(*first.before) + "里的，现在" +
+            (first.after ? "变成调用" + OwnerText(*first.after) + "里的" : std::string("找不到了")) + "，" +
+            (count > 1 ? "这样的共 " + std::to_string(count) + " 处，" : "") +
+            (in_class ? "因为子类里同名的方法会代替基类的。不想这样，请换一个名称"
+                      : std::string("因为") + kLookup + "，新加的和改过声明的排在最后。要调用原来的，请给其中一个改名" +
+                            (window.empty() ? "" : "，或者把调用写成" + window)));
+    }
+}
+
+BindResult Binder::Run() {
+    MoveReferences();
+    ResolveTypes();
+    // 检查以后语句会变长，所以每个子程序都从后往前做，前面的位置不受影响。
+    const auto check_all = [this](const Sub& sub, auto wanted) {
+        std::vector<int> offsets;
+        ForEachStatement(sub.code(), true, [&](int at, std::size_t) {
+            if (wanted(sub.loose_at(at)) && std::ranges::find(carets_, std::pair(sub.id, at)) == carets_.end()) {
+                offsets.push_back(at);
+            }
+        });
+        std::for_each(offsets.rbegin(), offsets.rend(), [&](int at) { CheckAt(sub, at); });
+    };
+    std::set<std::uint32_t> tried;  // 全部语句都检查过了
+    for (const NewCode& code : request_.code) {
+        const auto sub = std::ranges::find(subs_, code.sub, &Sub::id);
+        if (sub == subs_.end()) {
+            continue;
+        }
+        if (code.offsets.empty()) {
+            check_all(*sub, [](std::string_view text) { return !text.empty(); });
+            tried.insert(sub->id);
+        }
+        std::for_each(code.offsets.rbegin(), code.offsets.rend(), [&](int at) { CheckAt(*sub, at); });
+    }
+    if (!request_.declared.empty()) {
+        std::set<std::string> declared;
+        for (const std::string& name : request_.declared) {
+            declared.insert(Fold(name));
+        }
+        for (const Sub& sub : subs_) {
+            bool loose = false;
+            for (int i = 0; i < sub.statements() && !loose; ++i) {
+                loose = !sub.loose(i).empty();
+            }
+            if (!loose || tried.contains(sub.id) || request_.typing == PageId{PageType::kCode, sub.owner()}) {
+                continue;
+            }
+            check_all(sub, [&](std::string_view text) {
+                return !text.empty() && std::ranges::any_of(names::Tokens(text), [&](const names::Token& token) {
+                    return declared.contains(Fold(text.substr(token.begin, token.end - token.begin)));
+                });
+            });
+        }
+    }
+    for (const std::uint32_t id : request_.added) {
+        if (const auto sub = std::ranges::find(subs_, id, &Sub::id); sub != subs_.end()) {
+            Use({Fold(sub->name()), *sub, false, true, false});
+        }
+    }
+    NoteMoved();
+    for (const Used& used : used_) {
+        std::string note = used.is_constant ? ConstantNote(used) : SubNote(used);
+        if (!note.empty() && result_.notes.size() < kMaxNotes) {
+            result_.notes.push_back(std::move(note));
+        }
+    }
+    return std::move(result_);
 }
 
 bool SamePages(const std::vector<RenamePage>& pages) {
@@ -1236,6 +2081,52 @@ bool SamePages(const std::vector<RenamePage>& pages) {
 }
 
 }  // namespace
+
+BindResult BindNames(const BindRequest& request) {
+    return Binder(request).Run();
+}
+
+InheritedMethods::InheritedMethods() {
+    std::vector<Sub> subs;
+    const Table assemblies(Part(kAssemblies));
+    for (std::uint32_t i = 0; i < assemblies.count; ++i) {
+        std::uint32_t from = BaseOf(assemblies.ids[i]);
+        if (!from) {
+            continue;
+        }
+        if (subs.empty()) {
+            subs = AllSubs();
+        }
+        auto& buffer = Field<entries::Buffer>(assemblies.object(i), 0x2C);
+        const auto* const own = reinterpret_cast<const std::uint32_t*>(buffer.data);
+        List list{&buffer, {own, own + buffer.length / 4}, nullptr, 0};
+        std::set<std::string> names;
+        for (const Sub& sub : subs) {
+            if (sub.owner() == assemblies.ids[i]) {
+                names.insert(Fold(sub.name()));
+            }
+        }
+        for (int depth = 0; depth < kMaxDepth && from; ++depth, from = BaseOf(from)) {
+            for (const Sub& sub : subs) {
+                constexpr std::uint32_t kPublic = 8;
+                if (sub.owner() == from && Field<std::uint32_t>(sub.object, 0x10) & kPublic && names.insert(Fold(sub.name())).second) {
+                    list.ids.push_back(sub.id);
+                }
+            }
+        }
+        list.data = reinterpret_cast<char*>(list.ids.data());
+        list.length = static_cast<std::uint32_t>(list.ids.size() * 4);
+        lists_.push_back(std::move(list));  // ids 搬动以后，内容的位置不变
+    }
+}
+
+void InheritedMethods::Swap() {
+    for (List& list : lists_) {
+        auto& buffer = *static_cast<entries::Buffer*>(list.buffer);
+        std::swap(buffer.data, list.data);
+        std::swap(buffer.length, list.length);
+    }
+}
 
 EditState GetEditState() {
     CheckAccess();
@@ -1264,6 +2155,7 @@ RenameOutcome Rename(const RenameRequest& request) {
     bool touched = false;
     bool written = false;
     UndoPoint point;
+    const ExactNames exact;
     const auto unchanged = [&] { return SamePages(request.pages); };
     const DWORD code = guard::Run([&] {
         try {
@@ -1281,14 +2173,11 @@ RenameOutcome Rename(const RenameRequest& request) {
             }
             touched = true;
             renamer.SetNames(true);
-            try {
-                renamer.CheckTrial(outcome);
+            guard::Finally([&] { renamer.CheckTrial(outcome); }, [&] {  // 试改的名称绝不能留在工程里
                 renamer.SetNames(false);
-            } catch (...) {  // 包括内存不足。试改的名称绝不能留在工程里
-                renamer.SetNames(false);
-                throw;
-            }
-            touched = false;
+                touched = false;
+            });
+            renamer.JudgeCalls(outcome);
             renamer.AddNotes(outcome);
             if (request.dry_run) {
                 return;

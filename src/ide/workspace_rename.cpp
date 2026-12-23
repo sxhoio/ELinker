@@ -173,7 +173,7 @@ struct Workspace::PreparedRename {
 
 // 读取所有相关的页，并做好写入前的检查和备份。
 Workspace::PreparedRename Workspace::PrepareRename(std::vector<NameChange> changes, bool dry_run, bool keep_dll_entry) {
-    PreparedRename prepared{{std::move(changes), {}, main_thread_.Call(project::GetEditState), dry_run, keep_dll_entry}, {}, {}};
+    PreparedRename prepared{{std::move(changes), {}, main_thread_.Call(project::GetEditState), dry_run, keep_dll_entry, true}, {}, {}};
     // 参数、局部变量和程序集变量只有自己那一页会用到。
     const NameChange first = prepared.request.changes.front();
     const bool only_here = first.kind == NameKind::kParameter || first.kind == NameKind::kLocal ||
@@ -425,7 +425,8 @@ bool Workspace::WriteRenamed(const Target& page, const std::string& old_raw, con
         throw Problem(problem + "。没有修改");
     }
 
-    const PreparedRename prepared = PrepareRename(edit.changes, dry_run, false);
+    PreparedRename prepared = PrepareRename(edit.changes, dry_run, false);
+    prepared.request.moves_last = std::ranges::any_of(plan.blocks.subs, [](const project::SubChange& sub) { return !sub.in_place && !sub.unchanged; });
     const auto here = static_cast<std::size_t>(
         std::ranges::find(prepared.request.pages, page.id, &project::RenamePage::id) - prepared.request.pages.begin());
     if (here == prepared.request.pages.size() || prepared.request.pages[here].text != old_raw) {
@@ -433,6 +434,7 @@ bool Workspace::WriteRenamed(const Target& page, const std::string& old_raw, con
     }
     project::RenameOutcome outcome;
     try {
+        std::vector<std::string> notes;
         outcome = main_thread_.Call([&] {
             project::UndoPoint point;  // 改名和写入各提交一次，后一次失败时要一起退回
             project::RenameOutcome renamed = project::Rename(prepared.request);
@@ -452,6 +454,7 @@ bool Workspace::WriteRenamed(const Target& page, const std::string& old_raw, con
                         project::WritePage(page.id, raw, change, Utf8ToGbk(wanted, unused).value_or(std::string()));
                     if (outcome.matched) {
                         raw = std::move(outcome.text);
+                        notes = std::move(outcome.notes);
                         project::JoinLastSteps();
                     } else {
                         const int line = code_text::FirstDifference(wanted, ToText(outcome.text)).line_a;
@@ -468,6 +471,7 @@ bool Workspace::WriteRenamed(const Target& page, const std::string& old_raw, con
             }
             return renamed;
         });
+        result.notes = std::move(notes);
     } catch (const project::Error& error) {
         if (error.reason != project::Error::Reason::kChanged) {
             throw;

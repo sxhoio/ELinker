@@ -27,23 +27,50 @@ function Invoke-Step([string]$Program, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Program $Arguments 失败，退出码 $LASTEXITCODE" }
 }
 
-# 载入 v145 工具集的 x86 编译环境。
+# 载入 MSVC（优先 VS 2026 v145，兼容 VS 2022 v143）的 x86 编译环境。
 function Import-VcEnvironment {
     $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
-    $vs = & "$installer\vswhere.exe" -latest -version '[18,19)' -property installationPath
-    if (-not $vs) { throw '找不到 Visual Studio 2026。' }
+    $vswhere = Join-Path $installer 'vswhere.exe'
+    if (-not (Test-Path -LiteralPath $vswhere)) { throw '找不到 vswhere.exe，请安装 Visual Studio 2022 或 2026。' }
+
+    $vs = $null
+    $toolsetFile = $null
+    foreach ($candidate in @(
+        @{ Range = '[18,19)'; File = 'Microsoft.VCToolsVersion.v145.default.txt' },
+        @{ Range = '[17,18)'; File = 'Microsoft.VCToolsVersion.v143.default.txt' }
+    )) {
+        $found = & $vswhere -latest -products * -version $candidate.Range -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if ($found) {
+            $vs = $found
+            $toolsetFile = $candidate.File
+            break
+        }
+    }
+    if (-not $vs) { throw '找不到含 C++ x86 工具集的 Visual Studio 2022 或 2026。' }
 
     $build = Join-Path $vs 'VC\Auxiliary\Build'
-    $toolset = (Get-Content "$build\Microsoft.VCToolsVersion.v145.default.txt" -TotalCount 1).Trim()
+    $versionPath = Join-Path $build $toolsetFile
+    if (-not (Test-Path -LiteralPath $versionPath)) {
+        $versionPath = Join-Path $build 'Microsoft.VCToolsVersion.default.txt'
+    }
+    $toolsetArg = ''
+    if (Test-Path -LiteralPath $versionPath) {
+        $toolset = (Get-Content $versionPath -TotalCount 1).Trim()
+        if ($toolset) { $toolsetArg = " -vcvars_ver=$toolset" }
+    }
+
     $env:PATH = "$installer;$env:PATH"  # vcvars32.bat 自己也要调用 vswhere
-    $lines = cmd /d /c "`"$build\vcvars32.bat`" -vcvars_ver=$toolset && set"
+    $lines = cmd /d /c "`"$build\vcvars32.bat`"$toolsetArg && set"
     if ($LASTEXITCODE -ne 0) { throw "载入编译环境失败：$lines" }
     foreach ($line in $lines) {
         if ($line -match '^([^=]+)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] }
     }
 
-    # CMake 用 VS 自带的 Ninja。
-    $env:PATH = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;$env:PATH"
+    # 优先用 VS 自带的 Ninja；没有则沿用 PATH 里的 Ninja。
+    $ninjaDir = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+    if (Test-Path -LiteralPath (Join-Path $ninjaDir 'ninja.exe')) {
+        $env:PATH = "$ninjaDir;$env:PATH"
+    }
 }
 
 $savedEnv = Get-ChildItem env:

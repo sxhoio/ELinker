@@ -7,7 +7,6 @@
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "architecture": { "value": "x86", "strategy": "external" },
-      "toolset": { "value": "v145", "strategy": "external" },
       "cacheVariables": { "CMAKE_CXX_COMPILER": "cl.exe" }
     },
     {

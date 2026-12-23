@@ -11,7 +11,7 @@
 #include "background.h"
 #include "mcp_service.h"
 
-// 设置页面：上面是菜单列表，下面显示选中那一项的内容。样子见 docs/design/settings-page.html。
+// 设置页面：上面是菜单列表，下面显示选中那一项的内容。
 // 只在页面看得见时更新，全部由事件触发，没有定时器。
 // 所有函数都必须在 IDE 主线程调用。
 class SettingsPage {

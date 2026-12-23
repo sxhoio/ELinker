@@ -22,7 +22,7 @@ constexpr std::uintptr_t kMainFrame = 0x67602C;  // 主框架对象指针，对�
 constexpr std::uintptr_t kPreviewForm = 0x675F84;
 constexpr std::uintptr_t kStaticCompiling = 0x676190;
 constexpr std::uintptr_t kPackageCompiling = 0x67615C;
-constexpr std::uintptr_t kParsing = 0x682660;
+constexpr std::uintptr_t kExporting = 0x67534C;  // 1 = IDE 正在导出工程，这时写出的程序集少一个字段
 
 std::atomic<bool> g_enabled = false;
 bool g_corrupted = false;  // 这两项只在主线程使用
@@ -31,6 +31,7 @@ bool g_from_main_loop = false;
 }  // namespace
 
 void Fail(const char* action, DWORD code, bool fatal) {
+    ClearBusyFlags();
     char message[200];
     if (code == guard::kCppException && !fatal) {
         std::snprintf(message, sizeof(message), "%s时 IDE 报告了错误，可能是内存不足", action);
@@ -345,24 +346,62 @@ Image::~Image() {
 Image::Image(Image&& other) noexcept
     : memory_(std::exchange(other.memory_, nullptr)), bytes_(std::exchange(other.bytes_, {})) {}
 
-Image ExportImage() {
+namespace {
+
+// 检查完再执行 work。protected_project 是调用者以为工程有没有密码，不符就拒绝：没加密的内容不能写到磁盘上。
+template <class Work>
+void Export(const char* action, bool protected_project, Work work) {
     CheckAccess();
-    HGLOBAL memory = nullptr;
     const char* refused = nullptr;
-    Protect("导出工程", [&] {
+    Protect(action, [&] {
         if (Field<int>(kProject, kFileType) != 1) {
             // 其他类型在导出时会打开页、弹消息框。
             refused = "当前打开的不是普通源程序，写入前没法备份，所以不能修改";
-        } else if (!Text(kProject, kPassword).empty()) {
-            refused = "工程设有密码。写入前要先备份，而备份出来的文件没有密码、谁都能看，所以不能修改有密码的工程。"
-                      "读取和搜索不受影响";
+        } else if (Text(kProject, kPassword).empty() == protected_project) {
+            refused = "工程的密码刚刚变了，没有备份，也没有修改。请重试";
         } else {
-            memory = entries::SerializeProject(kProject);
+            // IDE 中途出错时不会恢复这个标志，以后撤销记录里的程序集就会读错。
+            guard::Finally(work, [] { At<int>(kExporting) = 0; });
         }
     });
     if (refused) {
         throw Error(Reason::kUnsupported, refused);
     }
+}
+
+}  // namespace
+
+bool HasPassword() {
+    CheckAccess();
+    bool found = false;
+    Protect("读取工程状态", [&] { found = !Text(kProject, kPassword).empty(); });
+    return found;
+}
+
+bool SaveEncrypted(const std::string& path) {
+    void* const errors = reinterpret_cast<void*>(0x6761A0);
+    constexpr std::size_t kErrorCount = 0x08;
+    bool saved = false;
+    Export("备份工程", true, [&] {
+        const bool had_errors = Field<int>(errors, kErrorCount) != 0;
+        void* old_path = nullptr;
+        entries::CopyString(&old_path, Part(kPath));
+        guard::Finally([&] { saved = entries::SaveProject(kProject, path.c_str(), 0) == 1; },
+                       [&] {
+                           entries::AssignString(Part(kPath), &old_path);
+                           entries::FreeString(&old_path);
+                           // 留着的话，用户的下一个操作会弹出“保存程序失败”。
+                           if (!had_errors && Field<int>(errors, kErrorCount) != 0) {
+                               entries::ClearErrors(errors);
+                           }
+                       });
+    });
+    return saved;
+}
+
+Image ExportImage() {
+    HGLOBAL memory = nullptr;
+    Export("导出工程", false, [&] { memory = entries::SerializeProject(kProject); });
     if (!memory) {
         throw Error(Reason::kFailed, "IDE 导出工程失败");
     }

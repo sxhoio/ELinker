@@ -46,6 +46,8 @@ constexpr std::size_t kReadOnly = 0x354;      // 1 = 只读
 constexpr std::size_t kForceModified = 0x358;
 constexpr std::size_t kSavedUndoPosition = 0x35C;
 
+constexpr std::uintptr_t kParsing = 0x682660;          // 1 = IDE 正在解析文本
+constexpr std::uintptr_t kQuiet = 0x676194;            // 1 = IDE 正在安静地检查语句：不提示错误，有几个相符时也不弹框，取第一个
 constexpr std::uintptr_t kUndoTransaction = 0x67625C;  // -1 = 没有打开的事务
 constexpr std::uintptr_t kUndoPosition = 0x676260;
 
@@ -84,10 +86,32 @@ inline int RecordCount(const void* records) {
     return Field<int>(records, 0x04);
 }
 
+// 用户在“系统配置”里选的名称输入方式：默认按拼音或首拼匹配，同名的东西有几个时会弹框让人选，检查语句和编译时都一样。
+// 设成单引号就只找写法完全相同的，由近到远：局部变量、参数、程序集变量、窗口组件、全局变量。
+// 存在期间生效，析构时恢复用户的设置。
+class ExactNames {
+public:
+    ExactNames() : saved_(std::exchange(At<char>(kInputMode), '\'')) {}
+    ~ExactNames() { At<char>(kInputMode) = saved_; }
+    ExactNames(const ExactNames&) = delete;
+    ExactNames& operator=(const ExactNames&) = delete;
+
+private:
+    static constexpr std::uintptr_t kInputMode = 0x67555C;
+    const char saved_;
+};
+
 // 现在能不能读取工程。能就什么都不做，不能就抛 Error。
 void CheckAccess();
 // 不检查状态，直接按文本格式输出一页。要放在 Protect 里；找不到这一页返回 false。
 bool FormatPage(PageId id, std::string& text);
+
+// 解析文本、检查语句到一半抛出异常时，IDE 来不及恢复这两个标志：以后会一直以为正在解析，或者替用户做选择。
+// guard::Run 返回异常码以后调用。我们开始以前，它们一定都是 0。
+inline void ClearBusyFlags() {
+    At<int>(kParsing) = 0;
+    At<int>(kQuiet) = 0;
+}
 
 // 把 guard::Run 的异常码变成 Error 抛出。fatal 表示中途失败会留下不一致的数据，以后不能再访问。
 [[noreturn]] void Fail(const char* action, DWORD code, bool fatal);

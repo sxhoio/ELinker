@@ -1,13 +1,12 @@
 #include "external_code.h"
 
-#include <bcrypt.h>
-
 #include <algorithm>
 #include <vector>
 
 #include "app_data.h"
 #include "arguments.h"
 #include "function_ref.h"
+#include "hash.h"
 #include "mcp.h"
 #include "text.h"
 
@@ -97,40 +96,27 @@ bool Exists(const std::wstring& path) {
     return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-std::string Hex(const unsigned char* bytes, size_t size) {
-    std::string text;
-    for (size_t i = 0; i < size; ++i) {
-        text += "0123456789abcdef"[bytes[i] >> 4];
-        text += "0123456789abcdef"[bytes[i] & 15];
-    }
-    return text;
-}
-
 // 分块算，不把整个文件读进 32 位 IDE 的内存。打不开返回空。
 std::string HashFile(const std::wstring& path) {
     const Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   nullptr, OPEN_EXISTING, 0, nullptr));
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    if (!file.value || BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0) != 0) {
+    if (!file.value) {
         return {};
     }
+    Sha256Hash hash;
     std::string buffer(65536, '\0');
     DWORD read = 0;
     BOOL ok;
     while ((ok = ReadFile(file.value, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr)) && read > 0) {
-        BCryptHashData(hash, reinterpret_cast<PUCHAR>(buffer.data()), read, 0);
+        hash.Add({buffer.data(), read});
     }
-    unsigned char digest[32];
-    const bool done = BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0;
-    BCryptDestroyHash(hash);
-    return ok && done ? Hex(digest, sizeof(digest)) : std::string();
+    return ok ? hash.Finish() : std::string();
 }
 
 std::string HashText(std::string_view text) {
-    unsigned char digest[32] = {};
-    BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(const_cast<char*>(text.data())),
-               static_cast<ULONG>(text.size()), digest, sizeof(digest));
-    return Hex(digest, sizeof(digest));
+    Sha256Hash hash;
+    hash.Add(text);
+    return hash.Finish();
 }
 
 unsigned long long Value(DWORD high, DWORD low) {
@@ -177,6 +163,15 @@ bool HasResult(const std::string& output) {
                     "）。没有解包");
 }
 
+// 不让 job 里的程序往外发数据：出站限到每秒 1 字节，连接发不出去。Windows 10 起才有这个功能，设不上返回 false。
+bool BlockNetwork(HANDLE job) {
+    JOBOBJECT_NET_RATE_CONTROL_INFORMATION network{};
+    network.MaxBandwidth = 1;
+    network.ControlFlags = static_cast<JOB_OBJECT_NET_RATE_CONTROL_FLAGS>(JOB_OBJECT_NET_RATE_CONTROL_ENABLE |
+                                                                          JOB_OBJECT_NET_RATE_CONTROL_MAX_BANDWIDTH);
+    return SetInformationJobObject(job, JobObjectNetRateControlInformation, &network, sizeof(network)) != FALSE;
+}
+
 Run Launch(const std::wstring& exe, std::wstring command, const Options& options) {
     static LONG serial = 0;
     const std::wstring unique =
@@ -200,14 +195,9 @@ Run Launch(const std::wstring& exe, std::wstring command, const Options& options
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-    // 出站限到每秒 1 字节：连接发不出去。设不上就不启动。
-    JOBOBJECT_NET_RATE_CONTROL_INFORMATION network{};
-    network.MaxBandwidth = 1;
-    network.ControlFlags = static_cast<JOB_OBJECT_NET_RATE_CONTROL_FLAGS>(JOB_OBJECT_NET_RATE_CONTROL_ENABLE |
-                                                                          JOB_OBJECT_NET_RATE_CONTROL_MAX_BANDWIDTH);
     if (!job.value ||
         !SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
-        !SetInformationJobObject(job.value, JobObjectNetRateControlInformation, &network, sizeof(network))) {
+        !BlockNetwork(job.value)) {
         CannotStart("设置限制");
     }
 
@@ -601,6 +591,13 @@ json Open(const std::wstring& file, const Options& options) {
         json result = *previous;
         result["cached"] = true;
         return result;
+    }
+
+    // ---- 拦不住它联网就不运行。放在检查安装之前，免得用户白装一趟
+    if (!BlockNetwork(Handle(CreateJobObjectW(nullptr, nullptr)).value)) {
+        Fail("这台电脑用不了这个工具，它需要 Windows 10 或更新的系统。解包用的 e-packager 每次启动都会联网查更新，"
+             "ELinker 靠系统的限速功能拦住它，这台电脑的 Windows 没有这个功能。没有解包。其他工具不受影响；"
+             "要参考这个文件，可以请用户在 Windows 10 或更新的电脑上解包，再把结果文件夹拷过来");
     }
 
     // ---- e-packager 在不在、是不是固定的那个版本

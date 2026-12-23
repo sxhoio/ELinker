@@ -1,11 +1,302 @@
-// 页文本的纯文字处理。这里只有读出来的写法。
+// 页文本的纯文字处理：读出来的写法，以及插入、删除以后空行的个数。
 #include <windows.h>
+
+#include <algorithm>
+#include <vector>
 
 #include "check.h"
 #include "ide/code_text.h"
+#include "ide/gbk.h"
+#include "ide/rename.h"
 #include "text.h"
 
+namespace {
+
+using Strings = std::vector<std::string>;
+
+const std::string kTemp = "' 临时";
+const std::string kVar = ".局部变量 新, 整数型";
+
+Strings Split(const std::string& text) {
+    const auto lines = code_text::Lines(text);
+    return {lines.begin(), lines.end()};
+}
+
+std::string Join(const Strings& lines) {
+    std::string text;
+    for (const std::string& line : lines) {
+        text += line + "\n";
+    }
+    return text;
+}
+
+// 在第 row 行（从 0 数）前面插入几行。
+std::string Insert(const std::string& text, std::size_t row, const Strings& added) {
+    Strings lines = Split(text);
+    lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(row), added.begin(), added.end());
+    return Join(lines);
+}
+
+std::string Without(const std::string& text, const std::string& line) {
+    Strings lines = Split(text);
+    std::erase(lines, line);
+    return Join(lines);
+}
+
+std::ptrdiff_t Blanks(const std::string& text) {
+    return std::ranges::count(Split(text), std::string());
+}
+
+// IDE 会把这一页输出成什么样：声明后面、每个子程序前面各有一个分隔，一定要有的空行也在。
+std::string Output(const std::string& text) {
+    Strings heads(1);  // 第一项是第一个子程序之前的
+    bool in_head = true;
+    for (const std::string& line : Split(text)) {
+        const bool is_sub = line.starts_with(".子程序");
+        if (is_sub) {
+            heads.emplace_back();
+        }
+        in_head = is_sub || (in_head && (heads.size() == 1 || line.empty() || line.starts_with(".参数") || line.starts_with(".局部变量")));
+        if (in_head && !line.empty()) {
+            heads.back() += line + "\n";
+        }
+    }
+    std::string result = heads[0];
+    const auto bodies = code_text::Bodies(text, true);
+    for (std::size_t i = 0; i < bodies.size(); ++i) {
+        result += "\n" + heads[i + 1] + "\n";
+        for (const code_text::BodyLine& line : bodies[i]) {
+            result += line.text + "\n";
+        }
+    }
+    return result;
+}
+
+// 把页改成 wanted，返回写入以后读到的内容。改动的每一行也要和它一致。
+std::string Write(const std::string& page, const std::string& wanted) {
+    project::PageChange change;
+    if (!code_text::PlanChange(project::PageType::kCode, page, wanted, change).empty()) {
+        return "不能写入";
+    }
+    if (change.blocks.empty()) {
+        return page;
+    }
+    const std::string arranged = code_text::MoveBlanks(wanted, change.moved);
+    const auto bodies = code_text::Bodies(arranged, true);
+    for (std::size_t i = 0; i < change.blocks.subs.size(); ++i) {
+        const auto same = [](const project::CodeLine& line, const code_text::BodyLine& body) { return line.blank == body.text.empty(); };
+        if (!std::ranges::equal(change.blocks.subs[i].lines, bodies[static_cast<std::size_t>(change.blocks.first) + i], same)) {
+            return "要写的行和整页文本对不上";
+        }
+    }
+    const std::string result = Output(arranged);
+    // 主线程核对时用 GBK，结论要一样。
+    std::string bad;
+    const std::string gbk = Utf8ToGbk(wanted, bad).value_or(std::string());
+    return code_text::SameCode(Utf8ToGbk(result, bad).value_or(std::string()), code_text::MoveBlanks(gbk, change.moved)) ? result : "GBK 的结果不同";
+}
+
+// 只改一个声明：和 edit_code_item 一样，换掉它的那几行，后面不归它的空行留着。
+struct Item {
+    std::string text;
+    std::size_t first;
+    std::size_t last;
+};
+
+Item ReadItem(const std::string& page, const std::string& name) {
+    for (const code_text::Item& item : code_text::Items(page)) {
+        if (item.name == name) {
+            const Strings lines = Split(page);
+            const auto first = static_cast<std::size_t>(item.first_line) - 1;
+            const auto last = static_cast<std::size_t>(item.last_line);
+            return {Join({lines.begin() + static_cast<std::ptrdiff_t>(first), lines.begin() + static_cast<std::ptrdiff_t>(last)}), first, last};
+        }
+    }
+    return {};
+}
+
+std::string WriteItem(const std::string& page, const std::string& name, const std::string& text) {
+    const Item item = ReadItem(page, name);
+    Strings lines = Split(page);
+    const Strings added = Split(text);
+    lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(item.first), lines.begin() + static_cast<std::ptrdiff_t>(item.last));
+    lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(item.first), added.begin(), added.end());
+    return Write(page, Join(lines));
+}
+
+// 一个子程序放在中间和末尾各得到一页。start 是它的声明之后的那一行，end 是它的区域结束的地方，都从 0 数。
+struct Case {
+    std::string page;
+    std::size_t start;
+    std::size_t end;
+    std::string head;  // 它的声明部分
+    bool only_blank;
+};
+
+std::vector<Case> Cases() {
+    std::vector<Case> cases;
+    const std::string before = ".程序集 集\n\n.子程序 前\n\n' 前\n\n\n";
+    for (const std::string& head : {std::string(".子程序 试\n"), std::string(".子程序 试\n.参数 甲, 整数型\n.局部变量 乙, 整数型\n")}) {
+        for (const char* body : {"\n", "\n\n\n", "' 注\n", "甲 ＝ 1\n", "\n甲 ＝ 1\n\n\n乙 ＝ 1\n\n", ".如果真 (真)\n.如果真结束\n\n",
+                                 "\n.如果 (真)\n\n.否则\n\n.如果结束\n\n\n"}) {
+            for (const char* after : {"", "\n.子程序 后\n\n\n", "\n.子程序 后\n\n\n' 后\n"}) {
+                const std::string page = before + head + "\n" + body + after;
+                const std::size_t start = Split(before + head).size();
+                const std::size_t end = start + 1 + Split(body).size() + (*after ? 1 : 0);
+                cases.push_back({page, start, end, head, std::string(body).find_first_not_of('\n') == std::string::npos});
+            }
+        }
+    }
+    return cases;
+}
+
+void TestBlankRounds() {
+    bool output = true;
+    bool added = true;
+    bool blanks_kept = true;
+    bool restored = true;
+    bool explicit_added = true;
+    bool explicit_removed = true;
+    for (const Case& each : Cases()) {
+        const std::string& page = each.page;
+        output = output && Output(page) == page && Write(page, page) == page;
+        for (std::size_t row = each.start; row <= each.end; ++row) {
+            // 在任何一行前面加一行再删掉，反复做，和原来完全一样。
+            std::string now = page;
+            for (int turn = 0; turn < 3; ++turn) {
+                const std::string more = Write(now, Insert(now, row, {kTemp}));
+                added = added && std::ranges::count(Split(more), kTemp) == 1 && Without(more, kTemp).size() == now.size();
+                blanks_kept = blanks_kept && Blanks(more) == Blanks(now);
+                now = Write(more, Without(more, kTemp));
+            }
+            restored = restored && now == page;
+            // 同时加了空行，空行都算数。
+            for (const Strings& lines : {Strings{kTemp, "", "' 二"}, Strings{kTemp, "", "", "' 二"}}) {
+                const std::string more = Write(page, Insert(page, row, lines));
+                explicit_added = explicit_added && Blanks(more) == Blanks(page) + static_cast<std::ptrdiff_t>(lines.size()) - 2 &&
+                                 more.find(Join(lines)) != std::string::npos;
+            }
+            const std::string more = Write(page, Insert(page, row, {""}));
+            explicit_added = explicit_added && Blanks(more) == Blanks(page) + 1;
+            Strings lines = Split(page);
+            if (row < each.end && lines[row].empty()) {
+                lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(row));
+                const std::string less = Write(page, Join(lines));
+                explicit_removed = explicit_removed && less == Output(Join(lines)) && Blanks(less) <= Blanks(page);
+            }
+        }
+    }
+    CHECK(output);
+    CHECK(added);
+    CHECK(blanks_kept);
+    CHECK(restored);
+    CHECK(explicit_added);
+    CHECK(explicit_removed);
+}
+
+// 在分隔后面加局部变量，后面的空行不会被当成分隔。
+void TestBlankVariables() {
+    bool kept = true;
+    for (const Case& each : Cases()) {
+        const Strings lines = Split(each.page);
+        for (std::size_t row = each.start; row <= each.end; ++row) {
+            const std::string more = Write(each.page, Insert(each.page, row, {kVar}));
+            kept = kept && Blanks(more) == Blanks(each.page) && Write(more, Without(more, kVar)) == each.page;
+            if (row < lines.size() && !lines[row].empty()) {
+                break;  // 再往后就在语句中间了，那里不能有变量
+            }
+        }
+    }
+    CHECK(kept);
+}
+
+// 分隔都在原处的文本，不管原来是什么样，写入以后都和它完全一样。整页写回和恢复靠这一条。
+void TestBlankExact() {
+    bool exact = true;
+    const std::vector<Case> cases = Cases();
+    for (const Case& from : cases) {
+        for (const Case& to : cases) {
+            exact = exact && Write(from.page, to.page) == to.page;
+        }
+    }
+    CHECK(exact);
+}
+
+// edit_code_item 的几种写法混着用。
+void TestBlankItems() {
+    bool restored = true;
+    bool kept = true;
+    for (const Case& each : Cases()) {
+        const std::string text = ReadItem(each.page, "试").text;
+        CHECK(!each.only_blank || text == each.head + "\n");
+        const std::size_t head = Split(each.head).size();
+        Strings writes;
+        for (std::size_t row = head; row <= Split(text).size(); ++row) {
+            writes.push_back(Insert(text, row, {kTemp}));  // 按行插入
+        }
+        if (each.only_blank) {
+            writes.push_back(code_text::AddGaps(each.head + kTemp));  // 整个替换，写了或者没写分隔
+            writes.push_back(code_text::AddGaps(each.head + "\n" + kTemp + "\n"));
+        }
+        for (const std::string& write : writes) {
+            const std::string more = WriteItem(each.page, "试", write);
+            kept = kept && Blanks(more) == Blanks(each.page);
+            restored = restored && WriteItem(more, "试", Without(ReadItem(more, "试").text, kTemp)) == each.page &&
+                       WriteItem(more, "试", code_text::AddGaps(text)) == each.page;
+            if (each.only_blank) {
+                restored = restored && WriteItem(more, "试", code_text::AddGaps(each.head)) == each.page;
+            }
+        }
+    }
+    CHECK(kept);
+    CHECK(restored);
+}
+
+void TestBlankRewrites() {
+    const std::string next = "\n.子程序 后\n\n' 后\n";
+    const std::string head = ".程序集 集\n\n.子程序 试\n\n";
+    // 整段重写又省掉了分隔时，写的空行都算数。
+    const std::string page = head + "甲\n乙\n" + next;
+    CHECK(Write(page, ".程序集 集\n\n.子程序 试\n丙\n\n丁\n乙\n" + next) == head + "丙\n\n丁\n乙\n" + next);
+    CHECK(Write(page, head + "丙\n\n丁\n" + next.substr(1)) == head + "丙\n\n丁\n" + next);
+    CHECK(Write(page, ".程序集 集\n\n.子程序 试\n丙\n\n甲\n乙\n" + next.substr(1)) == head + "丙\n\n甲\n乙\n" + next);
+    // 一次在两处插入，同一页其他子程序也一起改。
+    CHECK(Write(page, ".程序集 集\n\n.子程序 试\n丙\n\n甲\n乙\n\n丁\n.子程序 后\n戊\n\n' 后\n") ==
+          head + "丙\n甲\n乙\n丁\n\n.子程序 后\n\n戊\n' 后\n");
+    // 出错时行号仍是写的那一份里的。
+    project::PageChange change;
+    CHECK(code_text::PlanChange(project::PageType::kCode, page, ".程序集 集\n\n.子程序 试\n丙\n\n甲\n乙\t\n" + next, change)
+              .starts_with("第 7 行有制表符"));
+    // 说明差异时先说语句，不说空行。
+    const code_text::Difference difference = code_text::FirstDifference(".子程序 试\n丙\n\n甲\n乙\n", ".子程序 试\n\n丙\n甲\n丁\n");
+    CHECK(difference.line_a == 5 && difference.line_b == 5);
+
+    using code_text::AddGaps;
+    CHECK(AddGaps("") == "" && AddGaps(".子程序 甲") == ".子程序 甲\n\n" && AddGaps(".子程序 甲\n\n") == ".子程序 甲\n\n");
+    CHECK(AddGaps(".子程序 甲\r\n.参数 乙\r\n丙\r\n\r\n丁") == ".子程序 甲\r\n.参数 乙\r\n\n丙\r\n\r\n丁\n");
+    CHECK(AddGaps(".版本 2\n\n.子程序 甲\n\n.局部变量 乙\n丙\n.子程序 丁\n") ==
+          ".版本 2\n\n.子程序 甲\n\n.局部变量 乙\n\n丙\n.子程序 丁\n\n");
+    CHECK(AddGaps(".DLL命令 甲\n.参数 乙\n") == ".DLL命令 甲\n.参数 乙\n");
+}
+
+}  // namespace
+
+// 语句的文字里注释从哪里开始。
+void TestRemarkBegin() {
+    const auto check = [](const wchar_t* code, const wchar_t* remark) {
+        return names::RemarkBegin(ToGbk(std::wstring(code) + remark)) == ToGbk(code).size();
+    };
+    CHECK(check(L"", L"' 只有注释"));
+    CHECK(check(L"  ", L"'"));
+    CHECK(check(L"数 ＝ 1  ", L"' 后面的“注释'"));
+    CHECK(check(L"文 ＝ “单引号 ' 和 ‘ 都在文本里”  ", L"' 注释"));
+    CHECK(check(L"文 ＝ \"半角引号里的 '\" ", L"‘ 全角的单引号"));
+    CHECK(check(L"没有注释 (1)", L""));
+    CHECK(check(L"", L""));
+}
+
 int main() {
+    TestRemarkBegin();
     const TestData data;
     const auto show = [](const std::string& text) { return code_text::ShowMaskedSwitch(text); };
     CHECK(show(".判断开始断 (甲 ＝ 1)") == ".' 判断开始 (甲 ＝ 1)");
@@ -24,11 +315,16 @@ int main() {
     // 换过的写法和原来的算同一段代码，也能认出是屏蔽的语句。
     CHECK(code_text::SameCode(".判断开始断 (甲)", show(".判断开始断 (甲)")));
     CHECK(code_text::Unmask(show(".判断开始断 (甲)")) == ".判断开始 (甲)");
-    // 子程序里的空行是内容，分隔用的和 IDE 一定要有的不算。更多用例在 offline_test.cpp。
+    // 子程序里的空行是内容，分隔用的和 IDE 一定要有的不算。
     const std::string sub = ".子程序 甲\n\n乙\n";
     CHECK(!code_text::SameCode(sub, sub + "\n"));
     CHECK(!code_text::SameCode(sub, ".子程序 甲\n\n\n乙\n"));
     CHECK(code_text::SameCode(sub, ".子程序 甲\n乙\n"));
     CHECK(code_text::SameCode(sub + ".如果真 (丙)\n.如果真结束\n", sub + ".如果真 (丙)\n.如果真结束\n\n"));
+    TestBlankRounds();
+    TestBlankVariables();
+    TestBlankExact();
+    TestBlankItems();
+    TestBlankRewrites();
     return Failures();
 }

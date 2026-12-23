@@ -124,6 +124,15 @@ private:
 };
 
 // 导出当前工程。不改变工程路径和“已修改”状态，也不写磁盘；写文件由调用者在其他线程做。
+// 得到的内容没有加密，所以工程有密码时抛 kUnsupported，要改用 SaveEncrypted。
 Image ExportImage();
+
+// 当前工程有没有密码。
+bool HasPassword();
+
+// 有密码的工程用这个备份：由 IDE 自己的存盘函数写成文件，带同样的密码加密，包含没保存的改动。
+// path 是系统代码页的完整路径。工程的路径、“已修改”状态和界面都不变，中途出错也一样。
+// 没写成时返回 false 或者抛 Error，可能留下写了一半的文件（也是加密的），由调用者删除。
+bool SaveEncrypted(const std::string& path);
 
 }  // namespace project

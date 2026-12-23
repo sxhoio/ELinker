@@ -31,14 +31,6 @@ constexpr const char* kItemList = "列表项目";
 constexpr const char* kTabList = "子夹管理";
 constexpr int kCoreLibrary = 1;
 
-// 接管整个窗口的组件：销毁它时，支持库会把它所在的窗口一起销毁，设计器就空了。改它自己的属性要先销毁再重建，
-// 删除、移动也要销毁，撤销新增时同样。所以只改位置、标记这些不用重建的。新建窗口时可以带上它，因为撤销时整个窗口都会去掉。
-constexpr const char* kWindowOwners[] = {"窗口EX"};
-
-bool OwnsWindow(const ComponentClass& type) {
-    return type.owns_window || std::ranges::find(kWindowOwners, GbkToUtf8(type.name)) != std::end(kWindowOwners);
-}
-
 std::string Shown(std::string_view gbk) {
     return "“" + GbkToUtf8(gbk) + "”";
 }
@@ -397,11 +389,12 @@ private:
     }
     void RenameNode(Node& node, const std::string& name);
 
-    // 要销毁或重建这个组件才能完成的修改。
-    void RequireRebuildable(const Node& node, const char* what) const {
-        if (!node.added && !IsWindow(node) && OwnsWindow(ClassOf(node))) {
-            Refuse({Shown(ClassOf(node).name), "接管了整个窗口，由工具", what,
-                    "会损坏设计器，所以不能做，请让用户在 IDE 里改。它的位置、大小、标记、可视这些可以改"});
+    // 扩展界面的“窗口EX”铺满整个窗口。设计器开着时只能用最先创建的那个，去掉它或者后来再加，设计器显示的就不对了。
+    // 新建窗口时可以带上它，因为撤销时整个窗口都会去掉。
+    void RequireMovable(const Node& node, const char* what) const {
+        if (!node.added && !IsWindow(node) && ClassOf(node).covers_window) {
+            Refuse({Shown(ClassOf(node).name), "管着整个窗口，由工具", what,
+                    "会损坏设计器，所以不能做，请让用户在 IDE 里改。它的属性可以改"});
         }
     }
 
@@ -536,7 +529,6 @@ const PropertyInfo& Planner::FindProperty(const Node& node, const std::string& n
 }
 
 void Planner::ChangeData(Node& node, const std::vector<PropertyEdit>& edits, const std::vector<std::string>& names) {
-    RequireRebuildable(node, "改它自己的属性");
     const std::vector<PropertyInfo>& properties = ClassOf(node).properties;
     ChangedData changed;
     try {
@@ -615,7 +607,6 @@ void Planner::CopyFrom(Node& node, const std::string& source_name, const std::ve
     }
     const ComponentClass& type = ClassOf(node);
     if (wanted.empty()) {
-        RequireRebuildable(node, "改它自己的属性");
         node.item.data = source.item.data;
         if (type.tabs) {
             SetTabCount(node, TabCount(node));
@@ -668,8 +659,8 @@ void Planner::Do(const forms::AddComponent& edit) {
         Refuse({"“", edit.like, "”不是", Shown(type.name), "，不能照着它新建"});
     }
 
-    if (OwnsWindow(type) && !input_.is_new) {
-        Refuse({Shown(type.name), "会接管整个窗口，不能加到已有的窗口里：撤销时会损坏设计器。请让用户在 IDE 里加，",
+    if (type.covers_window && !input_.is_new) {
+        Refuse({Shown(type.name), "管着整个窗口，不能加到已有的窗口里，会损坏设计器。请让用户在 IDE 里加，",
                 "或者新建一个带有它的窗口"});
     }
 
@@ -727,12 +718,12 @@ void Planner::Do(const forms::DeleteComponent& edit) {
     if (IsWindow(node)) {
         Refuse({"这是窗口自己，删除窗口要用 delete_form"});
     }
-    RequireRebuildable(node, "删除");
+    RequireMovable(node, "删除");
     Detach(node);
     std::vector<std::uint32_t> doomed = {node.id};
     for (std::size_t i = 0; i < doomed.size(); ++i) {
         const Node& each = *FindId(doomed[i]);
-        RequireRebuildable(each, "删除");
+        RequireMovable(each, "删除");
         Use(each);
         KeepSubs(each);
         if (!each.added) {
@@ -752,7 +743,7 @@ void Planner::Do(const forms::MoveComponent& edit) {
     if (IsWindow(*node)) {
         Refuse({"窗口自己不能移动到别的组件里"});
     }
-    RequireRebuildable(*node, "移动");
+    RequireMovable(*node, "移动");
     const std::uint32_t id = node->id;
     const Node* const old_parent = node->item.parent ? FindId(node->item.parent) : nullptr;
     if (edit.parent || edit.tab) {

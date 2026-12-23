@@ -13,7 +13,6 @@
 #include <cstring>
 #include <limits>
 #include <optional>
-#include <set>
 #include <string_view>
 #include <utility>
 
@@ -52,8 +51,6 @@ std::string TypeName(std::uint32_t type) {
         default: return "对象";
     }
 }
-
-std::set<std::string> g_window_owners;  // 组件类型的名称，GBK
 
 std::string ToGbkText(const std::string& utf8) {
     std::string bad;
@@ -310,7 +307,7 @@ ComponentClasses ListComponentClasses() {
                                     (state & LDT_IS_TAB_UNIT) != 0,
                                     (state & LDT_IS_FUNCTION_PROVIDER) != 0,
                                     HasTabStop(state),
-                                    g_window_owners.contains(LibraryText(type.m_szName)),
+                                    units::CoversWindow(id),
                                     units::Describe(type),
                                     {}};
                 AddOwnEvents(type, each.events);
@@ -344,14 +341,9 @@ std::vector<std::string> ListHotKeys() {
     return keys;
 }
 
-void MarkWindowOwner(std::uint32_t type) {
-    if (const LIB_DATA_TYPE_INFO* const info = FindComponentType(type)) {
-        g_window_owners.insert(LibraryText(info->m_szName));
-    }
-}
+namespace {
 
-std::vector<PropertyValue> ReadProperties(const UnitData& unit) {
-    CheckAccess();
+std::vector<PropertyValue> ReadData(const UnitData& unit) {
     const LIB_DATA_TYPE_INFO& type = RequireType(unit);
     std::vector<PropertyValue> values;
     WithHost([&](units::Host& host) {
@@ -363,6 +355,13 @@ std::vector<PropertyValue> ReadProperties(const UnitData& unit) {
         FailLibrary();
     }
     return values;
+}
+
+}  // namespace
+
+std::vector<PropertyValue> ReadProperties(const UnitData& unit) {
+    CheckAccess();
+    return ReadData(unit);
 }
 
 int CountTabs(const UnitData& unit) {
@@ -390,7 +389,66 @@ bool Matches(const PropertyInfo& info, const PropertyValue& now, const PropertyV
            (info.type == UD_FONT && FormatProperty(info, now) == FormatProperty(info, wanted));
 }
 
+// 换成支持库要的格式。得到的指针指向 value 里，用完以前不能动它。
+UNIT_PROPERTY_VALUE ToRaw(short kind, PropertyValue& value) {
+    UNIT_PROPERTY_VALUE raw;
+    if (units::IsText(kind)) {
+        raw.m_szText = value.bytes.data();
+    } else if (IsBlob(kind)) {
+        raw.m_data.m_pData = value.bytes.empty() ? nullptr : reinterpret_cast<LPBYTE>(value.bytes.data());
+        raw.m_data.m_nDataSize = static_cast<INT>(value.bytes.size());
+    } else if (kind == UD_DOUBLE || kind == UD_DATE_TIME) {
+        raw.m_double = value.real;
+    } else {
+        raw.m_int = value.number;
+    }
+    return raw;
+}
+
 }  // namespace
+
+bool ChangeLiveUnit(const UnitData& unit, const std::string& data, std::uint32_t live) {
+    std::vector<PropertyValue> old;
+    std::vector<PropertyValue> wanted;
+    try {
+        old = ReadData(unit);  // 用户撤销时也会用到，那时 CheckAccess 会说 IDE 正忙
+        UnitData changed = unit;
+        changed.data = data;
+        wanted = ReadData(changed);
+    } catch (const Error&) {
+        return false;
+    }
+    bool same = false;
+    const DWORD code = guard::Run([&] {
+        const LIB_DATA_TYPE_INFO& type = *FindComponentType(unit.type);
+        const auto notify = units::Interface<PFN_NOTIFY_PROPERTY_CHANGED>(type, ITF_NOTIFY_PROPERTY_CHANGED);
+        const std::vector<PropertyInfo> properties = units::Describe(type);
+        const auto matches = [&](std::size_t i, const PropertyValue& a, const PropertyValue& b) {
+            return a.known == b.known && SameValue(properties[i].type, a, b);
+        };
+        // 有的属性活动组件给出的本来就和数据里的不同，例如扩展界面选择夹的子夹。不碰它们。
+        const std::vector<PropertyValue> before = units::ReadValues(type, properties, live);
+        for (int round = 0; notify && !same && round < 3; ++round) {  // 改一项可能连带改掉前面的，再来一遍
+            same = true;
+            for (std::size_t i = 0; i < properties.size(); ++i) {
+                // 每一项都重新读：前面的改动可能已经连带改好了它。
+                if (!wanted[i].known || (matches(i, old[i], wanted[i]) && !matches(i, before[i], old[i])) ||
+                    matches(i, units::ReadValues(type, {properties[i]}, live).front(), wanted[i])) {
+                    continue;
+                }
+                same = false;
+                PropertyValue value = wanted[i];
+                UNIT_PROPERTY_VALUE raw = ToRaw(properties[i].type, value);
+                LPTSTR tip = nullptr;
+                // 返回真表示要重新创建，外形才会变。窗口自己不会重新创建，用户在属性表里改它时，IDE 也不管这个返回值。
+                if (notify(live, properties[i].index, &raw, &tip) && unit.type != form_format::kWindowType) {
+                    return;
+                }
+            }
+        }
+    });
+    return code == 0 && same;
+}
 
 ChangedData ChangeProperties(const UnitData& unit, const std::vector<PropertyEdit>& edits) {
     CheckAccess();
@@ -421,25 +479,14 @@ ChangedData ChangeProperties(const UnitData& unit, const std::vector<PropertyEdi
         bool changed = false;
         for (const PropertyEdit& edit : edits) {
             const PropertyInfo& property = properties[static_cast<std::size_t>(edit.index)];
-            const short kind = property.type;
             // 值没变就不写：有的属性写一遍原来的值也会连带改掉别的，例如标签的“数据源”会清掉标题。
             if (const PropertyValue now = units::ReadValues(type, {property}, created).front();
                 now.known && Matches(property, now, edit.value)) {
                 continue;
             }
             changed = true;
-            std::string bytes = edit.value.bytes;  // 支持库的参数没写 const
-            UNIT_PROPERTY_VALUE raw;
-            if (units::IsText(kind)) {
-                raw.m_szText = bytes.data();
-            } else if (IsBlob(kind)) {
-                raw.m_data.m_pData = bytes.empty() ? nullptr : reinterpret_cast<LPBYTE>(bytes.data());
-                raw.m_data.m_nDataSize = static_cast<INT>(bytes.size());
-            } else if (kind == UD_DOUBLE || kind == UD_DATE_TIME) {
-                raw.m_double = edit.value.real;
-            } else {
-                raw.m_int = edit.value.number;
-            }
+            PropertyValue value = edit.value;  // 支持库的参数没写 const
+            UNIT_PROPERTY_VALUE raw = ToRaw(property.type, value);
             LPTSTR tip = nullptr;
             // 返回真表示要按新的数据重新创建，外形才会变。
             if (notify(created, edit.index, &raw, &tip) && (!save(created) || !(created = create(result.data)))) {

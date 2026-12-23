@@ -49,6 +49,11 @@ inline const auto InitBuffer = reinterpret_cast<Buffer*(__thiscall*)(Buffer*)>(0
 inline const auto FreeBuffer = reinterpret_cast<void(__thiscall*)(Buffer*)>(0x491AB0);
 // 把工程序列化到内存，返回归调用者所有的 HGLOBAL，失败返回空。
 inline const auto SerializeProject = reinterpret_cast<void*(__thiscall*)(const void* project)>(0x464050);
+// 把工程存成文件，和用户存盘时相同，有密码就加密。path 是系统代码页的路径，view 为 1 时连打开着哪些页也存进去。
+// 返回 1 表示成功，这时工程的路径也变成了 path；失败时往错误列表里加一条。
+inline const auto SaveProject = reinterpret_cast<int(__thiscall*)(void* project, const char* path, int view)>(0x458020);
+// 清空错误列表。
+inline const auto ClearErrors = reinterpret_cast<void(__thiscall*)(void* errors)>(0x486BF0);
 
 // ---------------------------------------------------------------- 解析文本
 
@@ -99,10 +104,14 @@ inline const auto GetStatementSize = reinterpret_cast<int(__cdecl*)(const void* 
 inline const auto ReplaceStatement =
     reinterpret_cast<void(__cdecl*)(std::uint32_t sub_id, void* sub, int offset, Buffer* statement)>(0x4CEB70);
 
+// 按代码重建子程序的各个索引：行、流程块、引用。offset 不大于 0 时全部重建。
+inline const auto RebuildIndexes = reinterpret_cast<int(__thiscall*)(void* sub, int offset)>(0x4EBE10);
+
 // ---------------------------------------------------------------- 改名
 
 // IDE 的 CString，对象本身就是一个指针。text 要以 0 结尾。
 inline const auto InitString = reinterpret_cast<void*(__thiscall*)(void* string, const char* text)>(0x5BC48F);
+inline const auto CopyString = reinterpret_cast<void*(__thiscall*)(void* string, const void* source)>(0x5BC196);
 inline const auto FreeString = reinterpret_cast<void(__thiscall*)(void* string)>(0x5BC421);
 inline const auto AssignString = reinterpret_cast<void*(__thiscall*)(void* string, const void* source)>(0x5BC55A);
 // 用户在界面上改完一格以后，IDE 用下面两个函数写入名称，编号不变，并记入撤销。cell 是格子的编号。
@@ -129,6 +138,16 @@ inline const auto CheckText = reinterpret_cast<int(__cdecl*)(std::uint32_t sub_i
                                                              int)>(0x4D0290);
 // 子程序代码里 offset 处的语句的文字，写入一个 CString。
 inline const auto GetStatementText = reinterpret_cast<int(__thiscall*)(void* sub, int offset, void* text)>(0x4ECD90);
+// 按完全相同的写法找一个数据类型：基本类型、工程里的类型和类、支持库的类型，返回编号，没有时为 0。
+// except 是不算在内的类，loaded 为 1 时在加载了的支持库里找，any 为 1 时不管条件编译。
+inline const auto FindType = reinterpret_cast<std::uint32_t(__thiscall*)(const void* project, const char* name, std::uint32_t except,
+                                                                         int loaded, int filter, int any)>(0x462890);
+// 设置一个变量、参数或成员的类型，并记入撤销。unknown 为 1 表示类型只有名称，还没有认出来。cell 是格子的编号。
+inline const auto SetVarType = reinterpret_cast<void*(__cdecl*)(int cell, void* records, std::uint32_t owner, std::uint32_t id,
+                                                                std::uint32_t type, int unknown)>(0x50D510);
+// 设置子程序（cell 是 687）或 DLL 命令（52）的返回类型，并记入撤销。
+inline const auto SetReturnType = reinterpret_cast<void*(__cdecl*)(int cell, void* object, std::uint32_t id, std::uint32_t type,
+                                                                   int unknown)>(0x50D2E0);
 // 让打开着的页重算布局并重画。type 是只刷新哪种页，0 表示全部。
 inline const auto RefreshEditors = reinterpret_cast<void(__thiscall*)(void* host, int type, void* object, int, int)>(0x4097E0);
 // 刷新主框架里的属性表。designer 是要显示的设计器，为空时清空。

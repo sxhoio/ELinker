@@ -3,9 +3,12 @@
 #include "http_server.h"
 
 #include <detours.h>
+#include <tlhelp32.h>
 
 #include <atomic>
 #include <chrono>
+#include <thread>
+#include <vector>
 
 #include "check.h"
 #include "main_thread.h"
@@ -113,6 +116,123 @@ void TestStalled(int port) {
     const double chunked = SecondsBlockedBy(port, start + "Transfer-Encoding: chunked\r\n\r\n5000\r\n{");
     std::printf("     stalled: header %.1f s, body %.1f s, rejected %.1f s, chunked %.1f s\n", header, body, rejected, chunked);
     CHECK(header < 7 && body < 7 && rejected < 7 && chunked < 12);
+}
+
+// 连上却一直不发数据的连接不占工作线程，别的请求不用等它们。
+void TestIdle(int port) {
+    for (const int count : {2, 8}) {
+        std::vector<SOCKET> idle;
+        for (int i = 0; i < count; ++i) idle.push_back(Connect(port));
+        Sleep(200);
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(Post(port, "{}", "").status == 200);
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+        std::printf("     %d idle: request took %.3f s\n", count, elapsed.count());
+        CHECK(elapsed.count() < 1);
+        // 等着的时候不占 CPU。
+        const auto cpu = [] {
+            FILETIME created, exited, kernel, user;
+            GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+            return (static_cast<unsigned long long>(kernel.dwLowDateTime) + user.dwLowDateTime) / 10000;
+        };
+        const auto before = cpu();
+        Sleep(2000);
+        const auto used = cpu() - before;
+        std::printf("     %d idle: cpu %llu ms in 2 s\n", count, used);
+        CHECK(used < 100);
+        for (const SOCKET socket : idle) closesocket(socket);
+    }
+}
+
+// 服务端在 limit_ms 毫秒内关掉这个连接没有。
+bool Closed(SOCKET socket, DWORD limit_ms) {
+    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&limit_ms), sizeof(limit_ms));
+    char buffer[1024];
+    int size;
+    while ((size = recv(socket, buffer, sizeof(buffer), 0)) > 0) {
+    }
+    return size == 0 || WSAGetLastError() != WSAETIMEDOUT;
+}
+
+// 等着发第一个字节的连接有时间和数量两个上限。
+void TestIdleLimits(int port) {
+    const SOCKET quiet = Connect(port);
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(!Closed(quiet, 3000));
+    CHECK(Closed(quiet, 5000));
+    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+    std::printf("     idle connection closed after %.1f s\n", elapsed.count());
+    closesocket(quiet);
+
+    std::vector<SOCKET> idle;
+    for (int i = 0; i < 40; ++i) idle.push_back(Connect(port));
+    CHECK(Closed(idle.front(), 1000));  // 满了关掉最早的
+    CHECK(!Closed(idle.back(), 200));
+    const std::string request = Request("POST /mcp", "Host: 127.0.0.1:" + std::to_string(port) + "\r\n");
+    send(idle.back(), request.data(), static_cast<int>(request.size()), 0);
+    char buffer[1024]{};
+    CHECK(recv(idle.back(), buffer, sizeof(buffer) - 1, 0) > 0 && std::string(buffer).starts_with("HTTP/1.1 200"));
+    for (const SOCKET socket : idle) closesocket(socket);
+}
+
+// 慢客户端：连上后过一会才发，请求头和正文分几次发，每次停顿都不到 5 秒。
+void TestSlow(int port, const std::string& last_body) {
+    const std::string parts[] = {
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\n",
+        "Content-Type: application/json\r\nContent-Length: 6\r\n\r\n",
+        "abc",
+        "def",
+    };
+    const SOCKET socket = Connect(port);
+    for (const std::string& part : parts) {
+        Sleep(4000);
+        send(socket, part.data(), static_cast<int>(part.size()), 0);
+    }
+    char buffer[1024]{};
+    CHECK(recv(socket, buffer, sizeof(buffer) - 1, 0) > 0 && std::string(buffer).starts_with("HTTP/1.1 200"));
+    CHECK(last_body == "abcdef");
+    closesocket(socket);
+}
+
+int ThreadCount() {
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    int count = 0;
+    for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
+        count += entry.th32OwnerProcessID == GetCurrentProcessId();
+    }
+    CloseHandle(snapshot);
+    return count;
+}
+
+// 停止服务时，还在等第一个字节的连接要一起关掉，不能等它们超时。
+void TestStop() {
+    std::vector<SOCKET> idle;
+    std::chrono::steady_clock::time_point start;
+    {
+        HttpServer server([](const HttpRequest&) {
+            Sleep(100);
+            return HttpResponse{200, "{}"};
+        });
+        const int port = ListenAnywhere(server);
+        const int before = ThreadCount();  // 监听线程已经在了
+        std::thread clients[6];
+        for (std::thread& client : clients) client = std::thread([port] { Post(port, "{}", ""); });
+        for (std::thread& client : clients) client.join();
+        const int added = ThreadCount() - before;
+        std::printf("     worker threads after 6 concurrent requests: %d\n", added);
+        for (int i = 0; i < 8; ++i) idle.push_back(Connect(port));
+        Sleep(200);
+        start = std::chrono::steady_clock::now();
+    }
+    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+    std::printf("     stop with 8 idle: %.3f s\n", elapsed.count());
+    CHECK(elapsed.count() < 1);
+    for (const SOCKET socket : idle) {
+        CHECK(Closed(socket, 1000));
+        closesocket(socket);
+    }
 }
 
 std::atomic<bool> g_frozen = false;
@@ -242,6 +362,10 @@ void TestHttp() {
     TestSecurity(port, handled);
     TestSize(port, handled, last_body);
     TestStalled(port);
+    TestIdle(port);
+    TestIdleLimits(port);
+    TestSlow(port, last_body);
+    TestStop();
     TestEarlyTimeout(port);
     TestDisconnect();
 

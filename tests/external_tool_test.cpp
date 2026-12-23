@@ -6,6 +6,8 @@
 //   external_tool_test --run <root> <IDE目录> <文件> [超时毫秒] [多少毫秒后中止]
 #include <windows.h>
 
+#include <detours.h>
+
 #include <iostream>
 #include <thread>
 #include <vector>
@@ -155,6 +157,32 @@ void TestInput(Fixture& f) {
     fs::remove(fs::path(f.options.root) / "tools" / "e-packager.exe");
 }
 
+// 装成 Windows 7：没有给作业对象限速的功能。
+auto g_set_job = SetInformationJobObject;
+BOOL WINAPI OldSetJob(HANDLE job, JOBOBJECTINFOCLASS type, LPVOID data, DWORD size) {
+    if (type == JobObjectNetRateControlInformation) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return g_set_job(job, type, data, size);
+}
+
+// 拦不住 e-packager 联网时不能运行它，也不该让人去装它。
+void TestOldWindows(Fixture& f, bool installed) {
+    const auto hook = [](auto change) {
+        DetourTransactionBegin();
+        change(&g_set_job, OldSetJob);
+        CHECK(DetourTransactionCommit() == NO_ERROR);
+    };
+    hook([](auto real, auto ours) { DetourAttach(real, ours); });
+    const std::wstring source = f.Source(installed ? L"装了.e" : L"没装.e", "ok");
+    const std::string error = f.Error(source);
+    hook([](auto real, auto ours) { DetourDetach(real, ours); });
+    std::printf("     -> %s\n", error.c_str());
+    CHECK(error.find("Windows 10") != std::string::npos && error.find("install.ps1") == std::string::npos);
+    CHECK(!fs::exists(fs::path(f.options.ide_dir) / "self.pid"));  // 假的 e-packager 一运行就会写它
+}
+
 void TestUnpack(Fixture& f) {
     const std::wstring source = f.Source(L"旧 工程.e", "ok");
     json result = external_code::Open(source, f.options);
@@ -297,7 +325,9 @@ int wmain(int argc, wchar_t** argv) {
     Fixture fixture;
     try {
         TestInput(fixture);
+        TestOldWindows(fixture, false);
         fixture.Install();
+        TestOldWindows(fixture, true);
         TestUnpack(fixture);
         TestFailures(fixture);
         TestSummary(fixture);

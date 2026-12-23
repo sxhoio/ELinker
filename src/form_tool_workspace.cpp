@@ -9,8 +9,8 @@ using nlohmann::json;
 
 std::vector<Tool> MakeFormTools(MainThread& main_thread, std::shared_ptr<Workspace> workspace) {
     FormApi api;
-    api.read = [workspace](const std::string& form, const std::vector<std::string>& components) {
-        return workspace->ReadForm(form, components);
+    api.read = [workspace](const std::string& form, const ChooseComponents& choose) {
+        return workspace->ReadForm(form, choose);
     };
     api.edit = [workspace](const std::string& form, const std::string& hash, const std::vector<forms::Edit>& edits,
                            bool dry_run) { return workspace->EditForm(form, hash, edits, dry_run); };

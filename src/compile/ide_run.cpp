@@ -8,15 +8,19 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <optional>
 #include <utility>
 
 #include "app_data.h"
 #include "compile/error.h"
 #include "compile/link_actions.h"
 #include "compile/prompts.h"
+#include "ide/access.h"
 #include "ide/entries.h"
 #include "ide/guard.h"
+#include "ide/page_writer.h"
 #include "ide/project.h"
+#include "ide/rename.h"
 #include "ide_info.h"
 #include "text.h"
 
@@ -60,6 +64,8 @@ const auto DestroyString = reinterpret_cast<void(__thiscall*)(CString* self)>(0x
 auto real_append = reinterpret_cast<void(__thiscall*)(void* host, const char* text, const char* newline)>(0x473EC0);
 // 把编辑器的光标移到第 sub 个子程序的 row 行。IDE 报错时用它定位，此时页面已经打开并激活。
 auto real_go_to = reinterpret_cast<int(__thiscall*)(void* editor, int sub, int row, int column, int by_command)>(0x4D0FE0);
+// 编译以前逐条检查还是原文的语句。
+auto real_check_text = entries::CheckText;
 auto real_message_box_a = MessageBoxA;
 auto real_message_box_w = MessageBoxW;
 
@@ -74,6 +80,7 @@ constexpr Entry kEntries[] = {
     {0x5BC421, "56 8B F1 8B 06 8D 48 F4 3B 0D ?? ?? ?? ?? 74 18"},
     {0x473EC0, "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 08 53 56 57 8B F9 B8 01 00 "
                "00 00 39 87 04 0A 00 00"},
+    {0x4D0290, "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 53 56 57 8B 7C 24 30"},
     {0x4D0FE0, "51 8B 44 24 08 56 8B F1 33 C9 85 C0 89 4C 24 04 7D 04 33 C0 EB 16 8D 4C 24 04"},
     // 下面两处不调用，只确认 IDE 确实按上面说的方式使用这两个变量。
     {0x43105D, "00 00 8B 55 0C 8B 02 8B 48 F8 85 C9 75 0E 8D 8E 04 04 00 00 51 8B CA E8"},
@@ -149,6 +156,8 @@ private:
     }
     static void __fastcall OnAppend(void* host, void*, const char* text, const char* newline);
     static int __fastcall OnGoTo(void* editor, void*, int sub, int row, int column, int by_command);
+    static int __cdecl OnCheckText(std::uint32_t sub_id, void* sub, int offset, const char* text, int quiet, entries::Buffer* parsed,
+                                   void* error, void* formatted, int a, int b, int c, int d, int e);
     static int WINAPI OnMessageBoxA(HWND owner, LPCSTR text, LPCSTR caption, UINT type);
     static int WINAPI OnMessageBoxW(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type);
     static LRESULT CALLBACK OnDialog(int code, WPARAM wparam, LPARAM lparam);
@@ -159,9 +168,13 @@ private:
 
     const DWORD thread_ = GetCurrentThreadId();
     const ULONGLONG begin_ = GetTickCount64();
+    FILETIME begin_time_;         // 和 begin_ 是同一时刻，用来和进程的启动时间比
     ULONGLONG dialog_since_ = 0;  // 从什么时候起，正在等的程序开着对话框；0 是没有
     const int project_type_ = At<int>(kProjectType);
     const int no_file_list_dialog_ = At<int>(kNoFileListDialog);
+    // 还没检查过的语句编译时才检查，同名的东西有几个就会弹框让人选。
+    const project::access::ExactNames exact_names_;
+    std::optional<project::InheritedMethods> inherited_;  // 遇到第一条这样的语句时才有
     CString output_name_{};
     HHOOK dialog_hook_ = nullptr;
     std::vector<HWND> dialogs_;  // 编译期间新建、还没处理的对话框
@@ -174,6 +187,7 @@ LONG Takeover::Hook(bool install) {
     } hooks[] = {
         {reinterpret_cast<void**>(&real_append), reinterpret_cast<void*>(OnAppend)},
         {reinterpret_cast<void**>(&real_go_to), reinterpret_cast<void*>(OnGoTo)},
+        {reinterpret_cast<void**>(&real_check_text), reinterpret_cast<void*>(OnCheckText)},
         {reinterpret_cast<void**>(&real_message_box_a), reinterpret_cast<void*>(OnMessageBoxA)},
         {reinterpret_cast<void**>(&real_message_box_w), reinterpret_cast<void*>(OnMessageBoxW)},
     };
@@ -190,6 +204,7 @@ LONG Takeover::Hook(bool install) {
 }
 
 Takeover::Takeover(const std::string& path) {
+    GetSystemTimeAsFileTime(&begin_time_);
     if (Hook(true) != NO_ERROR) {
         throw Error("不能接管 IDE 的输出，没有开始编译");
     }
@@ -239,15 +254,35 @@ int __fastcall Takeover::OnGoTo(void* editor, void*, int sub, int row, int colum
     return real_go_to(editor, sub, row, column, by_command);
 }
 
+int __cdecl Takeover::OnCheckText(std::uint32_t sub_id, void* sub, int offset, const char* text, int quiet, entries::Buffer* parsed,
+                                  void* error, void* formatted, int a, int b, int c, int d, int e) {
+    int passed = 0;
+    const auto check = [&] { passed = real_check_text(sub_id, sub, offset, text, quiet, parsed, error, formatted, a, b, c, d, e); };
+    Takeover* const takeover = Current();
+    if (!takeover) {
+        check();
+        return passed;
+    }
+    if (!takeover->inherited_) {
+        takeover->inherited_.emplace();
+    }
+    takeover->inherited_->During(check);
+    return passed;
+}
+
 int Takeover::Reply(const std::string& text, UINT type) {
     const ULONGLONG now = GetTickCount64();
-    if (!ChildShowsDialog()) {
+    const std::wstring dialog = ChildDialog(begin_time_);
+    if (dialog.empty()) {
         dialog_since_ = 0;
     } else if (dialog_since_ == 0) {
         dialog_since_ = now;
     }
     const Answer answer = Decide(text, type, now - begin_, dialog_since_ ? now - dialog_since_ : 0);
     outcome.prompts.push_back({text, answer.label});
+    if (!dialog.empty() && answer.button == IDYES) {  // 被终止的原因在那个对话框里，要让调用者知道
+        outcome.prompts.back().text += ToGbk(L"\n\n它开着对话框，一直没有人处理。程序和对话框的内容：\n" + dialog);
+    }
     outcome.uncertain |= !answer.certain;
     return answer.button;
 }
@@ -280,19 +315,7 @@ LRESULT CALLBACK Takeover::OnDialog(int code, WPARAM wparam, LPARAM lparam) {
 }
 
 void Takeover::Dismiss(HWND dialog) {
-    std::wstring text;
-    const auto append = [&text](HWND window) {
-        wchar_t part[500];
-        if (GetWindowTextW(window, part, static_cast<int>(std::size(part)))) {
-            text += text.empty() ? L"" : L"\n";
-            text += part;
-        }
-    };
-    append(dialog);
-    for (HWND child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
-        append(child);
-    }
-    outcome.prompts.push_back({ToGbk(text), "取消"});
+    outcome.prompts.push_back({ToGbk(DialogText(dialog)), "取消"});
     outcome.uncertain = true;
     PostMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
 }
@@ -338,10 +361,10 @@ IdeOutcome CompileInIde(const std::string& path, Target target, bool static_link
     if (!enabled) {
         throw Error(std::string("IDE 现在不能") + (static_link ? "静态编译" : "编译") + "成" + info.name);
     }
-
     IdeOutcome outcome;
     DWORD exception = 0;
     void* editor = nullptr;
+    project::UndoPoint point;
     {
         Takeover takeover(path);
         exception = guard::Run([&] { host.run_function(function, nullptr, nullptr); });
@@ -349,6 +372,9 @@ IdeOutcome CompileInIde(const std::string& path, Target target, bool static_link
         editor = takeover.jumped;
     }
     if (exception) {
+        // IDE 编译以前先检查还是原文的语句，记作一次修改。在这中间出错，修改没有提交，以后就一直不能编辑和编译。
+        project::access::ClearBusyFlags();
+        guard::Run([&] { point.Return(); });
         char message[200];
         std::snprintf(message, sizeof(message), "编译中 IDE 内部出错（0x%08lX）%s", exception,
                       exception == guard::kCppException ? "，可能是内存不足" : "。请保存工程并重新启动易语言");

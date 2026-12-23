@@ -23,7 +23,7 @@ constexpr char kInstructions[] = R"(ELinker 直接读写运行中的易语言 ID
 1. 先调 get_current_eide_info 核对 project_path；多开端口不固定，路径变了就停。
 2. 定位 search_code，读函数 read_code_item（可多个），浏览 list_pages、read_page。
 3. 改函数：edit_code_item（带 item_hash）。零散替换、插新函数：edit_page。整页重写用 write_page。增删页：add_page、delete_page。
-4. 被拒时页面没改：按返回的最新内容改或重读，别用旧内容重试。“用户正在编辑”5 秒后再试。因“被屏蔽的程序块”（代码里看不出）被拒就别硬改。
+4. 被拒时页面没改：按返回的新内容改，别用旧内容重试。“用户正在编辑”5 秒后试。因“被屏蔽的程序块”被拒别硬改。没收到结果可能已改好，先重读。
 5. 写入成功不代表语法对，用 compile 检查（不运行）。
 6. edit_code_item 改声明名即改名，引用自动更新；只改名（含常量）用 rename_item。edit_page、write_page 不算。
 7. 修改不保存工程。常量用 write_constants，图声用 add_resource；“.程序集”行和支持库不能改。

@@ -18,7 +18,7 @@ struct Package;
 //   只改了语句的子程序，在原处换掉那几条语句，子程序和变量的编号不变；
 //   名称、参数或局部变量有变化的子程序，等同于用户选中它、删掉、再粘贴新的，没改的语句沿用原来的数据；
 //   其他子程序、断点和别处对它们的引用都不受影响。
-//工具层不要直接用它，用 workspace.h。
+// 工具层不要直接用它，用 workspace.h。
 namespace project {
 
 // 要写入的子程序里的一行语句。
@@ -59,20 +59,27 @@ struct PageChange {
     int block_count = 0;  // 改动前子程序、数据类型、DLL 命令或全局变量的个数
     BlockChange vars;
     BlockChange blocks;
+    // 希望得到的整页内容里，分隔用的空行有几个不在该在的地方：第 first 行的应该在第 second 行后面。见 code_text::MoveBlanks。
+    std::vector<std::pair<int, int>> moved;
 };
 
 struct WriteResult {
     bool matched;      // false 表示 IDE 得到的内容和 wanted 不同，已经恢复成原来的内容
     std::string text;  // IDE 实际得到的整页内容
+    std::vector<std::string> notes;  // 新写的代码用到的名称不止一个时，说明现在指的是哪一个。UTF-8
 };
 
-// 只能在主线程调用。change 由 code_text::PlanChange 得出，wanted 是希望得到的整页内容，都是 GBK。
+// 只能在主线程调用。change 由 code_text::PlanChange 得出，wanted 是希望得到的整页内容（分隔可以不在原处），都是 GBK。
 // expected 是调用者以为的当前内容，对不上就抛 kChanged。
 // 抛 kBusy、kNoProject、kReadOnly、kNotFound、kChanged、kUnsupported 时页面没有任何改动；
 // 抛 kFailed 时可能没能恢复原文，抛 kDisabled 时中途发生了严重错误，都要让用户检查。
 // 整个修改是一步撤销，提交后工程变为“已修改”。没打开的页不会被打开，打开着的页保持光标和滚动位置。
 // 用户正在里面打字的声明不能换，抛 kBusy；同一页的其他声明可以。他停下几秒没有新动作，就不再算在打字。
+// 新写的语句当场检查，名称按完全相同的写法找，IDE 认得的变成正式语句并重新排版，认不得的保持原文；换掉了声明时，
+// 别处对它的引用也跟着换。都在同一步撤销里，text 是这以后的内容。
 WriteResult WritePage(PageId id, const std::string& expected, const PageChange& change, const std::string& wanted);
+// 刚用 AddPage 建好的页，同样检查里面的语句，和新建合成一步撤销。text 是这一页现在的内容。
+WriteResult CheckNewPage(PageId id, const std::string& text);
 
 // IDE 的解析器会丢掉子程序开头和结尾的空行。按 source（解析前的文本，GBK）给文本包 package 里的子程序补上。
 // 要在并入工程之前、在 guard::Run 里调用。

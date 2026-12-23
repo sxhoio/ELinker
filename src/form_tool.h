@@ -28,10 +28,13 @@ struct FormEvent {
     std::string result;      // 返回类型，没有时为空
 };
 
+// 看过窗口的结构（view 里还没有属性）以后，说要读哪些组件自己的属性。
+using ChooseComponents = std::function<std::vector<std::uint32_t>(const forms::View& view)>;
+
 // 工具用到的底层功能。测试时换成手写的数据。
 struct FormApi {
-    // 只要 components（和它们的上级）自己的属性，空表示全部。其余内容总是全部给出。
-    std::function<forms::View(const std::string& form, const std::vector<std::string>& components)> read;
+    // 只读 choose 挑出的组件自己的属性，一个都没挑就不读。其余内容总是全部给出，和属性是同一次读到的。
+    std::function<forms::View(const std::string& form, const ChooseComponents& choose)> read;
     std::function<forms::Written(const std::string& form, const std::string& hash, const std::vector<forms::Edit>&,
                                  bool dry_run)>
         edit;
@@ -70,6 +73,10 @@ struct Page {
     std::optional<int> next_offset;
     Detail detail = Detail::kNormal;
 };
+
+// Render 按 options 写文本时要用到哪些组件自己的属性。只看 view 的 data 和 form。
+// 和 Render 一样，数据不完整或者找不到 components 里的名称时抛 ToolError。
+std::vector<std::uint32_t> Needed(const forms::View& view, const Options& options);
 
 // 找不到 components 里的名称时抛 ToolError。
 Page Render(const forms::View& view, const Options& options, const FormApi& api);

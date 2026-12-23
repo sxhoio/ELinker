@@ -357,6 +357,87 @@ void TestBatches() {
                 static_cast<long long>(characters(first.text)));
 }
 
+// ---------------------------------------------------------------- 只读要显示的
+
+// 只留下 ids 的属性，和真正只读这几个得到的一样。
+forms::View Only(const forms::View& full, const std::vector<std::uint32_t>& ids) {
+    forms::View view = full;
+    const auto unwanted = [&](std::uint32_t id) { return std::ranges::find(ids, id) == ids.end(); };
+    std::erase_if(view.properties.components, [&](const project::ComponentProperties& each) { return unwanted(each.id); });
+    std::erase_if(view.properties.unreadable, unwanted);
+    return view;
+}
+
+std::vector<std::string> Names(const forms::View& view, const std::vector<std::uint32_t>& ids) {
+    std::vector<std::string> names;
+    for (const project::FormItem& item : view.form.components) {
+        if (std::ranges::find(ids, item.id) != ids.end()) {
+            names.push_back(&item == &view.form.components.front() ? "窗口" : GbkToUtf8(item.name));
+        }
+    }
+    std::ranges::sort(names);
+    return names;
+}
+
+void TestNeeded() {
+    const Builder sample = Sample();
+    const auto needs = [&](const form_text::Options& options, std::vector<std::string> expected) {
+        const auto ids = form_text::Needed(sample.view, options);
+        std::ranges::sort(expected);
+        CHECK(Names(sample.view, ids) == expected);
+        CHECK(form_text::Render(Only(sample.view, ids), options, Api()).text ==
+              form_text::Render(sample.view, options, Api()).text);
+    };
+    const std::vector<std::string> everything = {"窗口",  "分组框1", "按钮2", "选择夹1",
+                                                 "标签3", "标签4",   "按钮1", "时钟1"};
+    needs({}, everything);
+    form_text::Options options;
+    options.limit = 2;
+    needs(options, {"窗口", "分组框1", "按钮2"});
+    options.offset = 1;  // 分组框只是带一笔（续），不用读
+    needs(options, {"按钮2", "选择夹1"});
+    options.offset = 3;  // 选择夹只是带一笔，但子夹标题要读它
+    needs(options, {"选择夹1", "标签3", "标签4"});
+    options.offset = 100;
+    needs(options, {});
+    options = {};
+    options.depth = 1;
+    needs(options, {"窗口", "分组框1", "选择夹1", "按钮1", "时钟1"});
+    options = {};
+    options.components = {"按钮2"};
+    needs(options, {"按钮2"});
+    options.components = {"标签4", "启动窗口"};
+    needs(options, {"窗口", "选择夹1", "标签4"});
+    options.components = {"退出菜单"};
+    needs(options, {});
+    options.components = {"分组框1"};
+    options.depth = 1;
+    needs(options, {"分组框1", "按钮2"});
+    for (const auto detail : {form_text::Detail::kOutline, form_text::Detail::kNormal, form_text::Detail::kFull}) {
+        options = {};
+        options.detail = detail;
+        needs(options, everything);
+        options.offset = 3;
+        options.limit = 2;
+        needs(options, {"选择夹1", "标签3", "标签4"});
+    }
+    CHECK(Has(Error([&] { form_text::Needed(sample.view, {{"没有"}}); }), "没有这些组件"));
+
+    // 读不到的标记照样带出来；大窗口翻页
+    Builder broken = Sample();
+    broken.view.properties.unreadable.push_back(broken.view.form.components[2].id);
+    CHECK(form_text::Render(Only(broken.view, form_text::Needed(broken.view, {})), {}, Api()).text ==
+          form_text::Render(broken.view, {}, Api()).text);
+    const Builder big = Big(400);
+    for (const int offset : {0, 180, 200, 399, 1000}) {
+        form_text::Options page;
+        page.offset = offset;
+        const auto ids = form_text::Needed(big.view, page);
+        CHECK(ids.size() <= 201);
+        CHECK(form_text::Render(Only(big.view, ids), page, Api()).text == form_text::Render(big.view, page, Api()).text);
+    }
+}
+
 // ---------------------------------------------------------------- 操作
 
 template <class T>
@@ -515,9 +596,11 @@ void TestTools() {
     forms::NewForm added;
     bool conflict = false, read_fails = false, refuse = false;
     FormApi api = Api();
-    api.read = [&](const std::string&, const std::vector<std::string>&) {
+    std::vector<std::uint32_t> asked;
+    api.read = [&](const std::string&, const ChooseComponents& choose) {
         if (read_fails) throw Workspace::Problem("读不了");
-        return b.view;
+        asked = choose(b.view);
+        return Only(b.view, asked);
     };
     api.edit = [&](const std::string& form, const std::string&, const std::vector<forms::Edit>& edits, bool dry_run) {
         if (conflict) throw Workspace::Conflict("按钮1 被改过", {"", "", "h9", 0, 0}, false);
@@ -555,6 +638,7 @@ void TestTools() {
           !read.contains("next_offset"));
     const json part = call(0, R"({"form":"启动窗口","limit":2,"offset":1})");
     CHECK(part["next_offset"] == 3);
+    CHECK((Names(b.view, asked) == std::vector<std::string>{"按钮2", "选择夹1"}));
 
     const char* edit = R"({"form":"启动窗口","form_hash":"h1","edits":[{"op":"set","component":"按钮1","properties":{"标题":"a"}}]})";
     const json edited = call(1, edit);
@@ -608,6 +692,7 @@ int main() {
     try {
         TestRender();
         TestBatches();
+        TestNeeded();
         TestEdits();
         TestText();
         TestTools();

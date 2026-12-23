@@ -1,0 +1,110 @@
+; ELinker.fne 允许导入的函数，由 imports_test 核对。这里的每一个 Windows 7 SP1 都有。
+;
+; 加新函数之前，先在微软文档里查它的“最低受支持的客户端”；写着 Windows 8 或更新的不能加。
+; api-ms-win-crt 开头的是通用 C 运行库，Windows 7 要装更新 KB2999226 才有，只能加它最初那一版就有的。
+;
+; 格式：方括号里是小写的 DLL 名，后面是它的函数，以空格或换行分隔。按序号导入的写 #序号。分号后面是注释。
+
+[api-ms-win-crt-convert-l1-1-0.dll]
+atoi strtod _strtod_l _strtoi64 strtol strtoll strtoul strtoull
+
+[api-ms-win-crt-heap-l1-1-0.dll]
+_callnewh calloc free malloc realloc
+
+[api-ms-win-crt-locale-l1-1-0.dll]
+_create_locale localeconv
+
+[api-ms-win-crt-math-l1-1-0.dll]
+ceil _dsign _dtest fabs floor lround trunc
+
+[api-ms-win-crt-runtime-l1-1-0.dll]
+abort _beginthreadex _cexit _configure_narrow_argv _crt_atexit _errno _execute_onexit_table
+_initialize_narrow_environment _initialize_onexit_table _initterm _initterm_e _invoke_watson
+_register_onexit_function _resetstkoflw _seh_filter_dll strerror terminate
+
+[api-ms-win-crt-stdio-l1-1-0.dll]
+__acrt_iob_func fclose fflush fputc fputs __stdio_common_vfprintf __stdio_common_vsprintf
+__stdio_common_vsprintf_s __stdio_common_vsscanf __stdio_common_vswprintf_s _wfopen
+
+[api-ms-win-crt-string-l1-1-0.dll]
+isalnum iscntrl isdigit isgraph isprint isspace iswalpha isxdigit strcat strcmp strcpy strcpy_s strcspn strlen
+strncmp _strnicmp strnlen tolower wcscmp _wcsicmp wcslen wcsncmp
+
+[api-ms-win-crt-time-l1-1-0.dll]
+_gmtime64 strftime _time64
+
+[api-ms-win-crt-utility-l1-1-0.dll]
+labs
+
+[bcrypt.dll]
+BCryptCreateHash BCryptDestroyHash BCryptFinishHash BCryptHashData BCryptOpenAlgorithmProvider
+
+[comctl32.dll]
+; #410 SetWindowSubclass，#412 RemoveWindowSubclass，#413 DefSubclassProc
+ImageList_AddMasked ImageList_GetIconSize InitCommonControlsEx #410 #412 #413
+
+[gdi32.dll]
+CreateCompatibleBitmap CreateCompatibleDC DeleteDC DeleteObject ExtTextOutW GetTextExtentPoint32W
+GetTextMetricsW SelectObject SetBkColor SetBkMode SetTextColor
+
+[imm32.dll]
+ImmGetCompositionStringW ImmGetContext ImmReleaseContext
+
+[iphlpapi.dll]
+GetExtendedTcpTable
+
+[kernel32.dll]
+AcquireSRWLockExclusive CancelIo CloseHandle CompareFileTime CompareStringOrdinal CopyFileW CreateDirectoryW
+CreateEventA CreateEventW CreateFileW CreateJobObjectW CreateMutexW CreateNamedPipeW CreateProcessW
+CreateToolhelp32Snapshot DeleteCriticalSection DeleteFileW DeleteProcThreadAttributeList EncodePointer
+EnterCriticalSection FindClose FindFirstFileExW FindFirstFileW FindNextFileW FlsAlloc FlsFree FlsGetValue
+FlsSetValue FlushInstructionCache FormatMessageA FreeLibrary GetCurrentProcess GetCurrentProcessId
+GetCurrentThread GetCurrentThreadId GetEnvironmentVariableW GetExitCodeProcess GetExitCodeThread
+GetFileAttributesExW GetFileAttributesW GetFileInformationByHandleEx GetFileSizeEx GetFullPathNameW
+GetLastError GetLocaleInfoEx GetLocalTime GetLongPathNameW GetModuleFileNameW GetModuleHandleExA
+GetModuleHandleExW GetModuleHandleW GetOverlappedResult GetProcAddress GetProcessHeap GetProcessTimes
+GetShortPathNameW GetSystemTimeAsFileTime GetThreadContext GetTickCount64 GetVersion GlobalAlloc GlobalFree
+GlobalLock GlobalSize GlobalUnlock HeapAlloc HeapFree InitializeCriticalSection
+InitializeCriticalSectionAndSpinCount InitializeCriticalSectionEx InitializeProcThreadAttributeList
+InitializeSListHead InterlockedFlushSList IsDebuggerPresent IsProcessorFeaturePresent IsWow64Process
+LCMapStringA LeaveCriticalSection LoadLibraryExW LocalFree lstrlenW MoveFileExW MoveFileW MulDiv
+MultiByteToWideChar OpenProcess Process32FirstW Process32NextW QueryPerformanceCounter
+QueryPerformanceFrequency RaiseException ReadFile ReleaseMutex ReleaseSRWLockExclusive RemoveDirectoryW
+ResumeThread RtlUnwind SetEvent SetFileAttributesW SetFileInformationByHandle SetFileTime SetHandleInformation
+SetInformationJobObject SetLastError SetThreadContext SetThreadPriority SetUnhandledExceptionFilter Sleep
+SleepConditionVariableSRW SuspendThread TerminateJobObject TerminateProcess TlsAlloc TlsFree TlsGetValue
+TlsSetValue TryAcquireSRWLockExclusive UnhandledExceptionFilter UpdateProcThreadAttribute VirtualAlloc
+VirtualFree VirtualProtect VirtualQuery WaitForMultipleObjects WaitForSingleObject WaitForSingleObjectEx
+WakeAllConditionVariable WideCharToMultiByte Wow64DisableWow64FsRedirection Wow64RevertWow64FsRedirection
+WriteFile
+
+[ntdll.dll]
+memcmp
+
+[ole32.dll]
+CoInitializeEx CoUninitialize
+
+[oleaut32.dll]
+; #185 VariantTimeToSystemTime
+#185
+
+[shell32.dll]
+ShellExecuteW
+
+[user32.dll]
+CallNextHookEx CharLowerBuffW CharLowerW CloseClipboard CloseDesktop CreateDesktopW CreateWindowExW
+DefWindowProcW DestroyWindow DrawFocusRect DrawTextW EmptyClipboard EnumChildWindows FillRect FindWindowExW
+GetCapture GetCaretPos GetClassInfoW GetClassLongW GetClassNameW GetClientRect GetDC GetDlgCtrlID GetDlgItem
+GetFocus GetGUIThreadInfo GetKeyState GetNextDlgTabItem GetParent GetSysColor GetSysColorBrush
+GetSystemMetrics GetWindow GetWindowLongW GetWindowRect GetWindowTextLengthW GetWindowTextW
+GetWindowThreadProcessId InvalidateRect IsChild IsWindow IsWindowEnabled IsWindowVisible KillTimer LoadCursorW
+MapWindowPoints MessageBoxA MessageBoxW MoveWindow OpenClipboard PeekMessageA PostMessageA PostMessageW
+RegisterClassW ReleaseDC SendMessageA SendMessageW SetCaretPos SetClipboardData SetFocus SetParent SetTimer
+SetWindowLongW SetWindowPos SetWindowsHookExW SetWindowTextW ShowWindow UnhookWindowsHookEx UnregisterClassW
+
+[ws2_32.dll]
+; #1 accept，#2 bind，#3 closesocket，#4 connect，#6 getsockname，#7 getsockopt，#8 htonl，#9 htons，
+; #10 ioctlsocket，#13 listen，#14 ntohl，#15 ntohs，#16 recv，#18 select，#19 send，#21 setsockopt，#22 shutdown，
+; #23 socket，#115 WSAStartup，#116 WSACleanup，#151 __WSAFDIsSet
+freeaddrinfo getaddrinfo getnameinfo #1 #2 #3 #4 #6 #7 #8 #9 #10 #13 #14 #15 #16 #18 #19 #21 #22 #23 #115 #116
+#151

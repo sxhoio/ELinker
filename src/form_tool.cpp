@@ -32,6 +32,11 @@ json Guarded(Work work) {
     }
 }
 
+// 只读这一次要写出来的组件的属性。
+forms::View ReadShown(const FormApi& api, const std::string& form, const form_text::Options& options) {
+    return api.read(form, [&](const forms::View& view) { return form_text::Needed(view, options); });
+}
+
 json ReadForm(const FormApi& api, const json& arguments) {
     form_text::Options options;
     options.components = arguments.value("components", std::vector<std::string>());
@@ -43,8 +48,7 @@ json ReadForm(const FormApi& api, const json& arguments) {
                          : detail == "full"  ? form_text::Detail::kFull
                                              : form_text::Detail::kNormal;
     }
-    // 看下面几层时，要读哪些组件得先知道层级，就全部读。
-    const forms::View view = api.read(arguments.at("form"), options.depth ? std::vector<std::string>() : options.components);
+    const forms::View view = ReadShown(api, arguments.at("form"), options);
     const form_text::Page page = form_text::Render(view, options, api);
     json result = {{"text", page.text},
                    {"form_hash", view.hash},
@@ -108,7 +112,7 @@ void AddChanged(const FormApi& api, const forms::Written& written, json& result)
         form_text::Options options;
         options.components = names;
         options.detail = form_text::Detail::kNormal;
-        result["changed"] = form_text::Render(api.read(written.form, names), options, api).text;
+        result["changed"] = form_text::Render(ReadShown(api, written.form, options), options, api).text;
     } catch (const std::exception&) {
         result["changed_names"] = names;
     }

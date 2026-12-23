@@ -377,21 +377,24 @@ void AddMenus(std::string& text, const forms::View& view, const FormApi& api,
     }
 }
 
-}  // namespace
+// 按 options 这一次写哪些行。Render 和 Needed 用的是同一份。
+struct Choice {
+    std::vector<char> selected;  // 按条件要看的
+    std::vector<char> shown;     // 其中这一批写出来的
+    std::vector<char> context;   // 为了看出层级带上的上级
+    std::set<std::uint32_t> menus;
+    bool wants_window = false;
+    std::size_t begin = 0;
+    Page page;  // 除 text 外都填好
+};
 
-Page Render(const forms::View& view, const Options& options, const FormApi& api) {
-    if (view.form.components.empty()) {
-        throw ToolError("这个窗口的数据不完整，不能读取");
-    }
-    const Window window(view, api);
+Choice Choose(const forms::View& view, const Window& window, const Options& options) {
     const auto& nodes = window.nodes();
-    const FormItem& self = view.form.components.front();
     const std::string form_name = GbkToUtf8(view.data.name);
 
-    // 要列出哪些：selected 是按条件要看的，context 是为了看出层级带上的上级。
-    std::vector<char> selected(nodes.size(), 0), context(nodes.size(), 0);
-    std::set<std::uint32_t> menus;
-    bool wants_window = options.components.empty();
+    Choice choice{std::vector<char>(nodes.size(), 0), std::vector<char>(nodes.size(), 0), std::vector<char>(nodes.size(), 0)};
+    auto& [selected, shown, context, menus, wants_window, begin, page] = choice;
+    wants_window = options.components.empty();
     if (options.components.empty()) {
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             selected[i] = options.depth == 0 || nodes[i].level <= options.depth;
@@ -434,7 +437,6 @@ Page Render(const forms::View& view, const Options& options, const FormApi& api)
         }
     }
 
-    Page page;
     std::vector<std::size_t> listed;
     for (std::size_t i = 0; i < nodes.size(); ++i) {
         if (selected[i]) {
@@ -447,18 +449,61 @@ Page Render(const forms::View& view, const Options& options, const FormApi& api)
                   : page.total > kBigForm            ? Detail::kOutline
                                                      : Detail::kNormal;
 
-    const std::size_t begin = std::min<std::size_t>(static_cast<std::size_t>(std::max(options.offset, 0)), listed.size());
+    begin = std::min<std::size_t>(static_cast<std::size_t>(std::max(options.offset, 0)), listed.size());
     const std::size_t end = std::min(listed.size(), begin + static_cast<std::size_t>(std::max(options.limit, 1)));
     if (end < listed.size()) {
         page.next_offset = static_cast<int>(end);
     }
-    std::vector<char> shown(nodes.size(), 0);
     for (std::size_t k = begin; k < end; ++k) {
         shown[listed[k]] = 1;
         for (int i = nodes[listed[k]].parent; i >= 0; i = nodes[static_cast<std::size_t>(i)].parent) {
             context[static_cast<std::size_t>(i)] = 1;
         }
     }
+    return choice;
+}
+
+}  // namespace
+
+std::vector<std::uint32_t> Needed(const forms::View& view, const Options& options) {
+    if (view.form.components.empty()) {
+        throw ToolError("这个窗口的数据不完整，不能读取");
+    }
+    const FormApi none;
+    const Window window(view, none);
+    const auto& nodes = window.nodes();
+    const Choice choice = Choose(view, window, options);
+    std::set<std::uint32_t> needed;
+    if (choice.wants_window && choice.begin == 0) {
+        needed.insert(view.form.components.front().id);
+    }
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        if (!choice.shown[i] && !choice.context[i]) {
+            continue;
+        }
+        if (choice.shown[i]) {
+            needed.insert(nodes[i].item->id);
+        }
+        // 子夹行的标题在选择夹的属性里，选择夹自己只带一笔（续）时也要读。
+        if (nodes[i].parent >= 0 && nodes[i].item->tab >= 0) {
+            const FormItem& parent = *nodes[static_cast<std::size_t>(nodes[i].parent)].item;
+            if (const project::ComponentType* type = window.Type(parent); type && type->tabs) {
+                needed.insert(parent.id);
+            }
+        }
+    }
+    return {needed.begin(), needed.end()};
+}
+
+Page Render(const forms::View& view, const Options& options, const FormApi& api) {
+    if (view.form.components.empty()) {
+        throw ToolError("这个窗口的数据不完整，不能读取");
+    }
+    const Window window(view, api);
+    const auto& nodes = window.nodes();
+    const FormItem& self = view.form.components.front();
+    const std::string form_name = GbkToUtf8(view.data.name);
+    auto [selected, shown, context, menus, wants_window, begin, page] = Choose(view, window, options);
 
     // 窗口自己
     const std::string head = "窗口 " + form_name;

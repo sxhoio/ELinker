@@ -66,7 +66,7 @@ namespace forms {
 //   图片、图标、声音、鼠标指针   文本，写文件的完整路径，原样放进去；空文本表示去掉。鼠标指针也可以写系统指针的编号
 //   列表项目、子夹  文本的列表。只支持核心库的
 //   其他自定义数据  不能直接写，抛 Problem。可以用 copy_from 从同类组件原样复制（选择夹的“子夹管理”除外）
-// 扩展界面的“窗口EX”只能改固定属性，也不能新增、删除和移动。
+// 扩展界面的“窗口EX”只能改属性，不能新增、删除和移动。
 using Value = std::variant<bool, double, std::string, std::vector<std::string>>;
 using Properties = std::vector<std::pair<std::string, Value>>;
 

@@ -253,6 +253,33 @@ std::string WithoutVersion(std::string text) {
     return text;
 }
 
+// IDE 的存盘函数只认系统代码页的路径，长度也有限。表示不了时用文件夹的短路径，还是不行就返回空串。
+std::string NarrowPath(const std::filesystem::path& folder, const std::wstring& name) {
+    wchar_t short_folder[MAX_PATH] = {};
+    if (GetShortPathNameW(folder.c_str(), short_folder, MAX_PATH) >= MAX_PATH) {
+        short_folder[0] = 0;
+    }
+    for (const std::wstring& each : {folder.wstring(), std::wstring(short_folder)}) {
+        const std::wstring path = each + L"\\" + name;
+        char narrow[MAX_PATH] = {};
+        wchar_t back[MAX_PATH] = {};
+        if (!each.empty() && WideCharToMultiByte(CP_ACP, 0, path.c_str(), -1, narrow, MAX_PATH, nullptr, nullptr) &&
+            MultiByteToWideChar(CP_ACP, 0, narrow, -1, back, MAX_PATH) && path == back) {
+            return narrow;
+        }
+    }
+    return {};
+}
+
+// 有密码的工程文件：8 字节标记，32 字节由密码算出的校验，然后才是工程内容。标记后面全部加密，没加密时能认出内容的开头。
+bool IsEncrypted(const std::filesystem::path& path) {
+    constexpr std::string_view kMark("WTLE\1\0\0\0", 8);
+    constexpr std::string_view kContent = "CNWTEPRG";
+    constexpr std::size_t kBegin = 8 + 32;
+    const std::string head = ReadFileBytes(path.wstring(), kBegin + kContent.size());
+    return head.size() == kBegin + kContent.size() && head.starts_with(kMark) && !head.ends_with(kContent);
+}
+
 std::string LineAt(std::string_view text, int line) {
     return line == 0 ? "（没有）" : "“" + std::string(code_text::Lines(text)[static_cast<std::size_t>(line) - 1]) + "”";
 }
@@ -478,6 +505,7 @@ Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run,
                           LineAt(new_text, line) + "，IDE 得到的是" + LineAt(actual, actual_line));
         }
         result.hash = checks::Sha256(actual);
+        result.notes = std::move(outcome.notes);
         result.hunks = Diff(old_text, actual);
         result.snapshot_id = std::to_string(next_snapshot_++);
         snapshots_.push_back({result.snapshot_id, page.id, old_raw});
@@ -611,9 +639,6 @@ std::string Workspace::Backup() {
     if (session_) {
         return {};
     }
-    auto [identity, project_path, image] = main_thread_.Call(
-        [] { return std::tuple(project::GetIdentity(), project::GetState().path, project::ExportImage()); });
-
     namespace fs = std::filesystem;
     std::error_code ignored;
     fs::create_directories(backup_folder_, ignored);  // 失败时后面写文件也会失败，在那里一起报告
@@ -622,27 +647,55 @@ std::string Workspace::Backup() {
     wchar_t stamp[32];
     swprintf_s(stamp, L"%04u%02u%02u-%02u%02u%02u-%03u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
                now.wSecond, now.wMilliseconds);
+    // 先写成临时文件，不管哪一步出错都删掉。改名以后它就不在了。
+    struct Partial {
+        const fs::path path;
+        ~Partial() {
+            std::error_code gone;
+            fs::remove(path, gone);
+        }
+    };
+    const std::wstring partial_name = std::wstring(stamp) + L".tmp";
+    const Partial partial{backup_folder_ / partial_name};
+    const std::string narrow = NarrowPath(backup_folder_, partial_name);
+    bool written = false;
+    // 没有密码时只在主线程导出到内存。有密码时不能这样，写到磁盘上的必须是 IDE 加密过的内容。
+    auto [identity, project_path, image] = main_thread_.Call([&] {
+        std::optional<project::Image> plain;
+        if (!project::HasPassword()) {
+            plain.emplace(project::ExportImage());
+        } else if (narrow.empty()) {
+            throw Problem("工程有密码，写入前的备份要由 IDE 加密保存，但它打不开备份文件夹的路径（太长，或者有系统代码页"
+                          "以外的字符），所以没有修改：" + ToUtf8(backup_folder_.wstring()));
+        } else {
+            written = project::SaveEncrypted(narrow);
+        }
+        return std::tuple(project::GetIdentity(), project::GetState().path, std::move(plain));
+    });
+    if (image) {
+        written = WriteFileBytes(partial.path.wstring(), image->bytes());
+    } else if (written && !IsEncrypted(partial.path)) {
+        throw Problem("工程有密码，但写出来的备份没有加密，不能留在磁盘上，所以没有修改");
+    }
     const std::wstring project_name =
         project_path.empty() ? L"未保存的工程" : fs::path(FromUtf8(GbkToUtf8(project_path))).stem().wstring();
     const fs::path path = backup_folder_ / (std::wstring(stamp) + L" " + project_name + L".e");
-    const fs::path partial = path.wstring() + L".tmp";
-    {
-        const bool written = WriteFileBytes(partial.wstring(), image.bytes());
-        std::error_code error;
-        if (written) {
-            fs::rename(partial, path, error);
-        }
-        if (!written || error) {
-            fs::remove(partial, error);
-            throw Problem("写入前要先备份工程，但备份没有写成功，所以没有修改。请检查磁盘空间：" +
-                          ToUtf8(backup_folder_.wstring()));
-        }
+    std::error_code error;
+    if (written) {
+        fs::rename(partial.path, path, error);
+    }
+    if (!written || error) {
+        throw Problem("写入前要先备份工程，但备份没有写成功，所以没有修改。请检查磁盘空间：" +
+                      ToUtf8(backup_folder_.wstring()));
     }
     // 文件名以时间开头，按名称排序就是按时间排序。
     std::vector<fs::path> backups;
     for (const auto& entry : fs::directory_iterator(backup_folder_, ignored)) {
         if (entry.path().extension() == L".e") {
             backups.push_back(entry.path());
+        } else if (entry.path().extension() == L".tmp" &&
+                   fs::file_time_type::clock::now() - entry.last_write_time(ignored) > std::chrono::minutes(1)) {
+            fs::remove(entry.path(), ignored);  // 易语言中途崩溃时留下的。太新的可能是别的易语言正在写
         }
     }
     while (backups.size() > kBackupsKept) {

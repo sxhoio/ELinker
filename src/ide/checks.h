@@ -1,11 +1,9 @@
 #pragma once
 
-#include <windows.h>
-#include <bcrypt.h>
-
 #include <string>
 #include <string_view>
 
+#include "hash.h"
 #include "ide/gbk.h"
 #include "ide/workspace.h"
 
@@ -37,16 +35,11 @@ inline std::string Name(const std::string& name) {
 }
 
 inline std::string Sha256(std::string_view data) {
-    unsigned char hash[32];
-    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
-                   static_cast<ULONG>(data.size()), hash, sizeof(hash)) != 0) {
+    Sha256Hash hash;
+    hash.Add(data);
+    std::string hex = hash.Finish();
+    if (hex.empty()) {
         throw Workspace::Problem("计算 SHA-256 失败");
-    }
-    std::string hex;
-    for (const unsigned char byte : hash) {
-        constexpr char kDigits[] = "0123456789abcdef";
-        hex += kDigits[byte >> 4];
-        hex += kDigits[byte & 15];
     }
     return hex;
 }

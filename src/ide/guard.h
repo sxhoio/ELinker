@@ -16,4 +16,13 @@ DWORD Run(Work work) {
     return Run([](void* context) { (*static_cast<Work*>(context))(); }, &work);
 }
 
+// 执行 work，不管正常结束还是中途出错，都接着执行 last，错误继续往外传。
+// 访问违规这类系统异常经过时，C++ 的析构函数和 catch 都不会执行，所以在 Run 里面临时改动 IDE 的数据时，要用它来恢复。
+void Finally(void (*work)(void*), void* context, void (*last)(void*), void* last_context);
+
+template <class Work, class Last>
+void Finally(Work work, Last last) {
+    Finally([](void* context) { (*static_cast<Work*>(context))(); }, &work, [](void* context) { (*static_cast<Last*>(context))(); }, &last);
+}
+
 }  // namespace guard

@@ -57,6 +57,9 @@ json AddPageJson(const std::string& page, const Workspace::WriteResult& added) {
     } else {
         result["hash"] = added.hash;
     }
+    if (!added.notes.empty()) {
+        result["notes"] = added.notes;
+    }
     AddBackup(result, added);
     return result;
 }

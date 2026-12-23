@@ -118,7 +118,18 @@ Workspace::WriteResult Workspace::AddPage(bool is_class, const std::string& name
     RequireIdle();
     const project::AddResult added = MayHaveChanged(
         "页面有没有建出来不确定，重试前先用 list_pages 或请用户看程序树确认",
-        [&] { return main_thread_.Call([&] { return project::AddPage(page); }); });
+        [&] {
+            return main_thread_.Call([&] {
+                project::UndoPoint point;  // 新建和检查语句要合成一步，见 page_writer.h
+                project::AddResult added = project::AddPage(page);
+                if (added.matched) {
+                    project::WriteResult checked = project::CheckNewPage(added.id, added.text);
+                    added.text = std::move(checked.text);
+                    result.notes = std::move(checked.notes);
+                }
+                return added;
+            });
+        });
     if (!added.matched) {
         throw Problem("IDE 没有按原样接受这些代码，没有新建。请先不带 text 新建，再用 write_page 写入，那时会指出是哪一行");
     }

@@ -2,8 +2,8 @@ cmake_minimum_required(VERSION 3.25)
 project(ELinker LANGUAGES C CXX)
 
 # 易语言 IDE 是 32 位进程，只能加载 x86 支持库。
-if(NOT MSVC_TOOLSET_VERSION EQUAL 145 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
-    message(FATAL_ERROR "只支持 MSVC v145 的 x86 目标，请用 scripts/build.ps1 构建。")
+if(NOT MSVC OR MSVC_TOOLSET_VERSION LESS 143 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+    message(FATAL_ERROR "只支持 MSVC v143+（VS 2022/2026）的 x86 目标，请用 scripts/build.ps1 构建。")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -55,6 +55,7 @@ add_library(core STATIC
     src/form_tool_edit.cpp
     src/form_tool_text.cpp
     src/form_tool_workspace.cpp
+    src/hash.cpp
     src/http_server.cpp
     src/ide.cpp
     src/ide/code_text.cpp
@@ -97,6 +98,8 @@ add_library(core STATIC
     src/tool_support.cpp
     src/tools.cpp)
 target_include_directories(core PUBLIC src)
+# 要直接编进用到 core 的每个程序，原因见文件开头。
+target_sources(core INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src/old_windows.cpp")
 target_link_libraries(core PUBLIC epl_sdk json civetweb PRIVATE bcrypt comctl32 detours imm32)
 
 add_library(ELinker MODULE
@@ -126,9 +129,13 @@ foreach(name code_text command_tool form_tool line_regex module_tool page_tool r
     add_test(NAME ${name} COMMAND ${name}_test)
 endforeach()
 
+# 这两个测试要拦住系统函数，装成没有这些功能的旧系统。
+target_link_libraries(line_regex_test PRIVATE detours)
+add_test(NAME line_regex_without_icu COMMAND line_regex_test --no-icu)
+
 # 假的 e-packager 也是它自己，不需要装真的。
 add_executable(external_tool_test tests/external_tool_test.cpp)
-target_link_libraries(external_tool_test PRIVATE core)
+target_link_libraries(external_tool_test PRIVATE core detours)
 add_test(NAME external_tool COMMAND external_tool_test)
 
 # 工具清单、参数和 AI 用法说明要和文档一致。
@@ -139,6 +146,12 @@ add_test(NAME tools_list COMMAND tools_list_test "${CMAKE_SOURCE_DIR}/docs")
 add_executable(lib_info_test tests/lib_info_test.cpp)
 target_link_libraries(lib_info_test PRIVATE epl_sdk)
 add_test(NAME lib_info COMMAND lib_info_test "$<TARGET_FILE:ELinker>")
+
+# 导入表里不能有 Windows 7 没有的函数。Debug 版不发布，用的也是另一种运行库，不查。
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    add_executable(imports_test tests/imports_test.cpp)
+    add_test(NAME imports COMMAND imports_test "$<TARGET_FILE:ELinker>" "${CMAKE_SOURCE_DIR}/tests/allowed_imports.txt")
+endif()
 
 add_executable(plugin_test tests/plugin_test.cpp)
 target_link_libraries(plugin_test PRIVATE epl_sdk json civetweb comctl32)

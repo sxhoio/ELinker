@@ -1,83 +1,87 @@
-# 构建和测试
+# 构建与测试
 
 ## 环境要求
 
-- Visual Studio 2026，含 C++ 工具集 v145 和 Windows SDK。Ninja 用 VS 自带的，不用另装。
-- CMake 3.25 以上，在 PATH 中。
-- 易语言安装目录里的支持库 SDK（`sdk\cpp\elib`，需要其中的 `lib2.h`、`lang.h` 和 `PublicIDEFunctions.h`）。
+- **Visual Studio 2022 / 2026**（含 C++ x86 工具集 v143+ 与 Windows SDK；复用内置 Ninja）。
+- **CMake 3.25+**（在 `PATH` 中）。
+- **易语言支持库 SDK**（易语言目录下的 `sdk\cpp\elib`，需 `lib2.h`、`lang.h`、`PublicIDEFunctions.h`）。
 
-只支持 Win32 / x86，C++ 运行库静态链接，UCRT 用系统自带的（见“体积”）。第三方库的源码在 `third_party\`，版本和许可证见 `docs/dependencies.md`。
+仅支持 Win32 / x86；第三方库位于 `third_party\`，详见 [依赖与开源组件](dependencies.md)。
 
-### 官方 SDK 头文件
+> 官方 SDK 仅授权用于开发易语言支持库，不随仓库分发。首次配置通过 `-SdkDir` 或环境变量 `ELINKER_SDK_DIR` 指定路径（会写入 CMake 缓存）。CMake 会自动修正 `lib2.h` 在 C++20 下的默认参数报错，将副本输出至 `build\<配置>\sdk\include`，不修改原文件；源码统一包含 `sdk\epl_sdk.h`。
 
-SDK 的声明只授权“用作开发易语言支持库”，没有说明能否再分发，所以头文件不进仓库，配置时从安装目录读取。
-
-配置时通过 `-SdkDir` 参数或环境变量 `ELINKER_SDK_DIR` 指定路径。路径会记在构建目录的 CMake 缓存里，之后不用重复指定。
-
-`lib2.h` 有几处不合法的默认参数，C++20 编译器会报错。CMake 会去掉它们，把副本写到 `build\<配置>\sdk\include`，不改动安装目录里的原文件。代码里统一包含 `sdk\epl_sdk.h`。
-
-## 体积
-
-`ELinker.fne` 不能超过 1 MB。为此做了这几项，改 `CMakeLists.txt` 时不要丢掉：
-
-- UCRT 用系统自带的 `ucrtbase.dll`（链接时用 `ucrt.lib` 换掉 `libucrt.lib`），省约 190 KB。`vcruntime` 和 C++ 标准库仍然静态链接，用户不用装运行库。Windows 10 以上自带 UCRT；Windows 7 / 8.1 要装过系统更新 KB2999226。
-- `/GR-` 和 `_HAS_STATIC_RTTI=0`，省约 65 KB。所以代码里不能用 `typeid`、`dynamic_cast` 和 `std::function::target`。
-- `_USE_STD_VECTOR_ALGORITHMS=0`，不链接标准库的向量化算法，省约 27 KB。8 MB 文本上实测：子串查找 0.38 → 0.66 毫秒，反向查找 0.09 → 1.5 毫秒，数换行 0.08 → 3 毫秒。
-- 读写整个文件用 `app_data.h` 里的 `ReadFileBytes`、`WriteFileBytes`，不用 `<fstream>`。
-- `memcmp` 用系统 `ntdll.dll` 的，省约 7 KB，也比静态运行库的快。导入库由 `src\ntdll_memcmp.def` 生成，只列这一个函数。
-- CivetWeb 定义 `ELINKER_CALLBACK_ONLY` 和 `NO_CACHING`，认证、文件服务、SSI、访问日志不链接进来，省约 19 KB。见 `docs\dependencies.md`。
-
-写代码时（每一项都是实测过的）：
-
-- 读写工程的工具用 `tool_support.h` 的 `WorkspaceTool` 静态表，参数 Schema 直接写 JSON 原文。用初始化列表拼 `Tool` 和 Schema，每个工具多占 1 到 2 KB。
-- 解析 JSON 用 `arguments.h` 的 `ParseJson`。`nlohmann::json::parse` 会多链接一套带回调的解析器，约 6 KB。
-- 拼结果对象用 `JsonObject({{键, 值}, ...})`，不直接写 `json x = {{键, 值}, ...}`，每一项少几十到一百字节。
-- 只在调用期间使用的回调参数用 `FunctionRef`（`function_ref.h`），不用 `std::function` 或模板参数。大函数做成模板，每个实例都要重复一遍代码和异常处理表。
-- 不用浮点版的 `std::from_chars` 和 `std::to_chars`：用 `strtod` 和 `snprintf`。整数版的 `from_chars` 可以用。
-- 几个、几十个元素的排序不值得引入 `std::ranges::stable_sort`（每种类型约 2 KB），用插入排序或逐次取最小。
-- 一个文件里抛错的地方很多时，集中到一个 `__declspec(noinline)` 的函数里抛（`external_code.cpp` 的 `Fail`）。
-- 不用 `json::parse`、`value()`：分别用 `ParseJson` 和自己的取字段函数。只要排序后的前几十项时，逐个插进有序小表（`commands.cpp` 的 `Best`）。
-
-查什么占地方：链接时加 `/MAP`，看里面各段和各符号的大小。
-
-## 编译和测试
-
-一条命令完成配置、编译、测试：
+## 构建与测试
 
 ```powershell
-.\scripts\build.ps1                          # Debug
-.\scripts\build.ps1 -Config Release          # Release
-.\scripts\build.ps1 -Config Release -NoTest  # 只编译，平时改代码用
-.\scripts\build.ps1 -Config Release -Clean   # 先删除构建目录
-.\scripts\build.ps1 -SdkDir 'E:\e\sdk\cpp\elib'
+.\scripts\build.ps1                                 # Debug 配置 + 编译 + 测试
+.\scripts\build.ps1 -Config Release                 # Release 配置 + 编译 + 测试
+.\scripts\build.ps1 -Config Release -NoTest         # 仅编译（日常开发用）
+.\scripts\build.ps1 -Config Release -Clean          # 清理后重新构建
+.\scripts\build.ps1 -SdkDir "E:\e\sdk\cpp\elib"     # 首次指定 SDK 路径
 ```
 
-编译和测试用低于正常的优先级，最多同时编译 4 个文件。编译和链接警告都按错误处理。Release 按最小体积优化，并去掉没用到的代码。
+构建脚本以低于正常优先级运行（最多 16 并发），编译和链接警告均视为错误，且不会自动复制到易语言 `lib` 目录。
 
-编译过后只想重跑测试：
+仅重跑单元测试（无需启动 IDE，使用 19300 起端口，数据写入临时目录）：
 
 ```powershell
 ctest --test-dir build\debug --output-on-failure
 ```
 
-## 产物
-
-| 路径 | 内容 |
-| --- | --- |
-| `build\debug\ELinker.fne`、`build\release\ELinker.fne` | 支持库 |
-| `build\<配置>\core_test.exe` | 测试协议、HTTP、端口、主线程派发，不需要 `.fne` |
-| `build\<配置>\lib_info_test.exe` | 测试支持库信息，参数是 `.fne` 的路径 |
-| `build\<配置>\plugin_test.exe` | 扮演 IDE 加载 `.fne`，走完整个生命周期，参数是 `.fne` 的路径 |
-| `build\<配置>\compile_commands.json` | 编译数据库，clangd 用 `build\debug` 里的这份 |
-
-构建脚本不会把产物复制到易语言的 `lib` 目录。
-
-这些测试不需要 IDE，会用到 19300 起的端口，设置和日志写在临时目录。
-
-## clangd
-
-先编译一次 Debug，再检查单个文件：
+使用 clangd 检查单个源文件（需先编译一次 Debug 生成编译数据库）：
 
 ```powershell
 clangd --check=src\lib_info.cpp
 ```
+
+## 产物说明
+
+| 路径 | 说明 |
+| --- | --- |
+| `build\<配置>\ELinker.fne` | 支持库插件主体 |
+| `build\<配置>\core_test.exe` | 协议、HTTP、端口与主线程派发测试（不依赖 `.fne`） |
+| `build\<配置>\lib_info_test.exe` | 支持库信息测试（参数为 `.fne` 路径） |
+| `build\<配置>\plugin_test.exe` | 模拟 IDE 完整生命周期测试（参数为 `.fne` 路径） |
+| `build\<配置>\compile_commands.json` | 编译数据库（clangd 读取 `build\debug` 下版本） |
+
+## 自动发布（GitHub Actions）
+
+仓库内置 [.github/workflows/release.yml](../.github/workflows/release.yml)，运行在 GitHub 官方 `windows-latest` 托管 Runner（64 位 Windows 上调用 `vcvars32.bat` 编译 32 位 x86，无需自建机器）。
+
+**首次配置 Secret（仅需一次）**
+
+由于官方 SDK 头文件不进仓库，需将本机易语言目录下的 `lib2.h`、`lang.h`、`PublicIDEFunctions.h` 打包并 Base64 编码，写入 GitHub 仓库的 `Settings → Secrets and variables → Actions → ELINKER_SDK_ZIP_B64`：
+
+```powershell
+$sdk = 'C:\易语言目录\sdk\cpp\elib'
+$zip = Join-Path $env:TEMP 'epl-sdk.zip'
+Compress-Archive -Path "$sdk\lib2.h","$sdk\lang.h","$sdk\PublicIDEFunctions.h" -DestinationPath $zip -Force
+[Convert]::ToBase64String([IO.File]::ReadAllBytes($zip)) | Set-Clipboard
+Remove-Item $zip -Force
+```
+
+执行后 Base64 内容已在剪贴板中，直接粘贴为 `ELINKER_SDK_ZIP_B64` 即可。工作流仅在构建期间将其解压到临时目录，结束后自动清理，不会随 Release 分发。
+
+**触发发布**
+
+- **打标签自动发布**：确认 `src\version.h` 版本号与标签一致后，推送 `v*` 标签（如 `git tag v1.5 && git push github v1.5`），Runner 会自动编译 Release、运行全部单元测试、校验体积 ≤ 1 MiB，并创建 GitHub Release 上传 `ELinker.fne`、`ELinker-v1.5-win32.zip`（含插件、安装脚本、文档与第三方许可）和 `SHA256SUMS.txt`。
+- **手动触发**：在 GitHub Actions 页面运行 `Release` 工作流，可留空标签仅测试构建并产出 Artifact，或指定标签创建草稿 Release。
+
+本地单独打包产物可运行 `.\scripts\package_release.ps1`。
+
+## 体积控制（上限 1 MB）
+
+修改 `CMakeLists.txt` 或新增代码时请保留以下约束（查体积分布可在链接时加 `/MAP`）：
+
+**构建配置**
+- **UCRT 动态链接**：使用系统 `ucrtbase.dll`（`ucrt.lib` 替换 `libucrt.lib`，省 ~190 KB），`vcruntime` 与 C++ 标准库仍静态链接；Win10+ 自带 UCRT，更早的系统需安装 KB2999226。
+- **导入表检查**：Release 单元测试 `imports` 会核对 `ELinker.fne` 的导入表，出现 `tests/allowed_imports.txt` 以外的函数即失败。新增函数前先确认 Windows 7 SP1 就有。
+- **关闭 RTTI**：`/GR-` 与 `_HAS_STATIC_RTTI=0`（省 ~65 KB），勿使用 `typeid`、`dynamic_cast`、`std::function::target`。
+- **禁用向量化标准库算法**：`_USE_STD_VECTOR_ALGORITHMS=0`（省 ~27 KB）。
+- **精简运行时与依赖**：`memcmp` 经 `src\ntdll_memcmp.def` 链接 `ntdll.dll`（省 ~7 KB）；CivetWeb 启用 `ELINKER_CALLBACK_ONLY` 与 `NO_CACHING`（省 ~19 KB）；整文件读写用 `app_data.h` 而非 `<fstream>`。
+
+**编码约定**
+- 工具注册使用 `tool_support.h` 的 `WorkspaceTool` 静态表与原始 JSON Schema（每工具省 1～2 KB）。
+- JSON 解析用 `arguments.h` 的 `ParseJson`（避免 `nlohmann::json::parse` 多链 ~6 KB）；构造对象用 `JsonObject(...)`，读取字段用自定义辅助函数而非 `value()`。
+- 短生命周期回调用 `FunctionRef`（`function_ref.h`），避免 `std::function` 或大型模板膨胀。
+- 浮点转换用 `strtod` / `snprintf`（勿用浮点版 `from_chars` / `to_chars`）；小规模排序用插入排序或有序小表（勿引 `std::ranges::stable_sort`）；同文件高频抛错集中到 `__declspec(noinline)` 辅助函数。

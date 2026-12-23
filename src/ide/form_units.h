@@ -26,6 +26,12 @@ std::vector<PropertyInfo> Describe(const LIB_DATA_TYPE_INFO& type);
 // 和 properties 一一对应。
 std::vector<PropertyValue> ReadValues(const LIB_DATA_TYPE_INFO& type, const std::vector<PropertyInfo>& properties, HUNIT unit);
 
+// 扩展界面支持库的组件：一个窗口上最先创建的那个销毁时，会把那个窗口也销毁。第一次问到一种组件时试一下，以后记住。
+bool OwnsParent(std::uint32_t type);
+
+// 扩展界面的“窗口EX”：设计器里它铺满整个窗口，不管记录里的位置和大小。
+bool CoversWindow(std::uint32_t type);
+
 // 用来临时创建组件的看不见的窗口，第一次用到时才建。组件都是它的子窗口。
 //
 // 销毁时要按创建的相反顺序逐个销毁组件，最后才是父窗口。直接销毁父窗口，或者按创建的顺序销毁，扩展界面支持库
@@ -40,6 +46,8 @@ public:
     // data 为空时得到默认的组件。失败返回 0。
     HUNIT Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::uint32_t form, std::uint32_t id, int width,
                  int height);
+    // 销毁最后创建的那个，返回这个窗口是不是也没了。
+    bool DestroysWindow();
 
 private:
     HWND window_ = nullptr;

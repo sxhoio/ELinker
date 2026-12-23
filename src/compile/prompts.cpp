@@ -20,6 +20,16 @@ bool Contains(std::string_view text, std::wstring_view part) {
     return text.find(ToGbk(part)) != std::string_view::npos;
 }
 
+bool StartedSince(DWORD id, const FILETIME& since) {
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+    FILETIME created{}, unused;
+    const bool known = process && GetProcessTimes(process, &created, &unused, &unused, &unused);
+    if (process) {
+        CloseHandle(process);
+    }
+    return known && CompareFileTime(&created, &since) >= 0;
+}
+
 }  // namespace
 
 Answer Decide(std::string_view text, UINT type, ULONGLONG elapsed_ms, ULONGLONG dialog_ms) {
@@ -54,7 +64,23 @@ Answer Decide(std::string_view text, UINT type, ULONGLONG elapsed_ms, ULONGLONG 
     }
 }
 
-bool ChildShowsDialog() {
+std::wstring DialogText(HWND dialog) {
+    std::wstring text;
+    const auto append = [&text](HWND window) {
+        wchar_t part[500];
+        if (GetWindowTextW(window, part, static_cast<int>(std::size(part)))) {
+            text += text.empty() ? L"" : L"\n";
+            text += part;
+        }
+    };
+    append(dialog);
+    for (HWND child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        append(child);
+    }
+    return text;
+}
+
+std::wstring ChildDialog(const FILETIME& since) {
     std::vector<PROCESSENTRY32W> all;
     const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     PROCESSENTRY32W entry{};
@@ -67,20 +93,23 @@ bool ChildShowsDialog() {
     std::vector<DWORD> family{GetCurrentProcessId()};
     for (std::size_t i = 0; i < family.size(); ++i) {
         for (const PROCESSENTRY32W& each : all) {
-            if (each.th32ParentProcessID == family[i] && std::ranges::find(family, each.th32ProcessID) == family.end()) {
+            // 更早启动的连同它后来启动的程序一起不算。
+            if (each.th32ParentProcessID == family[i] && std::ranges::find(family, each.th32ProcessID) == family.end() &&
+                StartedSince(each.th32ProcessID, since)) {
                 family.push_back(each.th32ProcessID);
             }
         }
     }
     // 对话框的窗口类是 #32770，消息框也是。
     for (HWND window = nullptr; (window = FindWindowExW(nullptr, window, L"#32770", nullptr)) != nullptr;) {
-        DWORD process = 0;
-        GetWindowThreadProcessId(window, &process);
-        if (IsWindowVisible(window) && std::find(family.begin() + 1, family.end(), process) != family.end()) {
-            return true;
+        DWORD id = 0;
+        GetWindowThreadProcessId(window, &id);
+        if (!IsWindowVisible(window) || std::find(family.begin() + 1, family.end(), id) == family.end()) {
+            continue;
         }
+        return std::ranges::find(all, id, &PROCESSENTRY32W::th32ProcessID)->szExeFile + (L"\n" + DialogText(window));
     }
-    return false;
+    return {};
 }
 
 }  // namespace compile

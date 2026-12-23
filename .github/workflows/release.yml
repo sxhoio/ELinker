@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选：手动发布时的标签名（如 v1.5）；留空则仅构建并上传 Artifact'
+        required: false
+        default: ''
+      draft:
+        description: '创建为草稿 Release（仅手动触发有效）'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 准备易语言 SDK 头文件
+        env:
+          ELINKER_SDK_ZIP_B64: ${{ secrets.ELINKER_SDK_ZIP_B64 || vars.ELINKER_SDK_ZIP_B64 }}
+        run: |
+          if (-not $env:ELINKER_SDK_ZIP_B64) {
+            throw '缺少仓库 Secret/Variable：ELINKER_SDK_ZIP_B64（包含 lib2.h、lang.h、PublicIDEFunctions.h 的 Base64 编码 zip）。详见 docs/build.md。'
+          }
+          $sdkRoot = Join-Path $env:RUNNER_TEMP 'epl-sdk'
+          $zipFile = Join-Path $env:RUNNER_TEMP 'epl-sdk.zip'
+          if (Test-Path $sdkRoot) { Remove-Item $sdkRoot -Recurse -Force }
+          [IO.File]::WriteAllBytes($zipFile, [Convert]::FromBase64String(($env:ELINKER_SDK_ZIP_B64 -replace '\s', '')))
+          Expand-Archive -Path $zipFile -DestinationPath $sdkRoot -Force
+          Remove-Item $zipFile -Force
+
+          $lib2 = Get-ChildItem -Path $sdkRoot -Filter 'lib2.h' -Recurse -File | Select-Object -First 1
+          if (-not $lib2) { throw 'ELINKER_SDK_ZIP_B64 中找不到 lib2.h。' }
+          $sdkDir = $lib2.DirectoryName
+          foreach ($h in @('lib2.h', 'lang.h', 'PublicIDEFunctions.h')) {
+            if (-not (Test-Path (Join-Path $sdkDir $h))) { throw "SDK 压缩包缺少 $h。" }
+          }
+          "ELINKER_SDK_DIR=$sdkDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: 编译 Release 并运行单元测试
+        run: |
+          .\scripts\build.ps1 -Config Release -Clean -SdkDir "$env:ELINKER_SDK_DIR"
+
+      - name: 打包发布文件
+        id: pack
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = ''
+          $publish = $false
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+            $publish = $true
+          } elseif ($env:INPUT_TAG) {
+            $tag = $env:INPUT_TAG
+            $publish = $true
+          }
+
+          if ($tag) {
+            .\scripts\package_release.ps1 -Version $tag -OutDir 'dist\release'
+          } else {
+            .\scripts\package_release.ps1 -OutDir 'dist\release'
+            $zip = Get-ChildItem 'dist\release\ELinker-*-win32.zip' | Select-Object -First 1
+            if ($zip.Name -match '^ELinker-(.+)-win32\.zip$') { $tag = $Matches[1] }
+          }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "publish=$($publish.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: 上传构建产物（Artifact）
+        uses: actions/upload-artifact@v4
+        with:
+          name: ELinker-${{ steps.pack.outputs.tag }}-win32
+          path: dist/release/*
+          if-no-files-found: error
+
+      - name: 创建或更新 GitHub Release
+        if: steps.pack.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pack.outputs.tag }}
+          IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+        run: |
+          $files = @(
+            'dist\release\ELinker.fne',
+            "dist\release\ELinker-$env:TAG-win32.zip",
+            'dist\release\SHA256SUMS.txt'
+          )
+          $exists = $true
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if ($exists) {
+            gh release upload $env:TAG @files --clobber
+          } else {
+            $ghArgs = @('release', 'create', $env:TAG) + $files + @('--title', "ELinker $env:TAG", '--generate-notes')
+            if ($env:IS_DRAFT -eq 'true') { $ghArgs += '--draft' }
+            & gh @ghArgs
+          }
+          if ($LASTEXITCODE -ne 0) { throw "发布 Release 失败（退出码 $LASTEXITCODE）。" }
+
+      - name: 清理临时 SDK 文件
+        if: always()
+        run: |
+          $sdkRoot = Join-Path $env:RUNNER_TEMP 'epl-sdk'
+          if (Test-Path $sdkRoot) { Remove-Item $sdkRoot -Recurse -Force }

@@ -9,6 +9,7 @@
 #include "app_data.h"
 #include "form_tool.h"
 #include "ide.h"
+#include "ide/code_text.h"
 #include "ide/workspace.h"
 #include "module_tool.h"
 #include "page_tool.h"
@@ -88,6 +89,9 @@ json Written(const std::string& page, const Workspace::WriteResult& written, boo
             {"diff", DiffText(written.hunks)},
             {"snapshot_id", OrNull(written.snapshot_id)},
             {"backup", OrNull(written.backup)}});
+    if (!written.notes.empty()) {
+        result["notes"] = written.notes;
+    }
     if (written.renamed) {
         result["renamed"] = RenamedJson(*written.renamed);
         result["page"] = written.renamed->page;
@@ -188,7 +192,8 @@ json EditCodeItem(Workspace& workspace, const json& arguments) {
                                      arguments.at("item_hash")};
     const bool dry_run = arguments.value("dry_run", false);
     if (arguments.contains("text")) {
-        return Written(item.page, workspace.ReplaceItem(item, arguments["text"], dry_run), dry_run);
+        const std::string text = code_text::AddGaps(arguments["text"].get_ref<const std::string&>());
+        return Written(item.page, workspace.ReplaceItem(item, text, dry_run), dry_run);
     }
     std::vector<Workspace::LineEdit> edits;
     for (const json& edit : arguments["lines"]) {
@@ -292,7 +297,9 @@ constexpr WorkspaceTool kTools[] = {
      "返回新的 item_hash（删掉时为 null）和差异 diff，行号从声明的第一行数起；snapshot_id 可以交给 restore_page 恢复整页。"
      "内容里声明的名称变了就当作改名，整个工程里用到它的地方一起更新，和这次修改合成一步撤销，不用再自己改别处；"
      "这时结果里有 renamed，说明见 rename_item。"
-     "只修改 IDE 里的内容，不保存工程文件，用户可以撤销。IDE 会重新排版缩进等，空行按你给的内容保留。",
+     "只修改 IDE 里的内容，不保存工程文件，用户可以撤销。IDE 会重新排版缩进等，空行按你给的内容保留。"
+     "notes 说明代码里用到的名称有几个同名的、现在指的是哪一个；不是你要的那个时，照它说的改。"
+     "backup 是打开工程后第一次修改前自动做的备份，工程有密码时它也带同样的密码。",
      R"({"additionalProperties":false,"required":["page","name","item_hash"],"type":"object","properties":{
        )" DRY_RUN_PROPERTY R"(,
        "item_hash":{"description":"read_code_item 或上一次修改返回的 item_hash","type":"string"},

@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <ctime>
 #include <set>
 #include <thread>
 
 #include "app_data.h"
 #include "check.h"
 #include "background.h"
+#include "hash.h"
 #include "ide_title.h"
 #include "main_thread.h"
 #include "mcp_service.h"
@@ -385,12 +387,42 @@ void TestBackground() {
 
 }  // namespace
 
+// old_windows.cpp 顶替了标准库里的两个系统函数，用到它们的功能要照常。
+void TestOldWindows(const std::filesystem::path& root) {
+    const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    CHECK(std::abs(std::difftime(now, std::time(nullptr))) <= 1);
+
+    const std::filesystem::path folder = root / L"旧 系统";
+    std::filesystem::create_directories(folder / "a" / "b");
+    const std::filesystem::path file = folder / "a" / L"只读.txt";
+    CHECK(WriteFileBytes(file.wstring(), "x"));
+    const auto time = std::filesystem::last_write_time(file) - std::chrono::hours(48);
+    std::filesystem::last_write_time(file, time);
+    CHECK(std::filesystem::last_write_time(file) == time);
+    CHECK(std::filesystem::equivalent(folder / "a", folder / "a" / "b" / ".."));
+    std::error_code error;
+    CHECK(!std::filesystem::remove(folder / "none", error) && !error);
+    std::filesystem::permissions(file, std::filesystem::perms::owner_read);
+    CHECK(std::filesystem::remove_all(folder) == 4 && !std::filesystem::exists(folder));
+}
+
+void TestHash() {
+    Sha256Hash hash;
+    hash.Add("a");
+    hash.Add("");
+    hash.Add("bc");
+    CHECK(hash.Finish() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(Sha256Hash().Finish() == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}
+
 int main() {
     const TestData data;
     const WinsockScope winsock;
     const HWND window = CreateWindowW(L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     TestTitle();
     TestAppData(data.path);
+    TestOldWindows(data.path);
+    TestHash();
     TestMcp();
     TestMainThread(window);
     TestBackground();

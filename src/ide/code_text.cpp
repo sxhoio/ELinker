@@ -1,7 +1,6 @@
 #include "ide/code_text.h"
 
 #include <algorithm>
-#include <climits>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -126,18 +125,24 @@ struct Page {
     std::vector<Sub> subs;
 };
 
-// 从“.子程序”那一行开始的全部行分成两部分。IDE 在变量和语句之间、子程序和子程序之间各输出一个空行，
-// 这两个只是分隔；其余的空行都是语句。last 表示后面没有别的子程序了，这时没有末尾的分隔。
-Sub SplitSub(std::vector<BodyLine> lines, bool last) {
-    if (!last && lines.size() > 1 && lines.back().text.empty()) {
-        lines.pop_back();
-    }
+// 开头的声明、参数和局部变量有几行，连同夹在里面的空行。
+std::size_t HeadSize(const std::vector<BodyLine>& lines) {
     std::size_t end = 1;
     for (std::size_t i = 1; i < lines.size() && (lines[i].text.empty() || WordOf(lines[i].text) == Word::kVar); ++i) {
         if (!lines[i].text.empty()) {
             end = i + 1;
         }
     }
+    return end;
+}
+
+// 从“.子程序”那一行开始的全部行分成两部分。IDE 在变量和语句之间、子程序和子程序之间各输出一个空行，
+// 这两个只是分隔；其余的空行都是语句。last 表示后面没有别的子程序了，这时没有末尾的分隔。
+Sub SplitSub(std::vector<BodyLine> lines, bool last) {
+    if (!last && lines.size() > 1 && lines.back().text.empty()) {
+        lines.pop_back();
+    }
+    std::size_t end = HeadSize(lines);
     Sub sub;
     for (std::size_t i = 0; i < end; ++i) {
         if (!lines[i].text.empty()) {  // 变量之间的空行 IDE 不会输出，不算内容
@@ -225,9 +230,13 @@ std::vector<BodyLine> Flatten(Page page) {
 
 // ---------------------------------------------------------------- 切分声明块
 
+struct Line {
+    std::string_view text;
+    int number;  // 在整段文本里的行号
+};
+
 struct Block {
-    std::vector<std::string_view> lines;  // 子程序包括它和下一个子程序之间的空行
-    int first_line = 0;
+    std::vector<Line> lines;        // 子程序包括它和下一个子程序之间的空行
     std::vector<BodyLine> content;  // 不是子程序的声明：去掉排版差异和空行后的内容
     Sub sub;                        // 子程序的内容
 };
@@ -248,6 +257,15 @@ std::string_view KeywordOf(project::PageType type) {
     }
 }
 
+// 去掉了排版差异的全部行，空行是空串。
+std::vector<BodyLine> Rows(const Block& block) {
+    std::vector<BodyLine> rows;
+    for (const Line& line : block.lines) {
+        rows.push_back({Normalize(line.text), line.number});
+    }
+    return rows;
+}
+
 std::string Split(project::PageType type, std::string_view text, Declarations& page) {
     const std::string_view keyword = KeywordOf(type);
     const bool is_code = type == project::PageType::kCode;
@@ -258,13 +276,13 @@ std::string Split(project::PageType type, std::string_view text, Declarations& p
             return At(number) + "是“.支持库”。写入页面不能增减支持库，请去掉这一行";
         }
         if (IsDeclaration(line, keyword)) {
-            page.blocks.push_back({{line}, number});
+            page.blocks.push_back({{{line, number}}});
         } else if (!page.blocks.empty()) {
-            page.blocks.back().lines.push_back(line);
+            page.blocks.back().lines.push_back({line, number});
         } else if (is_code && page.head.empty() && IsDeclaration(line, kAssembly)) {
             page.head = line;
         } else if (is_code && !page.head.empty() && IsDeclaration(line, kAssemblyVar)) {
-            page.vars.push_back({{line}, number});
+            page.vars.push_back({{{line, number}}});
         } else if (!Trim(line).empty() && !(page.head.empty() && IsDeclaration(line, ".版本"))) {
             return At(number) + "不属于任何声明。" +
                    (is_code ? "代码页要以“.程序集”开头，接着是程序集变量，再是子程序"
@@ -276,11 +294,7 @@ std::string Split(project::PageType type, std::string_view text, Declarations& p
     }
     for (std::vector<Block>* blocks : {&page.vars, &page.blocks}) {
         for (Block& block : *blocks) {
-            std::vector<BodyLine> lines;
-            int line = block.first_line;
-            for (const std::string_view each : block.lines) {
-                lines.push_back({Normalize(each), line++});
-            }
+            std::vector<BodyLine> lines = Rows(block);
             if (is_code && blocks == &page.blocks) {
                 block.sub = SplitSub(std::move(lines), &block == &blocks->back());
             } else {
@@ -379,6 +393,112 @@ std::vector<std::string_view> Texts(const std::vector<BodyLine>& lines) {
         texts.push_back(line.text);
     }
     return texts;
+}
+
+using Moves = std::vector<std::pair<int, int>>;  // 第 first 行的空行挪到第 second 行后面
+
+std::vector<Line> Moved(const std::vector<Line>& lines, const Moves& moves) {
+    std::vector<Line> result;
+    for (const Line& line : lines) {
+        if (std::ranges::find(moves, line.number, &Moves::value_type::first) == moves.end()) {
+            result.push_back(line);
+        }
+        for (const auto& [from, to] : moves) {
+            if (to == line.number) {
+                result.push_back({{}, from});
+            }
+        }
+    }
+    return result;
+}
+
+// 找出一个子程序里不在原处的分隔。
+//
+// 分隔不是语句，IDE 输出文本时总在声明后面和子程序后面各写一个。新的行要是插在第一个前面，或者第二个后面，
+// 原来的分隔就夹到了语句里。把它当成语句，IDE 又会另写一个，于是每插入一次就多出一个空行。新变量插在第一个
+// 后面时则相反，后面的空行会被当成分隔，少掉一个。
+// 所以，原来的分隔还在、旁边原来的那一行也还在时，把它挪回该在的地方，空行的总数就和写的一样。
+// 分隔都在该在的地方时什么都不用挪，IDE 输出的文本都是这样，因此整页写回和恢复不受影响。
+void FindMoves(const Block& before, bool before_last, const Block& after, bool after_last, Moves& moves) {
+    const std::vector<BodyLine> a = Rows(before);
+    const std::vector<BodyLine> b = Rows(after);
+    const auto blank = [](const std::vector<BodyLine>& rows, std::size_t i) { return i < rows.size() && rows[i].text.empty(); };
+    const std::size_t a_gap = HeadSize(a);  // 声明后面的分隔
+    const std::size_t a_tail = a.size() - 1;  // 子程序后面的分隔
+    const std::size_t head = HeadSize(b);
+    const bool has_gap = blank(b, head);
+    const bool has_tail = after_last || b.back().text.empty();
+    const bool inside = std::ranges::any_of(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(head),
+                                            [](const BodyLine& row) { return row.text.empty(); });
+    if ((has_gap && has_tail && !inside) || !blank(a, a_gap)) {
+        return;
+    }
+
+    const std::vector<int> matched = Match(Texts(a), Texts(b));
+    const auto is = [&](std::size_t row, std::size_t old) {  // 新的第 row 行就是原来的第 old 行，两个都到了末尾也算
+        return row < b.size() ? matched[row] == static_cast<int>(old) : old >= a.size();
+    };
+    const auto place = [&](std::size_t old) {  // 原来的第 old 行现在是第几行，没有了就是 0
+        const auto found = std::ranges::find(matched, static_cast<int>(old));
+        return found == matched.end() ? std::size_t{0} : static_cast<std::size_t>(found - matched.begin());
+    };
+    const std::size_t gap = place(a_gap);
+    const std::size_t tail = !before_last && a_tail > a_gap && blank(a, a_tail) ? place(a_tail) : 0;
+    const int head_end = b[head - 1].line;
+
+    // 变量插在分隔和空行后面：它们都挪到变量后面。已经另外写了一个分隔时，原来的分隔就不用了。
+    const bool own_gap = has_gap && matched[head] < 0;
+    std::size_t last = 0;
+    for (std::size_t i = 1; i < head; ++i) {
+        last = b[i].text.empty() && matched[i] >= 0 ? static_cast<std::size_t>(matched[i]) : last;
+    }
+    if (last > 0 && is(own_gap ? head + 1 : head, last + 1)) {
+        for (std::size_t i = 1; i < head; ++i) {
+            if (b[i].text.empty() && matched[i] >= 0 && !(own_gap && i == gap)) {
+                moves.emplace_back(b[i].line, head_end);
+            }
+        }
+    }
+    // 语句插在第一个分隔前面，或者第二个后面。两个分隔要都还在，否则是整段重写时省掉了分隔，空行都要算数。
+    const bool kept = gap > 0 && (before_last || after_last || tail > 0);
+    if (!has_gap && kept && gap > head && is(gap + 1, a_gap + 1)) {
+        moves.emplace_back(b[gap].line, head_end);
+    }
+    if (!has_tail && kept && tail > head && is(tail - 1, a_tail - 1)) {
+        moves.emplace_back(b[tail].line, b.back().line);
+    }
+}
+
+// 把挪了位置的分隔都放回去。before 是修改前的声明，按名称对上。
+Moves RestoreGaps(const std::vector<Block>& before, std::vector<Block>& after) {
+    const auto names = [](const std::vector<Block>& blocks) {
+        std::vector<std::string_view> result;
+        for (const Block& block : blocks) {
+            result.push_back(NameOf(block.sub.head.front().text));
+        }
+        return result;
+    };
+    const std::vector<int> matched = Match(names(before), names(after));
+    Moves all;
+    for (std::size_t i = 0; i < after.size(); ++i) {
+        if (matched[i] < 0) {
+            continue;
+        }
+        const Block& old = before[static_cast<std::size_t>(matched[i])];
+        const bool old_last = &old == &before.back();
+        const bool last = i + 1 == after.size();
+        if (old_last == last && std::ranges::equal(old.lines, after[i].lines, {}, &Line::text, &Line::text)) {
+            continue;
+        }
+        Moves moves;
+        FindMoves(old, old_last, after[i], last, moves);
+        if (!moves.empty()) {
+            after[i].lines = Moved(after[i].lines, moves);
+            after[i].sub = SplitSub(Rows(after[i]), last);
+            std::ranges::move(moves, std::back_inserter(all));
+        }
+    }
+    return all;
 }
 
 // 逐行对照一个子程序的语句，相同的沿用原来的。
@@ -526,9 +646,9 @@ std::string Encode(project::PageType type, const std::vector<Block>& blocks, pro
         const std::size_t begin = change.text.size();
         int members = 0;
         // 语句从哪一行开始，前面的空行都不写：变量之间的空行会变成没有名字的变量，IDE 又不输出它。
-        const int body_line = block.sub.body.empty() ? INT_MAX : block.sub.body.front().line;
-        int number = block.first_line;
-        for (const std::string_view line : block.lines) {
+        const int body_line = block.sub.body.empty() ? 0 : block.sub.body.front().line;
+        bool in_body = false;
+        for (const auto& [line, number] : block.lines) {
             for (const char c : line) {
                 if (c == '\t') {
                     return At(number) + "有制表符，IDE 会把它改掉。请换成空格";
@@ -540,9 +660,9 @@ std::string Encode(project::PageType type, const std::vector<Block>& blocks, pro
             const std::string_view statement = Trim(line);
             if (number == body_line) {
                 change.text += "\r\n";
+                in_body = true;
             }
-            if (statement.empty() && number < body_line) {
-                ++number;
+            if (statement.empty() && !in_body) {
                 continue;
             }
             const std::string unmasked = Unmask(statement);
@@ -563,7 +683,6 @@ std::string Encode(project::PageType type, const std::vector<Block>& blocks, pro
             }
             change.text += *gbk;
             change.text += "\r\n";
-            ++number;
         }
         if (is_code && !change.subs.empty()) {
             project::SubChange& sub = change.subs[static_cast<std::size_t>(i - change.first)];
@@ -600,6 +719,38 @@ std::string ShowMaskedSwitch(std::string_view text) {
     return shown;
 }
 
+std::string MoveBlanks(std::string_view text, const std::vector<std::pair<int, int>>& moves) {
+    if (moves.empty()) {
+        return std::string(text);
+    }
+    std::vector<Line> lines;
+    for (const std::string_view line : Lines(text)) {
+        lines.push_back({line, static_cast<int>(lines.size()) + 1});
+    }
+    std::string result;
+    for (const Line& line : Moved(lines, moves)) {
+        result.append(line.text).append("\n");
+    }
+    return result;
+}
+
+std::string AddGaps(std::string_view text) {
+    std::string result;
+    bool in_head = false;  // 还在子程序的声明部分
+    bool missing = false;  // 声明的最后一行后面还没有空行
+    for (const std::string_view line : Lines(text)) {
+        const std::string content = Normalize(line);
+        const Word word = WordOf(content);
+        if (missing && !content.empty() && word != Word::kVar) {
+            result += '\n';
+        }
+        in_head = word == Word::kSub || (in_head && (word == Word::kVar || content.empty()));
+        missing = in_head && !content.empty();
+        result.append(line).append("\n");
+    }
+    return missing ? result + '\n' : result;
+}
+
 std::vector<std::string_view> Lines(std::string_view text) {
     std::vector<std::string_view> lines;
     while (!text.empty()) {
@@ -615,6 +766,7 @@ std::vector<Item> Items(std::string_view text) {
                                               ".全局变量", ".常量", ".图片",      ".声音"};
     std::vector<Item> items;
     int number = 0;
+    bool in_head = false;  // 还在子程序的声明部分
     for (const std::string_view line : Lines(text)) {
         ++number;
         if (line.starts_with('.')) {
@@ -622,12 +774,15 @@ std::vector<Item> Items(std::string_view text) {
             if (keyword != std::end(kKeywords)) {
                 const std::string_view rest = line.substr(keyword->size());
                 items.push_back({Trim(rest.substr(0, rest.find(','))), line, number, number, *keyword == kSub});
+                in_head = items.back().is_sub;
                 continue;
             }
         }
-        if (!items.empty() && !Trim(line).empty()) {
+        const bool blank = Trim(line).empty();
+        if (!items.empty() && (!blank || (in_head && items.back().last_line == number - 1))) {
             items.back().last_line = number;
         }
+        in_head = in_head && !blank && (IsDeclaration(line, ".参数") || IsDeclaration(line, ".局部变量"));
     }
     return items;
 }
@@ -681,13 +836,18 @@ bool MatchWildcard(std::string_view pattern, std::string_view name) {
 }
 
 Difference FirstDifference(std::string_view a, std::string_view b) {
-    const std::vector<BodyLine> x = Flatten(ParsePage(a));
-    const std::vector<BodyLine> y = Flatten(ParsePage(b));
-    std::size_t i = 0;
-    while (i < x.size() && i < y.size() && x[i].text == y[i].text) {
-        ++i;
-    }
-    return {i < x.size() ? x[i].line : 0, i < y.size() ? y[i].line : 0};
+    std::vector<BodyLine> x = Flatten(ParsePage(a));
+    std::vector<BodyLine> y = Flatten(ParsePage(b));
+    const auto first = [&] {
+        const auto [i, j] = std::ranges::mismatch(x, y, {}, &BodyLine::text, &BodyLine::text);
+        return Difference{i == x.end() ? 0 : i->line, j == y.end() ? 0 : j->line};
+    };
+    const Difference any = first();
+    const auto blank = [](const BodyLine& line) { return line.text.empty(); };
+    std::erase_if(x, blank);
+    std::erase_if(y, blank);
+    const Difference statement = first();
+    return statement.line_a || statement.line_b ? statement : any;
 }
 
 bool SameCode(std::string_view a, std::string_view b) {
@@ -721,6 +881,9 @@ std::string PlanChange(project::PageType type, std::string_view old_text, std::s
     change.var_count = static_cast<int>(before.vars.size());
     change.block_count = static_cast<int>(before.blocks.size());
     Compare(before.vars, after.vars, false, change.vars);
+    if (type == project::PageType::kCode) {
+        change.moved = RestoreGaps(before.blocks, after.blocks);
+    }
     const bool whole_item = type == project::PageType::kDataType || type == project::PageType::kDllCommand;
     Compare(before.blocks, after.blocks, whole_item, change.blocks);
     if (type == project::PageType::kCode && change.blocks.added > 0) {

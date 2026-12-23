@@ -20558,8 +20558,21 @@ worker_thread(void *thread_func_param)
 
 /* This is an internal function, thus all arguments are expected to be
  * valid - a NULL check is not required. */
+/* ELinker: see elinker.patch. Accepted connections wait here, in the master
+ * thread, until they send their first byte, so idle ones never occupy a
+ * worker. Only the master thread uses this. */
+#define ELINKER_MAX_PENDING (32)
+struct elinker_pending {
+	struct socket so[ELINKER_MAX_PENDING]; /* oldest first */
+	uint64_t deadline[ELINKER_MAX_PENDING]; /* ns */
+	int count;
+};
+
+
 static void
-accept_new_connection(const struct socket *listener, struct mg_context *ctx)
+accept_new_connection(const struct socket *listener,
+                      struct mg_context *ctx,
+                      struct elinker_pending *pending)
 {
 	struct socket so;
 	char src_addr[IP_ADDR_STR_LEN];
@@ -20641,7 +20654,22 @@ accept_new_connection(const struct socket *listener, struct mg_context *ctx)
 		set_non_blocking_mode(so.sock);
 
 		so.in_use = 0;
-		produce_socket(ctx, &so);
+		/* ELinker: see elinker.patch */
+		if (pending->count == ELINKER_MAX_PENDING) {
+			closesocket(pending->so[0].sock);
+			pending->count--;
+			memmove(pending->so,
+			        pending->so + 1,
+			        pending->count * sizeof(pending->so[0]));
+			memmove(pending->deadline,
+			        pending->deadline + 1,
+			        pending->count * sizeof(pending->deadline[0]));
+		}
+		pending->so[pending->count] = so;
+		pending->deadline[pending->count] =
+		    mg_get_current_time_ns()
+		    + (uint64_t)atoi(ctx->dd.config[REQUEST_TIMEOUT]) * 1000000;
+		pending->count++;
 	}
 }
 
@@ -20650,7 +20678,9 @@ static void
 master_thread_run(struct mg_context *ctx)
 {
 	struct mg_workerTLS tls;
-	struct mg_pollfd *pfd;
+	/* ELinker: see elinker.patch */
+	struct mg_pollfd pfd[FD_SETSIZE]; /* we have one listening socket */
+	struct elinker_pending pending;
 	unsigned int i;
 	unsigned int workerthreadcount;
 
@@ -20726,39 +20756,78 @@ master_thread_run(struct mg_context *ctx)
 	ctx->start_time = time(NULL);
 
 	/* Server accept loop */
-	pfd = ctx->listening_socket_fds;
+	/* ELinker: see elinker.patch. Besides the listening sockets, wait for the
+	 * pending connections. Only wake up early to drop the oldest of them. */
+	pending.count = 0;
 	while (STOP_FLAG_IS_ZERO(&ctx->stop_flag)) {
-		for (i = 0; i < ctx->num_listening_sockets; i++) {
+		const unsigned int listeners = ctx->num_listening_sockets;
+		int wait_ms = SOCKET_TIMEOUT_QUANTUM;
+		int j, kept = 0;
+		uint64_t now;
+
+		for (i = 0; i < listeners; i++) {
 			pfd[i].fd = ctx->listening_sockets[i].sock;
 			pfd[i].events = POLLIN;
 		}
 
 		/* We listen on this socket just so that mg_stop() can cause mg_poll()
-		 * to return ASAP. Don't worry, we did allocate an extra slot at the end
-		 * of listening_socket_fds[] just to hold this
+		 * to return ASAP.
 		 */
-		pfd[ctx->num_listening_sockets].fd =
-		    ctx->thread_shutdown_notification_socket;
-		pfd[ctx->num_listening_sockets].events = POLLIN;
+		pfd[listeners].fd = ctx->thread_shutdown_notification_socket;
+		pfd[listeners].events = POLLIN;
 
-		if (mg_poll(pfd,
-		            ctx->num_listening_sockets
-		                + 1, // +1 for the thread_shutdown_notification_socket
-		            SOCKET_TIMEOUT_QUANTUM,
-		            &(ctx->stop_flag))
-		    > 0) {
-			for (i = 0; i < ctx->num_listening_sockets; i++) {
-				/* NOTE(lsm): on QNX, poll() returns POLLRDNORM after the
-				 * successful poll, and POLLIN is defined as
-				 * (POLLRDNORM | POLLRDBAND)
-				 * Therefore, we're checking pfd[i].revents & POLLIN, not
-				 * pfd[i].revents == POLLIN. */
-				if (STOP_FLAG_IS_ZERO(&ctx->stop_flag)
-				    && (pfd[i].revents & POLLIN)) {
-					accept_new_connection(&ctx->listening_sockets[i], ctx);
-				}
+		for (j = 0; j < pending.count; j++) {
+			pfd[listeners + 1 + j].fd = pending.so[j].sock;
+			pfd[listeners + 1 + j].events = POLLIN;
+		}
+		if (pending.count > 0) {
+			now = mg_get_current_time_ns();
+			wait_ms = (pending.deadline[0] > now)
+			              ? (int)((pending.deadline[0] - now) / 1000000) + 1
+			              : 0;
+		}
+
+		/* The result is not needed: revents is only set for ready sockets. */
+		(void)mg_poll(pfd,
+		              listeners + 1 + pending.count,
+		              wait_ms,
+		              &(ctx->stop_flag));
+		if (!STOP_FLAG_IS_ZERO(&ctx->stop_flag)) {
+			break;
+		}
+
+		/* Hand over connections with data (or closed by the peer). */
+		now = mg_get_current_time_ns();
+		for (j = 0; j < pending.count; j++) {
+			if (pfd[listeners + 1 + j].revents & POLLIN) {
+				produce_socket(ctx, &pending.so[j]);
+			} else if (pending.deadline[j] <= now) {
+				closesocket(pending.so[j].sock);
+			} else {
+				pending.so[kept] = pending.so[j];
+				pending.deadline[kept] = pending.deadline[j];
+				kept++;
 			}
 		}
+		pending.count = kept;
+
+		for (i = 0; i < listeners; i++) {
+			/* NOTE(lsm): on QNX, poll() returns POLLRDNORM after the
+			 * successful poll, and POLLIN is defined as
+			 * (POLLRDNORM | POLLRDBAND)
+			 * Therefore, we're checking pfd[i].revents & POLLIN, not
+			 * pfd[i].revents == POLLIN. */
+			if (pfd[i].revents & POLLIN) {
+				accept_new_connection(&ctx->listening_sockets[i],
+				                      ctx,
+				                      &pending);
+			}
+		}
+	}
+
+	/* ELinker: connections still waiting for their first byte */
+	for (i = 0; i < (unsigned int)pending.count; i++) {
+		closesocket(pending.so[i].sock);
 	}
 
 	/* Here stop_flag is 1 - Initiate shutdown. */

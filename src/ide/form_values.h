@@ -27,7 +27,7 @@ struct ComponentClass {
     bool tabs;
     bool invisible;  // 时钟这类功能组件
     bool tab_stop;   // 刚放到窗口上时可停留焦点
-    bool owns_window;  // 以前销毁它时，整个窗口跟着没了
+    bool covers_window;  // 扩展界面的“窗口EX”，见 units::CoversWindow
     std::vector<PropertyInfo> properties;
     std::vector<Event> events;  // 下标就是事件号
 };
@@ -42,8 +42,6 @@ ComponentClasses ListComponentClasses();
 // 只要一种组件能绑定的事件（包括通用事件），或者只要快捷键时，用这两个，比上面的快几十倍。
 std::vector<ComponentClass::Event> ListEvents(std::uint32_t type);
 std::vector<std::string> ListHotKeys();
-// 记下这种组件会接管整个窗口。只在主线程调用。
-void MarkWindowOwner(std::uint32_t type);
 
 // 一个组件现在的数据。
 struct UnitData {
@@ -68,6 +66,10 @@ struct ChangedData {
 ChangedData ChangeProperties(const UnitData& unit, const std::vector<PropertyEdit>& edits);
 std::vector<PropertyValue> ReadProperties(const UnitData& unit);
 int CountTabs(const UnitData& unit);  // 选择夹有几个子夹
+
+// 把设计器里的活动组件 live 就地改成和重新创建的一样，它现在的数据是 unit.data，要改成 data。做不到时返回 false。
+// 只能在主线程调用，不抛异常。
+bool ChangeLiveUnit(const UnitData& unit, const std::string& data, std::uint32_t live);
 
 // 把调用者给的值换成支持库要的值，写法见 form_writer.h 的 forms::Value。不合法时返回说明（UTF-8），成功返回空。
 // 图片、声音这类要读文件的，result.bytes 得到的是路径，is_file 为 true，由调用者换成文件内容。可以在任意线程调用。

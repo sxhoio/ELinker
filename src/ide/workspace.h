@@ -44,17 +44,19 @@ struct FormServices;
 //   project::Error              reason 见 project.h：
 //       kBusy                   开着对话框、菜单、预览，正在打开工程或编译，或者用户正在编辑要改的地方。稍后重试。
 //       kReadOnly               工程只读或正在调试，要用户处理。
-//       kNoProject kNotFound kNoText kUnsupported   没有工程；页被删了；窗口设计页没有文本；工程有密码等。
+//       kNoProject kNotFound kNoText kUnsupported   没有工程；页被删了；窗口设计页没有文本；不是普通源程序等。
 //       kFailed kDisabled       IDE 执行失败；停用。写入时遇到 kFailed 且说“没能恢复”，要让用户检查这一页。
 //   MainThreadBusy、MainThreadStopped   原样来自 MainThread，工作没有执行。
 //
 // 写入的保证
 //   - 除了上面说的“没能恢复”，只要抛了错误，页面就和写入前完全一样。
-//   - 成功表示重读过，和要求的内容一致，只允许 IDE 重新排版：缩进、分隔用的空行、声明行末尾的逗号。以返回的 hash 为准。
+//   - 成功表示重读过，和要求的内容一致，只允许 IDE 重新排版：缩进、分隔用的空行、声明行末尾的逗号，
+//     以及 IDE 认得的语句里的空格、标点和补上的括号。以返回的 hash 为准。
+//   - 名称按完全相同的写法找，写完以后编译不会再弹框问是哪一个；同名的有几个时在 notes 里说明。
 //   - 只替换有变化的子程序，整个写入是一步撤销，不切换用户的界面。没有变化时不写，也不产生快照。
 //   - 程序集名称、基类、公开和备注（“.程序集”行）、支持库、常量、图片、声音不能改，会抛 Problem。
 //   - 每次打开工程后的第一次写入之前先备份工程，大工程约占用主线程 0.3 秒。备份不成功就不写。
-//     工程设有密码时不能备份，所以也不能写入。
+//     工程有密码时，备份由 IDE 自己的存盘函数写出，带同样的密码，在主线程上写磁盘。
 class Workspace {
 public:
     struct Problem : std::runtime_error {
@@ -157,6 +159,7 @@ public:
         std::string snapshot_id;  // 用它可以恢复到写入前；没有改动或 dry_run 时为空
         std::string backup;       // 这次写入前新做的工程备份的路径，没有新做时为空
         std::optional<Renamed> renamed;  // 声明的名称变了，同时更新了别处的引用。这时没有 snapshot_id
+        std::vector<std::string> notes;  // 新写的代码用到的名称不止一个时，说明现在指的是哪一个
     };
     // 一个声明，以及调用者以为它现在的内容。
     struct ItemRef {
@@ -187,7 +190,7 @@ public:
     };
     // 改名，所有用到的地方一起变，是一步撤销。不能全部更新、重名、不合法或会改变别处的含义时抛错误，工程没有改动。
     Renamed Rename(const NameRef& what, const std::string& new_name, bool dry_run);
-    // 新建程序集或类；结果里只有 hash 和 backup。
+    // 新建程序集或类；结果里只有 hash、backup 和 notes。
     WriteResult AddPage(bool is_class, const std::string& name, const std::string& text);
     // 删除普通程序集或类；base_hash 是整页的 hash。结果里只有 backup。
     WriteResult DeletePage(const std::string& page, const std::string& base_hash);
@@ -217,9 +220,10 @@ public:
 
     // 窗口界面，用法、错误和保证见 form_writer.h。
     //
-    // components 是只要哪几个组件自己的属性，连同它们的上级，空表示全部；组件的位置、层级和事件总是全部给出。
-    // 组件多时，时间都花在读自己的属性上，所以只要几个时要指名。没有的名称不理会。
-    forms::View ReadForm(const std::string& form, const std::vector<std::string>& components);
+    // 组件的位置、层级和事件总是全部给出。组件自己的属性读起来慢，所以只读 choose 挑出的组件（按编号），一个都
+    // 没挑就不读。choose 看到的就是返回的这份窗口数据，只是还没有属性；它在调用线程上执行，抛出的异常原样传出。
+    forms::View ReadForm(const std::string& form,
+                         const std::function<std::vector<std::uint32_t>(const forms::View&)>& choose);
     forms::Written EditForm(const std::string& form, const std::string& hash, const std::vector<forms::Edit>& edits, bool dry_run);
     forms::Written AddForm(const forms::NewForm& form);
     // 和在 IDE 里删除一样，窗口程序集保留下来，变成普通程序集。

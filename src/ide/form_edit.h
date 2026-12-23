@@ -12,7 +12,7 @@
 // 按计划修改窗口。工具层不要直接用它，用 Workspace::EditForm 等。
 //
 // 做法是直接改内存里的组件记录，写 IDE 原生的撤销记录，再调用 IDE 撤销后用的刷新函数，设计器开没开着都一样。
-//都只能在主线程调用。
+// 都只能在主线程调用。
 //
 // 整个修改是一步撤销，提交后工程变为“已修改”。不打开也不切换设计器；用户撤销时 IDE 会打开这个窗口的设计器，和他自己改的一样。
 // 抛 kBusy、kNoProject、kReadOnly、kNotFound、kChanged、kUnsupported 时工程没有任何改动；
@@ -33,6 +33,7 @@ struct FormChanged {
     FormData data;                // 重新读到的窗口
     std::vector<int> references;  // 和 steps 里的 RenameItem、RenameSub 依次对应：代码里跟着改了几处，不包括声明自己
     std::vector<std::string> unclear;  // 见 RenameOutcome，UTF-8
+    std::vector<std::string> notes;    // 改名和新建事件子程序带来的影响，见 RenameOutcome 和 BindResult，UTF-8
 };
 FormChanged WriteForm(const FormChange& change);
 
