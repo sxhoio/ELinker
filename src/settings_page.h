@@ -50,6 +50,7 @@ private:
     void LayoutStatus(int y);
     void LayoutAccess(int y);
     void LayoutAbout(int y);
+    void Move(HWND control, int x, int y, int width, int height) const;
     int PlaceText(HWND control, int x, int y, int width) const;
     int PlaceRow(HWND label, HWND value, int y, int label_width) const;
     int PlaceCheckBox(HWND control, int y) const;
@@ -93,6 +94,7 @@ private:
     int height_ = 0;
     int label_width_ = 0;
     bool stale_ = false;  // 看不见期间有变化，下次重画时要更新
+    mutable bool moved_ = false;  // 这次布局里有控件动过
     Section section_ = kStatus;
     std::vector<HWND> controls_[kSectionCount];
 

@@ -167,6 +167,16 @@ void CheckPageHash(const std::string& page, const std::string& text, const std::
     }
 }
 
+// 常量、图片和声音有自己的工具，它们的 item_hash 和页面里的那一行算出来的不是一回事，不按声明读写。
+void RejectRecordPage(project::PageType type) {
+    if (type == project::PageType::kConstant) {
+        throw Workspace::Problem("常量不按声明读写，读取请改用 read_constants，修改用 write_constants");
+    }
+    if (type == project::PageType::kPicture || type == project::PageType::kSound) {
+        throw Workspace::Problem("图片和声音不按声明读写，请改用 list_resources 查看");
+    }
+}
+
 // 按名称找一个声明，不区分英文大小写。
 code_text::Item FindItem(std::string_view text, const std::string& page, const std::string& name,
                          std::optional<int> occurrence) {
@@ -425,7 +435,9 @@ Workspace::PageText Workspace::ReadPage(const std::string& page, int start_line,
 }
 
 Workspace::PageText Workspace::ReadItem(const std::string& page, const std::string& name, std::optional<int> occurrence) {
-    const std::string text = WithoutReturns(GbkToUtf8(ReadRaw(FindPage(page))));
+    const Target target = FindPage(page);
+    RejectRecordPage(target.id.type);
+    const std::string text = WithoutReturns(GbkToUtf8(ReadRaw(target)));
     return ItemText(text, page, FindItem(text, page, name, occurrence));
 }
 
@@ -530,6 +542,7 @@ Workspace::WriteResult Workspace::WriteItem(const ItemRef& ref, bool dry_run,
     std::string page_text;
     ItemEdit edit;
     WriteResult result = Write(ref.page, dry_run, [&](const Target& page, const std::string& text) {
+        RejectRecordPage(page.id.type);
         const code_text::Item item = FindItem(text, ref.page, ref.name, ref.occurrence);
         before = ItemText(text, ref.page, item);
         if (before.hash != code_text::AsciiLower(ref.hash)) {

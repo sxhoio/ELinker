@@ -864,6 +864,12 @@ std::vector<std::vector<BodyLine>> Bodies(std::string_view text, bool complete) 
 
 std::string PlanChange(project::PageType type, std::string_view old_text, std::string_view new_text,
                        project::PageChange& change) {
+    if (type == project::PageType::kConstant) {
+        return "常量表不能修改，请改用 write_constants";
+    }
+    if (type == project::PageType::kPicture || type == project::PageType::kSound) {
+        return "图片和声音表不能修改，请改用 add_resource 或 delete_resource";
+    }
     if (KeywordOf(type).empty()) {
         return "这一页不能修改。目前只能修改程序集、类、全局变量、数据类型和 DLL 命令";
     }

@@ -69,7 +69,8 @@ std::vector<Tool> MakeTools(MainThread& main_thread) {
          [&main_thread](int port, const json&) { return EideInfo(main_thread, port); }},
         {"get_current_page_info", "当前页面",
          "返回易语言 IDE 当前活动页面的信息：页面类型、标题、光标行列（IDE 报告的原值）和所属工程路径。"
-         "没有打开页面时 open 为 false。取不到的字段为 null。",
+         "没有打开页面时 open 为 false。取不到的字段为 null。"
+         "caret_row 是 IDE 编辑器里的行号，和 read_page 的行号不是一套，不能当 start_line 用；要定位代码用 search_code 或 read_code_item。",
          [&main_thread](int, const json&) { return PageInfo(main_thread); }},
     };
     std::ranges::move(MakeCodeTools(main_thread), std::back_inserter(tools));

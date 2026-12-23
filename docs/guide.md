@@ -18,20 +18,20 @@
 
 ## 查看外部代码（可选）
 
-使用 `open_external_code` 读取其他 `.e` / `.ec` 文件需要独立工具 [e-packager v1.2.32](https://github.com/aiqinxuancai/e-packager/releases/tag/v1.2.32)：
+使用 `open_external_code` 读取其他 `.e` / `.ec` 文件需要独立工具 [e-packager v1.2.32-pre.1](https://github.com/sxhoio/e-packager/releases/tag/v1.2.32-pre.1)：
 
-1. 手动下载 `e-packager-v1.2.32-windows-win32.zip`（ELinker 不会自动下载）。
+1. 手动下载 `e-packager-v1.2.32-pre.1-windows-win32.zip`（ELinker 不会自动下载）。
 2. 在安装命令后追加 `-Packager "zip 完整路径"`。脚本会校验 SHA-256 并解压至 `%LOCALAPPDATA%\ELinker\tools\`，卸载时一并清理。
 
 说明：
 - 解包结果保存在 `%LOCALAPPDATA%\ELinker\external\`（保留最近 5 份），不影响当前工程。
 - 单次限时 60 秒，超过 200 MB 不解包，加密文件会报错，未解出项列在返回结果中。
-- e-packager 启动时会检查更新且无关闭选项；ELinker 限制其出站网络并在拿到结果后终止进程，但仍可能产生一次 `api.github.com` 域名查询。
+- 固定使用的 e-packager 是预发布版本号，启动时不检查更新；ELinker 另外限制其出站网络，并在拿到结果后终止进程。
 
 ## 写入、改名与编译
 
 - **写入与回滚**：写后立即读回核对，不一致则恢复原文并报错；自动备份保留最近 10 份。改函数时保留未要求改动的空行。
-- **名称绑定与改名**：写入时按完全匹配立即绑定名称，重名项在 `notes` 中提示。改名与 IDE 手动改名一致（引用同步更新、一步撤销、无法完整更新时整体放弃）；在 `edit_code_item` 中改声明名同样触发改名，`edit_page` / `write_page` 不触发。文本与注释中的同名文字不改，会在结果中列出。
+- **名称绑定与改名**：写入时按完全匹配立即绑定名称，重名项在 `notes` 中提示。改名与 IDE 手动改名一致（引用同步更新、一步撤销、无法完整更新时整体放弃）；在 `edit_code_item` 中改声明名同样触发改名，`edit_page` / `write_page` 不触发。文本与注释中的同名文字不改，会在结果中列出。改名没有 `snapshot_id`：要退回就再改名改回去，或在 IDE 里撤销。
 - **编译目标**：默认沿用工程自身类型，指定 `target` 仅对本次编译生效：
   - 易模块工程默认编译 `.ec`（须设置程序名称，不可静态编译），试运行可指定 `win_console_exe`。
   - 其他工程可指定 `win_exe`、`win_console_exe`、`win_dll`，不可编成 `.ec`。

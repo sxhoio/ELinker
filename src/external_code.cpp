@@ -18,7 +18,7 @@ namespace {
 constexpr size_t kKeep = 5;
 constexpr unsigned long long kMaxSource = 200ull << 20;
 constexpr size_t kMaxOutput = 4u << 20;    // e-packager 的输出最多收这么多
-constexpr DWORD kAfterResult = 200;        // 结果行之后再等一会儿提示信息，不等它查更新
+constexpr DWORD kAfterResult = 200;        // 结果行之后再等一会儿提示信息就结束它
 constexpr size_t kMaxListed = 60;          // 代码文件超过这么多时按目录汇总
 constexpr size_t kListedLargest = 20;
 constexpr wchar_t kMarker[] = L"\\.elinker.json";
@@ -595,16 +595,16 @@ json Open(const std::wstring& file, const Options& options) {
 
     // ---- 拦不住它联网就不运行。放在检查安装之前，免得用户白装一趟
     if (!BlockNetwork(Handle(CreateJobObjectW(nullptr, nullptr)).value)) {
-        Fail("这台电脑用不了这个工具，它需要 Windows 10 或更新的系统。解包用的 e-packager 每次启动都会联网查更新，"
-             "ELinker 靠系统的限速功能拦住它，这台电脑的 Windows 没有这个功能。没有解包。其他工具不受影响；"
+        Fail("这台电脑用不了这个工具，它需要 Windows 10 或更新的系统。ELinker 运行解包用的 e-packager 时，"
+             "要靠系统的限速功能保证它不往外发数据，这台电脑的 Windows 没有这个功能。没有解包。其他工具不受影响；"
              "要参考这个文件，可以请用户在 Windows 10 或更新的电脑上解包，再把结果文件夹拷过来");
     }
 
     // ---- e-packager 在不在、是不是固定的那个版本
     const std::wstring packager = options.root + L"\\tools\\e-packager.exe";
     const std::string install =
-        "请让用户下载 e-packager v1.2.32 的发布包（https://github.com/aiqinxuancai/e-packager/releases/tag/v1.2.32 的 "
-        "e-packager-v1.2.32-windows-win32.zip），关闭易语言后运行 ELinker 的 scripts\\install.ps1 -Packager <zip 的路径>。"
+        "请让用户下载 e-packager v1.2.32-pre.1 的发布包（https://github.com/sxhoio/e-packager/releases/tag/v1.2.32-pre.1 的 "
+        "e-packager-v1.2.32-pre.1-windows-win32.zip），关闭易语言后运行 ELinker 的 scripts\\install.ps1 -Packager <zip 的路径>。"
         "ELinker 不联网下载";
     if (!Exists(packager)) {
         Fail("没有安装 e-packager，这个工具要靠它解包。" + install);
@@ -612,7 +612,7 @@ json Open(const std::wstring& file, const Options& options) {
     // 核对到启动完为止，不让别人改这个文件。
     const Handle locked(CreateFileW(packager.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr));
     if (!locked.value || HashFile(packager) != options.packager_sha256) {
-        Fail(ToUtf8(packager) + " 不是核对过的 v1.2.32（SHA-256 不符），没有运行它。" + install);
+        Fail(ToUtf8(packager) + " 不是核对过的 v1.2.32-pre.1（SHA-256 不符），没有运行它。" + install);
     }
 
     // ---- 复制一份再解：IDE 开着的文件也能读，路径里有 GBK 以外的字符也不受影响

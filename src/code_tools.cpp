@@ -278,7 +278,7 @@ constexpr WorkspaceTool kTools[] = {
        "start_line":{"description":"从第几行开始，默认 1","maximum":1000000,"minimum":1,"type":"integer"}}})",
      ReadPage},
     {"read_code_item", "读取声明",
-     "读取一个或多个完整声明：子程序（含参数、局部变量和代码）、程序集变量、数据类型、DLL 命令、全局变量或常量。"
+     "读取一个或多个完整声明：子程序（含参数、局部变量和代码）、程序集变量、数据类型、DLL 命令或全局变量。常量用 read_constants。"
      "只看或只改几个子程序时用它，比读整页省；要看多个就一次给全。不确定在哪一页时先用 search_code 查找。"
      "items 按请求的顺序返回，某一项读不到时它只带 error，其他照常。"
      "item_hash 是这个声明的 SHA-256，用 edit_code_item 修改时要带上。lines 是它的行数，按行修改时从它的第一行数起为 1；"
@@ -317,12 +317,13 @@ constexpr WorkspaceTool kTools[] = {
      "给子程序、类方法、程序集变量、全局变量、数据类型、DLL 命令、常量、程序集或类改名，所有用到的地方一起变，不用自己找。"
      "给了 member 时改的是它里面的参数、局部变量或成员。只改真正指向它的名称，文本、注释和别处的同名变量不动。"
      "整个改名是一步撤销；重名、不合法或会改变别处含义时拒绝，工程没有改动。"
+     "改名没有 snapshot_id：要退回就再改名改回去，或让用户在 IDE 里撤销；不要用更早的 snapshot_id 恢复单页来撤销改名。"
      "返回改了哪些页、各几处（pages、total，含声明自己）；mentions 是文本和注释里还有旧名称的行，由你决定改不改；"
      "unclear 是本来就有错、看不出指向谁的语句，没有改；notes 是改名带来的影响，例如事件不再触发，要告诉用户。"
      "只是改名时用它，同时要改内容时直接用 edit_code_item。",
      R"({"additionalProperties":false,"required":["page","name","new_name"],"type":"object","properties":{
        "dry_run":{"description":"为 true 时只检查并返回会改几处，不写入。默认 false","type":"boolean"},
-       "item_hash":{"description":"可选，read_code_item 返回的 item_hash。给了就先核对；页面里有同名的声明时必须给","type":"string"},
+       "item_hash":{"description":"可选，read_code_item 返回的 item_hash。给了就先核对；页面里有同名的声明时必须给。常量不用给，read_constants 的 item_hash 不能用在这里","type":"string"},
        "member":{"description":"要改名的参数、局部变量或数据类型成员。省略时给 name 自己改名","type":"string"},
        "name":{"description":"现在的名称。给程序集或类改名时就是页面名称","type":"string"},
        "new_name":{"description":"新名称。以汉字、字母或下划线开头，只能有汉字、字母、数字和下划线","type":"string"},

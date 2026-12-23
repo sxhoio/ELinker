@@ -1,3 +1,11 @@
+## 1.5.3
+
+- 修复设置页的残影：文字行数变化或按钮出现后，旧画面不再留在原处。
+- `compile` 的 `diagnostics` 增加警告，每条用 `severity` 标明是错误还是警告。
+- `read_code_item` 不再读常量、图片和声音，会提示改用 `read_constants` 或 `list_resources`，避免混用两种 `item_hash`。
+- 说明更清楚：改名后怎么退回、资源的 `item_hash` 怎么算、光标行号和 `read_page` 行号的区别；读窗口页时提示改用 `read_form`。
+- 可选工具 e-packager 改用 [sxhoio/e-packager](https://github.com/sxhoio/e-packager/releases/tag/v1.2.32-pre.1) 自动构建的 v1.2.32-pre.1（源码与原作者的 v1.2.32 相同，启动时不再联网）。以前装过 e-packager 的，需要重新下载并用 `install.ps1 -Packager` 装一次。
+
 ## 1.5.2
 
 - “关于”页增加项目主页链接。
@@ -12,4 +20,4 @@
 - 有密码的工程，输入密码打开后可以正常写入，自动备份带同样的密码。
 - 支持 Windows 7 SP1（尚未实测，需先安装 KB2999226）。
 
-**安装**：下载 `ELinker.fne`，按 [README](https://github.com/sxhoio/ELinker#快速安装) 安装。1.5.1 及以前的版本没有检查更新功能，需要手动装这一次。
+**安装**：下载 `ELinker.fne`，按 [README](https://github.com/sxhoio/ELinker#快速安装) 安装。1.5.2 起可以在“关于”页点“更新”；1.5.1 及以前的版本没有这个功能，需要手动装这一次。

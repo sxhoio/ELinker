@@ -54,9 +54,9 @@ http://127.0.0.1:<端口>/mcp
 | `list_pages` | 可选 `filter`（名称通配符） | 返回工程路径及各页名称、类型、`rows`（编辑器参考行数，非 `read_page` 精确行数） |
 | `search_code` | `patterns`（1～16 项），可选 `page`、`case_insensitive`（默认 false）、`regex`（默认 false，按行匹配支持中文且限时）、`context`（0～5）、`offset`、`limit`（默认 100） | 返回命中页、行号、所在子程序、内容、总数及下一页 `offset` |
 | `read_page` | `page`，可选 `start_line`、`line_count`（默认 1000） | 返回文本、起始行、总行数与 `hash` |
-| `read_code_item` | `items`（1～20 组 `page`、`name`，可选 `occurrence`） | 批量读取子程序/声明：`text`、`lines`、`page_start_line`、`item_hash`；单项缺失不影响其余项 |
+| `read_code_item` | `items`（1～20 组 `page`、`name`，可选 `occurrence`） | 批量读取子程序/声明：`text`、`lines`、`page_start_line`、`item_hash`；单项缺失不影响其余项。不读“常量”“图片”“声音”表：该项返回 `error`，提示改用 `read_constants` 或 `list_resources`（`edit_code_item` 对这几页同样拒绝） |
 | `edit_code_item` | `page`、`name`、`item_hash`，`text` 或 `lines`（多组 `start`、`end`、`text`）二选一；可选 `occurrence`、`dry_run` | 按子程序或行号修改（行号从 1 起，`end = start - 1` 为插入，`text` 为空为删除，多组不可重叠）。保留未改空行；声明名变更时自动触发改名并返回 `renamed` |
-| `rename_item` | `page`、`name`、`new_name`，可选 `member`（参数/局部变量/类型成员/DLL 参数）、`item_hash`、`dry_run` | 全工程联动改名（一步撤销，无法完整更新时整体不改）；返回 `pages`、`total`、`mentions`（文本/注释同名行）、`unclear`、`notes` |
+| `rename_item` | `page`、`name`、`new_name`，可选 `member`（参数/局部变量/类型成员/DLL 参数）、`item_hash`、`dry_run` | 全工程联动改名（一步撤销，无法完整更新时整体不改）；返回 `pages`、`total`、`mentions`（文本/注释同名行）、`unclear`、`notes`；给常量改名不用给 `item_hash`。不返回 `snapshot_id`：改名同时改多页，只恢复一页会让引用断掉，要退回就再改名改回去，或在 IDE 里撤销，不要用更早的快照恢复单页 |
 | `edit_page` | `page`、`edits`（多组 `old_text`、`new_text`，可选 `replace_all`），可选 `dry_run` | 查找替换（非 `replace_all` 时 `old_text` 须唯一，任一不满足则全不执行）；不触发改名 |
 | `write_page` | `page`、`base_hash`、`text`，可选 `dry_run` | 整页替换（仅大范围重写使用），须校验 `base_hash`；不触发改名 |
 | `restore_page` | `page`、`base_hash`，可选 `snapshot_id` | 恢复到 ELinker 写入前快照（默认最近一次） |
@@ -67,9 +67,9 @@ http://127.0.0.1:<端口>/mcp
 
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
-| `read_constants` | 可选 `filter`、`full`（默认 false） | 返回常量名、类型（数值/文本/长文本/逻辑/日期/空/`invalid`）、值、公开、备注、`item_hash`；超 100 字文本默认截断 |
+| `read_constants` | 可选 `filter`、`full`（默认 false） | 返回常量名、类型（数值/文本/长文本/逻辑/日期/空/`invalid`）、值、公开、备注、`item_hash`；超 100 字文本默认截断；`item_hash` 只用于 `write_constants` |
 | `write_constants` | `items`：`name`、`value`、`type`，可选 `new_name`、`public`、`comment`、`item_hash`、`delete` | 新增、修改、删除常量（含长文本）；改删已有项须带 `item_hash` |
-| `list_resources` | 可选 `type`（`picture`、`sound`） | 列出资源名、大小、按文件头识别的真实格式、公开、备注、`item_hash` |
+| `list_resources` | 可选 `type`（`picture`、`sound`） | 列出资源名、大小、按文件头识别的真实格式、公开、备注、`item_hash`（由名称、公开状态、备注和内容一起算出，不是文件的 SHA-256，只用于 `add_resource`、`delete_resource`） |
 | `add_resource` | `type`、`name`、`file_path`，可选 `comment`、`public`、`item_hash` | 原样写入任意文件并逐字节核对；覆盖同名须带 `item_hash` |
 | `export_resource` | `type`、`name`、`file_path` | 原样导出至文件（不覆盖已有文件） |
 | `delete_resource` | `type`、`name`、`item_hash` | 删除指定资源；标注 `destructiveHint` |
@@ -133,7 +133,7 @@ http://127.0.0.1:<端口>/mcp
 
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
-| `compile` | `output_path`，可选 `target`（`auto`/`win_exe`/`win_console_exe`/`win_dll`/`ecom`，默认 `auto`）、`static`（EXE/DLL 默认 true） | 只编译不运行；自动处理弹窗；返回成功状态、产物大小、IDE 原文输出与带上下文行的 `diagnostics` |
+| `compile` | `output_path`，可选 `target`（`auto`/`win_exe`/`win_console_exe`/`win_dll`/`ecom`，默认 `auto`）、`static`（EXE/DLL 默认 true） | 只编译不运行；自动处理弹窗；返回成功状态、产物大小、IDE 原文输出与带上下文行的 `diagnostics`（每条带 `severity`：`error` 或 `warning`，错误在前；警告没有位置、不影响 `ok`，最多 50 条，总数在 `warning_count`） |
 | `open_external_code` | `file_path`（外部 `.e`/`.ec` 完整路径） | 可选调用固定版本 e-packager 只读解包至 `%LOCALAPPDATA%\ELinker\external\`，返回目录、文件清单、统计与未解出项 |
 
 - **`compile` 规则**：仅当产物确为本次新生成才算成功（失败不破坏旧文件）；未调用子程序同样检查；指定 `target` 不改动工程设置、修改标志或撤销栈。易模块默认 `ecom`（需程序名称，不可静态编译，可指定 `win_console_exe` 试编译）；无 `_启动子程序` 的窗口工程仅限 `win_exe`；`win_dll` 至少需一个公开子程序。

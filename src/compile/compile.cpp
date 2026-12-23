@@ -1,5 +1,6 @@
 #include "compile/compile.h"
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <mutex>
@@ -53,9 +54,15 @@ bool ReportsSuccess(const std::string& output, const std::string& path) {
     return output.find('"' + path + '"' + ToGbk(L"成功")) != std::string::npos;
 }
 
+// 第一条错误，只有警告时为空。
+const Diagnostic* FirstError(const Result& result) {
+    const auto found = std::ranges::find(result.diagnostics, false, &Diagnostic::warning);
+    return found == result.diagnostics.end() ? nullptr : &*found;
+}
+
 std::string FailureReason(const Result& result) {
-    if (!result.diagnostics.empty()) {
-        return "编译失败：" + result.diagnostics.front().message;
+    if (const Diagnostic* error = FirstError(result)) {
+        return "编译失败：" + error->message;
     }
     if (!result.prompts.empty()) {
         return "编译没有完成。IDE 提示：“" + result.prompts.back().text + "”";
@@ -106,7 +113,7 @@ void Compile(const Request& request, const Host& host, Result& result) {
         throw Error(outcome.crash);
     }
     // 易模块写好之后，IDE 还可能按用户的设置自动签名，签名失败时“写出…成功”已经输出过了。
-    const bool sign_failed = result.target == Target::kEcom && !result.diagnostics.empty();
+    const bool sign_failed = result.target == Target::kEcom && FirstError(result) != nullptr;
     if (sign_failed || !ReportsSuccess(outcome.output, file->temporary_path())) {
         throw Error(FailureReason(result));
     }

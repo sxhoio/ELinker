@@ -10,11 +10,12 @@
 // e-packager 是可选的独立程序，放在 <root>\tools\，结果放在 <root>\external\。
 //
 // 它会加载用户装的支持库，所以一律在看不见的独立桌面上启动，放进 Job 对象：
-// 结束时连子进程一起杀掉，并且不让它们往外发数据（它每次启动都会去查更新，没有选项能关）。
+// 结束时连子进程一起杀掉，并且不让它们往外发数据。固定用的预发布版本启动时不查更新（正式版本号的会查，
+// 也没有选项能关），这道限制是第二道保险。
 namespace external_code {
 
-// 固定版本 v1.2.32 的 e-packager.exe。
-inline constexpr char kPackagerSha256[] = "7416fd0aee1c366f11b83b742ca3dac148da4b50c4e596ad6ec824779044e287";
+// 固定版本 v1.2.32-pre.1 的 e-packager.exe。
+inline constexpr char kPackagerSha256[] = "921e713d2ab40be8652d449e8016194954b71e890c6133d66e461d60c681efde";
 
 struct Options {
     std::wstring root;     // %LOCALAPPDATA%\ELinker，测试时换成别处

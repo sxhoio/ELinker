@@ -122,7 +122,7 @@ json DeleteResource(Workspace& workspace, const json& arguments) {
 
 constexpr WorkspaceTool kTools[] = {
     {"read_constants", "读取常量",
-     "列出工程里的常量：名称、类型、值、备注和 item_hash；public 只在公开时出现。"
+     "列出工程里的常量：名称、类型、值、备注和 item_hash；public 只在公开时出现。item_hash 只用于 write_constants。"
      "超过 100 个字的文本默认只给开头 100 字，length 是全文字数；要全文时用 full，最好同时用 filter 限定。"
      "type 为 invalid 表示填的内容 IDE 不认识。代码里用“#名称”引用。",
      R"({"additionalProperties":false,"type":"object","properties":{
@@ -151,7 +151,8 @@ constexpr WorkspaceTool kTools[] = {
      WriteConstants, kChanges | kNeedsNoDialog | kRecordConflict},
     {"list_resources", "列出图片和声音",
      "列出工程里的图片和声音：名称、大小（字节）、按文件头识别的真实格式、备注和 item_hash。"
-     "里面可以放任意文件。format 为 image_list 的是图片组，只能列出和导出。",
+     "里面可以放任意文件。format 为 image_list 的是图片组，只能列出和导出。"
+     "item_hash 由名称、公开状态、备注和内容一起算出，不是文件的 SHA-256，只能交给 add_resource 和 delete_resource。",
      R"({"additionalProperties":false,"type":"object","properties":{
        "type":{"description":"只列图片或声音。默认都列","enum":["picture","sound"],"type":"string"}}})",
      ListResources, kRecordConflict},

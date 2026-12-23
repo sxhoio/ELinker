@@ -1,6 +1,7 @@
 #include "compile/diagnostics.h"
 
 #include <algorithm>
+#include <iterator>
 
 namespace compile {
 namespace {
@@ -32,19 +33,31 @@ bool IsOtherError(std::string_view line) {
            line.starts_with("错误: ");
 }
 
+// IDE 的警告写作“!!! 警告： …”，复制易模块失败这类写作“警告: …”。
+bool IsWarning(std::string_view line) {
+    return line.starts_with("!!! 警告") || line.starts_with("警告:") || line.starts_with("警告：");
+}
+
 }  // namespace
 
 std::vector<Diagnostic> ParseDiagnostics(std::string_view output, const std::optional<Host::Line>& jump) {
     std::vector<Diagnostic> diagnostics;
+    std::vector<Diagnostic> warnings;  // 排在全部错误后面
     for (const std::string_view line : Lines(output)) {
-        if (IsIdeError(line) || IsOtherError(line)) {
+        if (IsWarning(line)) {
+            warnings.push_back({.message = std::string(line), .warning = true});
+        } else if (IsIdeError(line) || IsOtherError(line)) {
             diagnostics.push_back({.message = std::string(line)});
         }
     }
+    const auto with_warnings = [&] {
+        std::ranges::move(warnings, std::back_inserter(diagnostics));
+        return std::move(diagnostics);
+    };
     // 只跳了一次，所以只有恰好一条 IDE 错误时才能确定位置是它的。
     const auto is_ide_error = [](const Diagnostic& each) { return IsIdeError(each.message); };
     if (!jump || std::ranges::count_if(diagnostics, is_ide_error) != 1) {
-        return diagnostics;
+        return with_warnings();
     }
     Diagnostic& error = *std::ranges::find_if(diagnostics, is_ide_error);
     error.page = jump->page;
@@ -58,7 +71,7 @@ std::vector<Diagnostic> ParseDiagnostics(std::string_view output, const std::opt
             error.context.emplace_back(lines[static_cast<std::size_t>(i) - 1]);
         }
     }
-    return diagnostics;
+    return with_warnings();
 }
 
 }  // namespace compile

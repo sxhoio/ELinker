@@ -28,6 +28,9 @@ constexpr struct {
     {compile::Target::kEcom, "ecom"},
 };
 
+// 警告可能很多，diagnostics 里最多放这么多条，总数另给；原文都在 output 里。
+constexpr int kMaxWarnings = 50;
+
 // ---------------------------------------------------------------- 编辑器行号 → read_page 行号
 
 std::string FormatRows(entries::PageView& page, int first, int last) {
@@ -99,7 +102,11 @@ compile::Request MakeRequest(const json& arguments) {
 json ToJson(const compile::Result& result) {
     const bool started = result.target != compile::Target::kAuto;
     json diagnostics = json::array();
+    int warnings = 0;
     for (const compile::Diagnostic& each : result.diagnostics) {
+        if (each.warning && ++warnings > kMaxWarnings) {
+            continue;
+        }
         json line, first_line, text;
         if (each.line) {
             line = *each.line;
@@ -110,7 +117,8 @@ json ToJson(const compile::Result& result) {
             }
             text = std::move(joined);
         }
-        diagnostics.push_back(JsonObject({{"message", each.message},
+        diagnostics.push_back(JsonObject({{"severity", each.warning ? "warning" : "error"},
+                                          {"message", each.message},
                                           {"page", OrNull(each.page)},
                                           {"line", std::move(line)},
                                           {"first_line", std::move(first_line)},
@@ -140,7 +148,8 @@ json ToJson(const compile::Result& result) {
                        {"size", std::move(size)},
                        {"output", result.output},
                        {"prompts", std::move(prompts)},
-                       {"diagnostics", std::move(diagnostics)}});
+                       {"diagnostics", std::move(diagnostics)},
+                       {"warning_count", warnings}});
 }
 
 }  // namespace
@@ -165,7 +174,8 @@ Tool MakeCompileTool(MainThread& main_thread) {
         "compile", "编译工程",
         "编译 IDE 里当前的工程，包括还没保存的修改；只编译，不运行，也不保存工程。做完才返回，大工程可能要几分钟，"
         "期间 IDE 没有响应，其他工具会返回“正在编译”。只有确实生成了新文件，ok 才为 true；失败时 output_path 原有的文件不受影响。"
-        "diagnostics 是错误信息和出错的页面、行号（和 read_page 一致，不能确定时为 null）；output 是 IDE 输出的原文；"
+        "diagnostics 是错误和警告（severity 为 error 或 warning，错误在前），以及页面、行号（和 read_page 一致，不能确定时为 null，警告都是 null）；"
+        "警告不影响 ok，最多列 50 条，总数是 warning_count。output 是 IDE 输出的原文；"
         "prompts 是编译期间 IDE 弹出的提示和 ELinker 代为做出的选择。"
         "没有被调用的子程序也会参与编译检查，不需要为了检查而添加调用。"
         "代码有错时，IDE 会像用户自己编译一样打开出错的页面，光标停在出错的位置。"

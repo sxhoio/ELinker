@@ -231,6 +231,20 @@ int SettingsPage::TextWidth(const wchar_t* text) const {
     return size.cx;
 }
 
+// 位置和大小没变就不动。移动时不搬旧像素：搬过去的可能是盖在上面的别的控件。
+void SettingsPage::Move(HWND control, int x, int y, int width, int height) const {
+    RECT rect;
+    GetWindowRect(control, &rect);
+    MapWindowPoints(nullptr, window_, reinterpret_cast<POINT*>(&rect), 2);
+    // 下拉框给的高度包括展开的列表，查到的只是收起时的高度，不比较。
+    if (rect.left == x && rect.top == y && rect.right - rect.left == width &&
+        (control == tool_ || rect.bottom - rect.top == height)) {
+        return;
+    }
+    SetWindowPos(control, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    moved_ = true;
+}
+
 // 按宽度换行并放好一段文字，返回它的高度。
 int SettingsPage::PlaceText(HWND control, int x, int y, int width) const {
     const std::wstring text = ide::WindowTitle(control);
@@ -246,7 +260,7 @@ int SettingsPage::PlaceText(HWND control, int x, int y, int width) const {
         }
     }
     const int height = std::max<int>(rect.bottom, line_height_);
-    MoveWindow(control, x, y, width, height, TRUE);
+    Move(control, x, y, width, height);
     return height;
 }
 
@@ -267,7 +281,7 @@ int SettingsPage::PlaceCheckBox(HWND control, int y) const {
     const int text_width = width_ - 2 * margin - GetSystemMetrics(SM_CXMENUCHECK) - Scale(2);
     const int lines = TextWidth(ide::WindowTitle(control).c_str()) > text_width ? 2 : 1;
     const int height = lines * line_height_ + Scale(kRowHeight) - line_height_;
-    MoveWindow(control, margin, y, width_ - 2 * margin, height, TRUE);
+    Move(control, margin, y, width_ - 2 * margin, height);
     return y + height;
 }
 
@@ -278,7 +292,7 @@ void SettingsPage::Layout() {
     height_ = rect.bottom;
     const int margin = Scale(kMargin);
     const int menu_height = Scale(kRowHeight) * kSectionCount + 2 * GetSystemMetrics(SM_CYEDGE);
-    MoveWindow(menu_, margin, margin, width_ - 2 * margin, menu_height, TRUE);
+    Move(menu_, margin, margin, width_ - 2 * margin, menu_height);
     const int y = margin + menu_height + Scale(10);
     switch (section_) {
         case kStatus: LayoutStatus(y); break;
@@ -286,12 +300,19 @@ void SettingsPage::Layout() {
         case kAbout: LayoutAbout(y); break;
         default: break;
     }
+    // 控件之间会互相经过对方的旧位置，有移动就整页重画一次，不留残影。
+    if (std::exchange(moved_, false)) {
+        RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
 }
 
 void SettingsPage::LayoutStatus(int y) {
     y = PlaceRow(service_label_, service_text_, y, label_width_);
     y = PlaceRow(address_label_, address_text_, y, label_width_);
-    if (GetWindowTextLengthW(port_note_) > 0) {
+    // 没有内容时藏起来，否则它会压住移上来的下一行。
+    const bool noted = GetWindowTextLengthW(port_note_) > 0;
+    ShowWindow(port_note_, noted ? SW_SHOWNA : SW_HIDE);
+    if (noted) {
         y = PlaceRow(nullptr, port_note_, y, label_width_);
     }
     y = PlaceRow(version_label_, version_text_, y, label_width_);
@@ -300,7 +321,7 @@ void SettingsPage::LayoutStatus(int y) {
 
     const int margin = Scale(kMargin);
     y += margin;
-    MoveWindow(line_, margin, y, width_ - 2 * margin, 2, TRUE);
+    Move(line_, margin, y, width_ - 2 * margin, 2);
     PlaceCheckBox(allow_, y + 2 + margin);
 }
 
@@ -308,7 +329,7 @@ void SettingsPage::LayoutAccess(int y) {
     const int margin = Scale(kMargin);
     const int full_width = width_ - 2 * margin;
     const int x = margin + label_width_;
-    MoveWindow(tool_, x, y, width_ - x - margin, Scale(120), TRUE);  // 高度包括展开的列表
+    Move(tool_, x, y, width_ - x - margin, Scale(120));  // 高度包括展开的列表
     RECT box;
     GetWindowRect(tool_, &box);
     const int box_height = box.bottom - box.top;
@@ -317,10 +338,10 @@ void SettingsPage::LayoutAccess(int y) {
     y += PlaceText(hint_, margin, y, full_width) + Scale(3);
 
     const int button_height = Scale(kButtonHeight);
-    MoveWindow(command_, margin, y, full_width, 9 * line_height_ + Scale(kMargin), TRUE);
+    Move(command_, margin, y, full_width, 9 * line_height_ + Scale(kMargin));
     y += 9 * line_height_ + 2 * margin;
     const int button_width = std::max(Scale(75), TextWidth(L"复制") + Scale(24));
-    MoveWindow(copy_, margin, y, button_width, button_height, TRUE);
+    Move(copy_, margin, y, button_width, button_height);
     PlaceText(copied_, margin + button_width + margin, y + (button_height - line_height_) / 2, TextWidth(L"已复制"));
 }
 
@@ -331,8 +352,7 @@ void SettingsPage::LayoutAbout(int y) {
     const int label_width = TextWidth(L"主页") + Scale(12);
     const auto place_button = [&](HWND button) {
         const int text_width = TextWidth(ide::WindowTitle(button).c_str());
-        MoveWindow(button, margin, y, std::min(std::max(Scale(75), text_width + Scale(24)), full_width), button_height,
-                   TRUE);
+        Move(button, margin, y, std::min(std::max(Scale(75), text_width + Scale(24)), full_width), button_height);
         y += button_height;
     };
     y = PlaceRow(nullptr, version_, y, 0);
@@ -347,7 +367,7 @@ void SettingsPage::LayoutAbout(int y) {
     y += PlaceText(components_label_, margin, y, full_width) + Scale(3);
     // 工作夹很矮时缩短列表，让下面的按钮露出来。列表自己会出滚动条。
     const int list_height = std::clamp(height_ - y - button_height - 2 * margin, Scale(40), Scale(88));
-    MoveWindow(components_, margin, y, full_width, list_height, TRUE);
+    Move(components_, margin, y, full_width, list_height);
     RECT list;
     GetClientRect(components_, &list);
     const int license_width = Scale(62);

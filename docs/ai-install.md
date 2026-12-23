@@ -52,7 +52,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -IdeDir "<IdeDir>" 
 ```
 
 - **升级**：1.5.2 起用户可以在易语言左侧“ELinker”页签的“关于”里直接更新，重启易语言生效；旧版本或更新失败时，下载新的 `ELinker.fne` 后执行上面同一条命令。
-- **可选（查看外部 `.e`/`.ec`）**：如用户需要 `open_external_code`，请用户手动下载 [e-packager v1.2.32](https://github.com/aiqinxuancai/e-packager/releases/tag/v1.2.32) 的 `e-packager-v1.2.32-windows-win32.zip`，在上面命令后追加 `-Packager "<zip路径>"`。
+- **可选（查看外部 `.e`/`.ec`）**：如用户需要 `open_external_code`，请用户手动下载 [e-packager v1.2.32-pre.1](https://github.com/sxhoio/e-packager/releases/tag/v1.2.32-pre.1) 的 `e-packager-v1.2.32-pre.1-windows-win32.zip`，在上面命令后追加 `-Packager "<zip路径>"`。
 
 ### 4. 配置 MCP 客户端
 

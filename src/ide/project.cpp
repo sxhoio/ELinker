@@ -238,7 +238,7 @@ std::vector<Page> ListPages() {
 std::string ReadPage(PageId id) {
     CheckAccess();
     if (id.type == PageType::kForm) {
-        throw Error(Reason::kNoText, "窗口设计页没有代码文本");
+        throw Error(Reason::kNoText, "窗口设计页没有代码文本，请改用 read_form");
     }
     std::string text;
     bool found = false;
@@ -252,7 +252,7 @@ std::string ReadPage(PageId id) {
 int CountRows(PageId id) {
     CheckAccess();
     if (id.type == PageType::kForm) {
-        throw Error(Reason::kNoText, "窗口设计页没有代码文本");
+        throw Error(Reason::kNoText, "窗口设计页没有代码文本，请改用 read_form");
     }
     int rows = 0;
     bool found = false;

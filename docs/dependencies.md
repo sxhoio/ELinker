@@ -16,13 +16,14 @@
 
 | 组件 | 固定版本 | 用途 | 许可证 | 许可证文件 |
 | --- | --- | --- | --- | --- |
-| [e-packager](https://github.com/aiqinxuancai/e-packager) | `v1.2.32` | `open_external_code` 解包外部 `.e`/`.ec` | MIT（含 BlackMoonNG MIT 例外） | `third_party/e-packager/LICENSE`、`LICENSE.BlackMoonNG.txt` |
+| [e-packager](https://github.com/aiqinxuancai/e-packager) | `v1.2.32-pre.1` | `open_external_code` 解包外部 `.e`/`.ec` | MIT（含 BlackMoonNG MIT 例外） | `third_party/e-packager/LICENSE`、`LICENSE.BlackMoonNG.txt` |
 
+- 原项目是 [aiqinxuancai/e-packager](https://github.com/aiqinxuancai/e-packager)，感谢作者。ELinker 使用 [sxhoio/e-packager](https://github.com/sxhoio/e-packager/releases/tag/v1.2.32-pre.1) 的构建：由 GitHub Actions 用原项目 `v1.2.32` 的同一份源码（提交 `0e79efda`，未修改）自动编译，因此文件哈希和原项目发布的包不同。
 - 仓库仅保留许可证文件，不包含二进制。使用 `scripts\install.ps1 -Packager <zip>` 安装时会自动核对以下 SHA-256，并将程序与两份许可证复制至 `%LOCALAPPDATA%\ELinker\tools\`：
-  - `e-packager-v1.2.32-windows-win32.zip`：`6fcc12d4165065843a5f7f50c62051a952b52676db3d492f9732c612778cd1a8`
-  - `e-packager.exe`：`7416fd0aee1c366f11b83b742ca3dac148da4b50c4e596ad6ec824779044e287`
+  - `e-packager-v1.2.32-pre.1-windows-win32.zip`：`a70bfaf9a1c97bcfd57a5f8159a1edb20cb40ffe931cae2e2f6178bdc8035992`
+  - `e-packager.exe`：`921e713d2ab40be8652d449e8016194954b71e890c6133d66e461d60c681efde`
 - 启动前由 `src/external_code.h`（`kPackagerSha256`）再次校验哈希。
-- **网络限制**：e-packager 发布版启动时会自检更新且无关闭参数；ELinker 将其放入 Job 对象限制出站速率为 1 B/s 并在读取结果后立即终止进程，但仍可能产生一次 `api.github.com` 域名查询。
+- **网络限制**：版本号含 `pre` 的 e-packager 启动时不检查更新（正式版本号的会检查，且无关闭参数）；ELinker 仍将其放入 Job 对象限制出站速率为 1 B/s，并在读取结果后立即终止进程，作为第二道保险。
 
 ## 系统组件与构建依赖
 

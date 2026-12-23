@@ -1,6 +1,6 @@
 ﻿<#
 把 ELinker.fne 装进易语言并勾选启用；-Uninstall 移除；-DryRun 只显示会做什么。
--Packager <e-packager v1.2.32 发布包 zip> 另外装上可选的 e-packager（open_external_code 要用），-Uninstall 时一起删掉。
+-Packager <e-packager v1.2.32-pre.1 发布包 zip> 另外装上可选的 e-packager（open_external_code 要用），-Uninstall 时一起删掉。
 发布包里没有许可证文件：LICENSE 和 LICENSE.BlackMoonNG.txt 要放在 zip 旁边，或仓库的 third_party\e-packager 里。
 启用列表是 HKCU\Software\FlySky\E\EInf40\SaveStr40 里 7 组字符串中的第 5 组。
 #>
@@ -33,8 +33,8 @@ $TestLock = $env:ELINKER_TEST_LOCK
 $ProjectDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $Windows = if ($WindowsVersion) { [Version]$WindowsVersion } else { [Environment]::OSVersion.Version }
 $Latin1 = [Text.Encoding]::GetEncoding(28591)       # 名称按原始字节处理，这里只用来比较 ASCII
-$PackagerZipHash = '6FCC12D4165065843A5F7F50C62051A952B52676DB3D492F9732C612778CD1A8'
-$PackagerExeHash = '7416FD0AEE1C366F11B83B742CA3DAC148DA4B50C4E596AD6EC824779044E287'
+$PackagerZipHash = 'A70BFAF9A1C97BCFD57A5F8159A1EDB20CB40FFE931CAE2E2F6178BDC8035992'
+$PackagerExeHash = '921E713D2AB40BE8652D449E8016194954B71E890C6133D66E461D60C681EFDE'
 $PackagerLicenses = @('LICENSE', 'LICENSE.BlackMoonNG.txt')   # 装过去时名字前面加 e-packager-
 # tools 目录里我们放的文件。日志是 e-packager 在 IDE 目录写不了时落在自己旁边的
 $PackagerFiles = @('e-packager.exe', 'e-packager.log') + @($PackagerLicenses | ForEach-Object { "e-packager-$_" })
@@ -217,7 +217,7 @@ function Restore-Before([string]$Folder, [string]$Target, [bool]$HadFile, $OldVa
 # 核对发布包和许可证，返回要装的许可证文件。什么都不改
 function Test-Packager([string]$Zip) {
     if (-not (Test-Path -LiteralPath $Zip -PathType Leaf)) { throw "找不到 e-packager 发布包：$Zip" }
-    if ((Get-Sha256 $Zip) -ne $PackagerZipHash) { throw "$Zip 不是核对过的 e-packager v1.2.32 发布包（SHA-256 不符），没有改动任何东西。" }
+    if ((Get-Sha256 $Zip) -ne $PackagerZipHash) { throw "$Zip 不是核对过的 e-packager v1.2.32-pre.1 发布包（SHA-256 不符），没有改动任何东西。" }
     $folders = @((Split-Path -Parent $Zip), (Join-Path $ProjectDir 'third_party\e-packager'))
     foreach ($name in $PackagerLicenses) {
         $found = @($folders | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })

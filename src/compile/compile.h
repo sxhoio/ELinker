@@ -52,6 +52,7 @@ struct Prompt {
 
 struct Diagnostic {
     std::string message;               // IDE 输出的原文，一行
+    bool warning = false;              // 警告，不影响编译是否成功
     std::string page;                  // 出错的页面，不能确定时为空
     std::optional<int> line;           // 从 1 开始，和 read_page 的行一致；不能确定时为空
     int first_line = 0;                // context 第一行的行号
