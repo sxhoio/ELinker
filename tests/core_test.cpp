@@ -129,7 +129,8 @@ std::thread CallFromWorker(MainThread& main_thread, std::atomic<int>& executed, 
 
 // IDE 短暂忙：任务什么都没做就抛出 brief，由等待的线程过一会儿再试。
 void TestBriefBusy(HWND window) {
-    constexpr auto kWait = 200ms;  // 产品里是 RequestScope::kBriefWait，测试缩短
+    constexpr auto kWait = 2000ms;   // 和产品一样长，下面的时间判断才有足够的余量
+    constexpr auto kSlack = 1500ms;  // 慢机器可以多花这么久；小于 kWait，等了两倍时间仍能查出来
     MainThread main_thread(window, 5s, kWait);
     struct Tried {
         std::string text;
@@ -186,14 +187,14 @@ void TestBriefBusy(HWND window) {
         const Tried soon = run(1, true, in_request, 1, nothing);  // 一会儿就好：只做一次
         CHECK(soon.text == "done " && soon.attempts == 2 && soon.written == 1 && soon.elapsed < kWait);
         const Tried never = run(1 << 30, true, in_request, 1, nothing);  // 一直忙：等满后返回原来的提示
-        CHECK(never.text == "忙 " && never.written == 0 && never.elapsed > kWait - 50ms && never.elapsed < kWait + 500ms);
+        CHECK(never.text == "忙 " && never.written == 0 && never.elapsed > kWait - 50ms && never.elapsed < kWait + kSlack);
     }
     const Tried other = run(1, false, true, 1, nothing);  // 开着菜单之类，不等
     CHECK(other.text == "忙 " && other.attempts == 1 && other.written == 0);
 
     // 一次请求里的几次共用这段时间。
     const Tried shared = run(1 << 30, true, true, 3, nothing);
-    CHECK(shared.text == "忙 忙 忙 " && shared.elapsed < kWait * 2);
+    CHECK(shared.text == "忙 忙 忙 " && shared.elapsed < kWait + kSlack);
 
     // 等待期间请求方断开、服务停止，都立即放弃，没有执行过。
     const Tried gone = run(1 << 30, true, true, 1, [&] { until_tried(); connected = false; });
@@ -208,7 +209,7 @@ void TestBriefBusy(HWND window) {
         EnableWindow(window, FALSE);
     });
     EnableWindow(window, TRUE);
-    CHECK(modal.text == "忙 " && modal.written == 0 && modal.elapsed < kWait + 500ms);
+    CHECK(modal.text == "忙 " && modal.written == 0 && modal.elapsed < kWait + kSlack);
     Pump([] { return false; }, 100ms);
     CHECK(modal.written == 0 && attempts == 2);
 

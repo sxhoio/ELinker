@@ -21,14 +21,19 @@ struct HttpReply {
     DWORD error = 0;  // 系统错误码，0 表示收到了完整的响应
     int status = 0;
     std::string body;
+    std::wstring location;      // 不跟随跳转时，Location 头的内容
+    size_t content_length = 0;  // Content-Length 头，没有时为 0
 };
 
 // 访问网络的部分，测试时换成假的。
 class UpdateNetwork {
 public:
     virtual ~UpdateNetwork() = default;
-    // 下载一个地址，内容超过 limit 字节就放弃。每收到一段就用已收到的字节数调用 progress。
-    virtual HttpReply Get(const std::wstring& url, size_t limit, FunctionRef<void(size_t)> progress) = 0;
+    // 已收到的字节数，和 content_length。
+    using Progress = FunctionRef<void(size_t received, size_t total)>;
+    // 下载一个地址，内容超过 limit 字节就放弃。每收到一段就调用 progress。
+    // follow_redirects 为 false 时，遇到跳转直接返回那个回应。
+    virtual HttpReply Get(const std::wstring& url, size_t limit, Progress progress, bool follow_redirects) = 0;
     // 在任何线程调用：正在进行的和以后的 Get 都立即返回 ERROR_CANCELLED。
     virtual void Cancel() = 0;
 };
@@ -38,7 +43,8 @@ std::unique_ptr<UpdateNetwork> MakeUpdateNetwork(bool https_only);
 
 // 正式使用时全部用默认值，只有测试才传别的。
 struct UpdateOptions {
-    std::wstring api_url = L"https://api.github.com/repos/sxhoio/ELinker/releases/latest";
+    // 它跳转到最新版的页面，从跳转地址取版本号。不用 api.github.com：匿名访问时它按 IP 限次数。
+    std::wstring latest_url = L"https://github.com/sxhoio/ELinker/releases/latest";
     std::wstring download_prefix = L"https://github.com/sxhoio/ELinker/releases/download/";  // 只从这下面下载
     std::string version = kVersion;
     std::wstring plugin_path;                // 空表示自己的文件

@@ -12,14 +12,13 @@
 #include <optional>
 #include <type_traits>
 
-#include "arguments.h"
 #include "hash.h"
 #include "module.h"
 #include "text.h"
 
 namespace {
 
-constexpr size_t kMaxReply = 1024 * 1024;       // GitHub 的发布信息通常几 KB
+constexpr size_t kMaxReply = 1024 * 1024;       // SHA256SUMS.txt 和跳转回应都很小
 constexpr size_t kMaxPlugin = 4 * 1024 * 1024;  // 插件本身约 1 MB
 constexpr long long kCheckInterval = 24 * 60 * 60;
 constexpr char kPluginName[] = "ELinker.fne";
@@ -131,13 +130,13 @@ public:
     explicit WinHttpNetwork(bool https_only) : https_only_(https_only) {}
     ~WinHttpNetwork() override { CloseHandle(cancel_); }
 
-    HttpReply Get(const std::wstring& url, size_t limit, FunctionRef<void(size_t)> progress) override;
+    HttpReply Get(const std::wstring& url, size_t limit, Progress progress, bool follow_redirects) override;
     void Cancel() override { SetEvent(cancel_); }
 
 private:
     HINTERNET OpenSession() const;
     // 做一次请求，结果写进 reply，返回错误码。
-    DWORD Transfer(HINTERNET request, Exchange& exchange, size_t limit, FunctionRef<void(size_t)> progress,
+    DWORD Transfer(HINTERNET request, Exchange& exchange, size_t limit, Progress progress, bool follow_redirects,
                    HttpReply& reply) const;
     DWORD Wait(BOOL started, const Exchange& exchange) const;
 
@@ -184,11 +183,12 @@ DWORD WinHttpNetwork::Wait(BOOL started, const Exchange& exchange) const {
     return WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 ? ERROR_CANCELLED : exchange.error;
 }
 
-DWORD WinHttpNetwork::Transfer(HINTERNET request, Exchange& exchange, size_t limit, FunctionRef<void(size_t)> progress,
-                               HttpReply& reply) const {
+DWORD WinHttpNetwork::Transfer(HINTERNET request, Exchange& exchange, size_t limit, Progress progress,
+                               bool follow_redirects, HttpReply& reply) const {
     // 不带也不存任何身份信息，也不自动登录代理。
     DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
-    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    DWORD redirect = follow_redirects ? WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+                                      : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     if (!Api().WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) ||
         !Api().WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect))) {
         return GetLastError();
@@ -208,6 +208,18 @@ DWORD WinHttpNetwork::Transfer(HINTERNET request, Exchange& exchange, size_t lim
         return GetLastError();
     }
     reply.status = static_cast<int>(status);
+    DWORD content_length = 0;
+    size = sizeof(content_length);
+    if (Api().WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                                  WINHTTP_HEADER_NAME_BY_INDEX, &content_length, &size, WINHTTP_NO_HEADER_INDEX)) {
+        reply.content_length = content_length;
+    }
+    wchar_t location[2048];
+    size = sizeof(location);
+    if (!follow_redirects && Api().WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                                                       location, &size, WINHTTP_NO_HEADER_INDEX)) {
+        reply.location.assign(location, size / sizeof(wchar_t));
+    }
 
     for (;;) {
         if (const DWORD error = Wait(
@@ -226,11 +238,11 @@ DWORD WinHttpNetwork::Transfer(HINTERNET request, Exchange& exchange, size_t lim
         } catch (const std::bad_alloc&) {
             return ERROR_NOT_ENOUGH_MEMORY;
         }
-        progress(reply.body.size());
+        progress(reply.body.size(), reply.content_length);
     }
 }
 
-HttpReply WinHttpNetwork::Get(const std::wstring& url, size_t limit, FunctionRef<void(size_t)> progress) {
+HttpReply WinHttpNetwork::Get(const std::wstring& url, size_t limit, Progress progress, bool follow_redirects) {
     HttpReply reply;
     if (!Api().ready) {
         reply.error = ERROR_MOD_NOT_FOUND;
@@ -259,7 +271,7 @@ HttpReply WinHttpNetwork::Get(const std::wstring& url, size_t limit, FunctionRef
         Api().WinHttpSetStatusCallback(request, OnStatus,
                                        WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
                                        0) != WINHTTP_INVALID_STATUS_CALLBACK) {
-        reply.error = Transfer(request, exchange, limit, progress, reply);
+        reply.error = Transfer(request, exchange, limit, progress, follow_redirects, reply);
         // 没做完的请求也会就此停下。
         Api().WinHttpCloseHandle(request);
         WaitForSingleObject(exchange.closed, INFINITE);
@@ -283,10 +295,7 @@ struct UpdateError {
 
 struct Release {
     std::string version;
-    std::wstring url;
-    std::wstring hash_list_url;  // SHA256SUMS.txt，没有时为空
-    size_t size = 0;
-    std::string sha256;  // 64 个小写的十六进制数字，发布信息里没写时为空
+    std::wstring files;  // 这个版本的文件的下载地址，以 / 结尾
 };
 
 std::wstring ExplainNetworkError(DWORD error) {
@@ -305,7 +314,7 @@ std::wstring ExplainNetworkError(DWORD error) {
 std::wstring ExplainStatus(int status) {
     switch (status) {
         case 403:
-        case 429: return L"GitHub 限制了查询次数，请一小时后再试";
+        case 429: return L"GitHub 暂时限制了访问，请稍后再试";
         case 404: return L"GitHub 上还没有发布的版本";
         case 407: return L"代理服务器要求登录";
         default: return L"GitHub 返回错误 " + std::to_wstring(status);
@@ -340,49 +349,6 @@ std::string NormalizeHash(std::string_view text) {
     }
     const bool valid = hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == std::string::npos;
     return valid ? hash : std::string();
-}
-
-std::string TextMember(const nlohmann::json& object, const char* name) {
-    if (!object.is_object()) {
-        return {};
-    }
-    const auto found = object.find(name);
-    return found != object.end() && found->is_string() ? found->get<std::string>() : std::string();
-}
-
-Release ParseRelease(const std::string& body, const std::wstring& download_prefix) {
-    const auto json = ParseJson(body);
-    Release release;
-    release.version = TextMember(json, "tag_name");
-    if (release.version.starts_with('v') || release.version.starts_with('V')) {
-        release.version.erase(0, 1);
-    }
-    const auto assets = json.is_object() ? json.find("assets") : json.end();
-    if (!ParseVersion(release.version) || assets == json.end() || !assets->is_array()) {
-        throw UpdateError{L"看不懂 GitHub 返回的内容"};
-    }
-    for (const auto& asset : *assets) {
-        const std::string name = TextMember(asset, "name");
-        const std::wstring url = FromUtf8(TextMember(asset, "browser_download_url"));
-        if (!url.starts_with(download_prefix)) {
-            continue;
-        }
-        if (name == kHashListName) {
-            release.hash_list_url = url;
-        } else if (name == kPluginName) {
-            release.url = url;
-            if (const auto size = asset.find("size"); size != asset.end() && size->is_number_unsigned()) {
-                release.size = size->get<size_t>();
-            }
-            if (const std::string digest = TextMember(asset, "digest"); digest.starts_with("sha256:")) {
-                release.sha256 = NormalizeHash(std::string_view(digest).substr(7));
-            }
-        }
-    }
-    if (release.url.empty()) {
-        throw UpdateError{L"最新版里没有 ELinker.fne，请稍后再试"};
-    }
-    return release;
 }
 
 // 在 SHA256SUMS.txt 里找插件那一行，格式是“哈希  文件名”。
@@ -500,8 +466,11 @@ struct Updater::Core {
     void DoInstall();
     void Replace(const std::string& bytes, const std::string& sha256);
 
-    std::string Download(const std::wstring& url, size_t limit, FunctionRef<void(size_t)> progress) const;
+    // missing 是地址不存在时给用户看的原因。
+    std::string Download(const std::wstring& url, size_t limit, const wchar_t* missing,
+                         UpdateNetwork::Progress progress) const;
     Release FetchLatest() const;
+    std::string FetchHash(const Release& release) const;
     UpdateStatus Known(const Config& config) const;
     void SetStatus(UpdateStatus next);
     void SetInstalled(const std::string& version);
@@ -558,19 +527,63 @@ UpdateStatus Updater::Core::Known(const Config& config) const {
     return known;
 }
 
-std::string Updater::Core::Download(const std::wstring& url, size_t limit, FunctionRef<void(size_t)> progress) const {
-    HttpReply reply = options.network->Get(url, limit, progress);
+std::string Updater::Core::Download(const std::wstring& url, size_t limit, const wchar_t* missing,
+                                    UpdateNetwork::Progress progress) const {
+    HttpReply reply = options.network->Get(url, limit, progress, true);
     if (reply.error) {
         throw UpdateError{ExplainNetworkError(reply.error)};
     }
     if (reply.status != 200) {
-        throw UpdateError{ExplainStatus(reply.status)};
+        throw UpdateError{reply.status == 404 ? std::wstring(missing) : ExplainStatus(reply.status)};
+    }
+    if (reply.content_length != 0 && reply.body.size() != reply.content_length) {
+        throw UpdateError{L"下载的文件不完整，没有更新"};
     }
     return std::move(reply.body);
 }
 
+// latest_url 跳转到“…/releases/tag/<标签>”，一个发布都没有时跳到“…/releases”。
 Release Updater::Core::FetchLatest() const {
-    return ParseRelease(Download(options.api_url, kMaxReply, [](size_t) {}), options.download_prefix);
+    const HttpReply reply = options.network->Get(options.latest_url, kMaxReply, [](size_t, size_t) {}, false);
+    if (reply.error) {
+        throw UpdateError{ExplainNetworkError(reply.error)};
+    }
+    if (reply.status != 302 && reply.status != 200) {
+        throw UpdateError{ExplainStatus(reply.status)};
+    }
+    const std::wstring releases = options.latest_url.substr(0, options.latest_url.find_last_of(L'/'));
+    if (reply.status == 302 && reply.location == releases) {
+        throw UpdateError{ExplainStatus(404)};
+    }
+    const std::wstring prefix = releases + L"/tag/";
+    if (reply.status == 302 && reply.location.starts_with(prefix)) {
+        const std::wstring tag = reply.location.substr(prefix.size());
+        Release release{ToUtf8(tag), options.download_prefix + tag + L"/"};
+        if (release.version.starts_with('v') || release.version.starts_with('V')) {
+            release.version.erase(0, 1);
+        }
+        // 认得出的版本号只有数字和点，拼进下载地址是安全的。
+        if (ParseVersion(release.version)) {
+            return release;
+        }
+    }
+    throw UpdateError{L"看不懂 GitHub 返回的内容"};
+}
+
+// 插件文件应有的哈希，取不到就抛出原因。
+std::string Updater::Core::FetchHash(const Release& release) const {
+    std::string list;
+    try {
+        list = Download(release.files + L"SHA256SUMS.txt", kMaxReply, L"最新版没有附带 SHA256SUMS.txt",
+                        [](size_t, size_t) {});
+    } catch (const UpdateError& failure) {
+        throw UpdateError{L"取不到校验值，不能自动更新：" + failure.message};
+    }
+    std::string sha256 = FindHash(list);
+    if (sha256.empty()) {
+        throw UpdateError{L"SHA256SUMS.txt 里没有 ELinker.fne 的校验值，不能自动更新"};
+    }
+    return sha256;
 }
 
 // 在临时线程里执行。before 是开始之前的状态。
@@ -626,8 +639,13 @@ void Updater::Core::DoCheck() {
     if (!IsNewerVersion(release.version, options.version)) {
         next.state = UpdateStatus::State::kUpToDate;
     } else {
-        // 别的 IDE 可能已经换好了文件。
-        const bool installed = !release.sha256.empty() && HashFile(options.plugin_path) == release.sha256;
+        // 别的 IDE 可能已经换好了文件。取不到校验值也照样提示有新版本。
+        bool installed = false;
+        try {
+            installed = HashFile(options.plugin_path) == FetchHash(release);
+        } catch (const UpdateError& failure) {
+            Log(L"检查更新：" + failure.message);
+        }
         next.state = installed ? UpdateStatus::State::kInstalled : UpdateStatus::State::kAvailable;
         next.version = release.version;
     }
@@ -635,25 +653,17 @@ void Updater::Core::DoCheck() {
 }
 
 void Updater::Core::DoInstall() {
-    Release release = FetchLatest();
+    const Release release = FetchLatest();
     if (!IsNewerVersion(release.version, options.version)) {
         UpdateStatus next;
         next.state = UpdateStatus::State::kUpToDate;
         SetStatus(std::move(next));
         return;
     }
-    if (release.sha256.empty() && !release.hash_list_url.empty()) {
-        release.sha256 = FindHash(Download(release.hash_list_url, kMaxReply, [](size_t) {}));
-    }
-    if (release.sha256.empty()) {
-        throw UpdateError{L"最新版没有附带校验值，不能自动更新"};
-    }
-    if (HashFile(options.plugin_path) == release.sha256) {
+    const std::string sha256 = FetchHash(release);
+    if (HashFile(options.plugin_path) == sha256) {
         SetInstalled(release.version);
         return;
-    }
-    if (release.size == 0 || release.size > kMaxPlugin) {
-        throw UpdateError{L"最新版的文件大小不对，没有下载"};
     }
     {
         // 先确认文件夹能写，免得下载完才发现。
@@ -666,23 +676,23 @@ void Updater::Core::DoInstall() {
     UpdateStatus progress;
     progress.state = UpdateStatus::State::kDownloading;
     progress.version = release.version;
-    const std::string bytes = Download(release.url, release.size, [&](size_t received) {
-        const int percent = static_cast<int>(received * 100 / release.size);
-        if (percent != progress.percent) {
-            progress.percent = percent;
-            SetStatus(progress);
-        }
-    });
-    if (bytes.size() != release.size) {
-        throw UpdateError{L"下载的文件不完整，没有更新"};
-    }
-    if (HashOf(bytes) != release.sha256) {
+    const std::string bytes = Download(
+        release.files + L"ELinker.fne", kMaxPlugin, L"最新版里没有 ELinker.fne，请稍后再试",
+        [&](size_t received, size_t total) {
+            // 没有 Content-Length 时不知道总大小，进度停在 0。
+            const int percent = total ? static_cast<int>(std::min(received, total) * 100ull / total) : 0;
+            if (percent != progress.percent) {
+                progress.percent = percent;
+                SetStatus(progress);
+            }
+        });
+    if (HashOf(bytes) != sha256) {
         throw UpdateError{L"下载的文件和发布的不一致，没有更新"};
     }
     if (!IsPluginFile(bytes)) {
         throw UpdateError{L"下载的文件不是 ELinker 插件，没有更新"};
     }
-    Replace(bytes, release.sha256);
+    Replace(bytes, sha256);
     Log(L"已更新到 " + FromUtf8(release.version) + L"，重启易语言生效");
     SetInstalled(release.version);
 }

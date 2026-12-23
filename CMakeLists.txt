@@ -160,4 +160,4 @@ target_link_libraries(plugin_test PRIVATE epl_sdk json civetweb comctl32 detours
 add_test(NAME plugin COMMAND plugin_test "$<TARGET_FILE:ELinker>")
 
 # 几个测试都会占用 19300 起的端口，不能同时跑。
-set_tests_properties(core plugin PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+set_tests_properties(core plugin PROPERTIES RUN_SERIAL TRUE TIMEOUT 240)

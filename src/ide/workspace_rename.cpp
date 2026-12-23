@@ -8,6 +8,9 @@
 #include "ide/page_writer.h"
 #include "ide/workspace.h"
 
+// 在 workspace.cpp 里。
+std::string MismatchProblem(std::string_view wanted, std::string_view actual);
+
 using project::NameChange;
 using project::NameKind;
 using project::PageType;
@@ -458,8 +461,7 @@ bool Workspace::WriteRenamed(const Target& page, const std::string& old_raw, con
                         notes = std::move(outcome.notes);
                         project::JoinLastSteps();
                     } else {
-                        const int line = code_text::FirstDifference(wanted, ToText(outcome.text)).line_a;
-                        problem = "IDE 没有按原样接受这次修改，已经恢复成原来的内容。不一致的是整页的第 " + std::to_string(line) + " 行";
+                        problem = MismatchProblem(wanted, ToText(outcome.text));
                     }
                 }
             } catch (...) {

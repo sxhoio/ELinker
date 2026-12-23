@@ -10,6 +10,9 @@
 #include "ide/rename.h"
 #include "text.h"
 
+// 在 ide/workspace.cpp 里。
+std::string MismatchProblem(std::string_view wanted, std::string_view actual);
+
 namespace {
 
 using Strings = std::vector<std::string>;
@@ -279,6 +282,42 @@ void TestBlankRewrites() {
     CHECK(AddGaps(".DLL命令 甲\n.参数 乙\n") == ".DLL命令 甲\n.参数 乙\n");
 }
 
+// 写入后 IDE 得到的内容和要写的不一样时，报错要说清差在哪里。
+void TestMismatchProblem() {
+    const auto has = [](const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; };
+    const std::string sub = ".子程序 甲\n\n.如果真 (乙)\n    丙\n";
+    // IDE 在末尾补了结束语句。
+    const std::string tail = MismatchProblem(sub, sub + ".如果真结束\n");
+    CHECK(has(tail, "末尾之后") && has(tail, "自动补了“.如果真结束”") && has(tail, "第 5 行") && has(tail, "缺少结束语句"));
+    CHECK(!has(tail, "第 0 行") && !has(tail, "（没有）"));
+    // 补在下一个子程序前面。
+    const std::string next = "\n.子程序 丁\n\n戊\n";
+    const std::string middle = MismatchProblem(sub + next, sub + ".如果真结束\n" + next);
+    CHECK(has(middle, "第 6 行之前") && has(middle, "自动补了“.如果真结束”") && has(middle, "缺少结束语句"));
+    // 多出来的不是流程语句时，不猜原因。
+    const std::string other = MismatchProblem(sub, sub + "己\n庚\n");
+    CHECK(has(other, "自动补了“己”") && has(other, "一共补了 2 行") && !has(other, "缺少结束语句"));
+    // 内容被改掉、被丢掉。
+    const std::string changed = MismatchProblem(sub, ".子程序 甲\n\n.如果真 (乙)\n    辛\n");
+    CHECK(has(changed, "第 4 行开始不同") && has(changed, "IDE 得到的是“    辛”") && !has(changed, "缺少结束语句"));
+    // 流程不完整时，IDE 把开头那一行当成普通命令。
+    const std::string dropped = MismatchProblem(sub, ".子程序 甲\n\n如果真 (乙)\n丙\n");
+    CHECK(has(dropped, "第 3 行开始不同") && has(dropped, "IDE 得到的是“如果真 (乙)”") && has(dropped, "缺少结束语句"));
+    CHECK(has(MismatchProblem(".子程序 甲\n\n    .判断开始 (乙)\n", ".子程序 甲\n\n判断 (乙)\n"), "缺少结束语句"));
+    CHECK(!has(MismatchProblem(".子程序 甲\n\n.判断 (乙)\n", ".子程序 甲\n\n.判断开始 (乙)\n"), "缺少结束语句"));
+    CHECK(has(MismatchProblem(sub, ".子程序 甲\n\n.如果真 (乙)\n"), "到这里就结束了"));
+    // 只差空行。
+    const std::string blank = MismatchProblem(sub, sub + "\n");
+    CHECK(has(blank, "末尾之后") && !has(blank, "第 0 行"));
+    // 空文本、全是空行，两边互换。
+    for (const std::string& each : {std::string(), std::string("\n\n\n"), sub}) {
+        for (const std::string& other_text : {std::string(), std::string("\n"), std::string(" \n\t\n"), sub + "\n\n"}) {
+            const std::string text = MismatchProblem(each, other_text);
+            CHECK(!text.empty() && !has(text, "第 0 行"));
+        }
+    }
+}
+
 }  // namespace
 
 // 语句的文字里注释从哪里开始。
@@ -420,6 +459,7 @@ void TestSoundCode() {
 
 int main() {
     TestSoundCode();
+    TestMismatchProblem();
     TestFindInLines();
     TestRemarkBegin();
     TestNarrowSpaces();

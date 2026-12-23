@@ -480,7 +480,9 @@ void SettingsPage::RefreshAbout() {
         case State::kChecking: text = L"正在检查"; break;
         case State::kUpToDate: text = L"已是最新版"; break;
         case State::kAvailable: text = L"有新版本 " + version; break;
-        case State::kDownloading: text = L"正在下载 " + std::to_wstring(status.percent) + L"%"; break;
+        case State::kDownloading:  // 服务器没给 Content-Length 时百分比一直是 0
+            text = status.percent ? L"正在下载 " + std::to_wstring(status.percent) + L"%" : L"正在下载";
+            break;
         case State::kInstalled: text = version + L" 已装好，重启易语言生效"; break;
         case State::kFailed: text = status.error; break;
     }

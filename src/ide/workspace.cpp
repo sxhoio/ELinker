@@ -293,10 +293,96 @@ bool IsEncrypted(const std::filesystem::path& path) {
 }
 
 std::string LineAt(std::string_view text, int line) {
-    return line == 0 ? "（没有）" : "“" + std::string(code_text::Lines(text)[static_cast<std::size_t>(line) - 1]) + "”";
+    return "“" + std::string(code_text::Lines(text)[static_cast<std::size_t>(line) - 1]) + "”";
+}
+
+// 参与比较的行：去掉缩进和空行。
+std::vector<code_text::BodyLine> CodeLines(std::string_view text) {
+    std::vector<code_text::BodyLine> lines;
+    int number = 0;
+    for (std::string_view line : code_text::Lines(text)) {
+        ++number;
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first != std::string_view::npos) {
+            lines.push_back({std::string(line.substr(first, line.find_last_not_of(" \t\r") - first + 1)), number});
+        }
+    }
+    return lines;
+}
+
+// IDE 会自己补上的流程分支和结束语句。
+bool IsFlowClosing(std::string_view line) {
+    constexpr std::string_view kClosing[] = {".否则",       ".如果结束",   ".如果真结束", ".默认",      ".判断结束",
+                                             ".判断循环尾", ".循环判断尾", ".计次循环尾", ".变量循环尾"};
+    return std::ranges::any_of(kClosing, [&](std::string_view word) { return line.starts_with(word); });
+}
+
+// 流程缺少结束语句时，IDE 多半不补，而是把开头那一行当成普通命令：“.如果真 (甲)”变成“如果真 (甲)”，“.判断开始 (甲)”变成“判断 (甲)”。
+bool IsFlowDropped(std::string_view wanted, std::string_view actual) {
+    constexpr std::string_view kOpening[] = {".如果", ".判断", ".循环判断首", ".计次循环首", ".变量循环首"};
+    const auto trim = [](std::string_view line) { return line.substr(std::min(line.find_first_not_of(" \t"), line.size())); };
+    return std::ranges::any_of(kOpening, [&](std::string_view word) {
+        return trim(wanted).starts_with(word) && trim(actual).starts_with(word.substr(1));
+    });
 }
 
 }  // namespace
+
+// IDE 得到的整页 actual 和要写的 wanted 不一样时，说明差在哪里。不放在匿名命名空间里，单元测试直接调用。
+std::string MismatchProblem(std::string_view wanted, std::string_view actual) {
+    const std::string begin = "IDE 没有按原样接受这次修改，已经恢复成原来的内容。";
+    const std::vector<code_text::BodyLine> x = CodeLines(wanted);
+    const std::vector<code_text::BodyLine> y = CodeLines(actual);
+
+    // 要写的行都按顺序还在时，多出来的就是 IDE 补的。
+    std::size_t matched = 0;
+    std::size_t where = 0;  // 第一处补在 x 的哪一行前面
+    std::vector<const code_text::BodyLine*> added;
+    for (const code_text::BodyLine& line : y) {
+        if (matched < x.size() && code_text::SameCode(x[matched].text, line.text)) {
+            ++matched;
+            continue;
+        }
+        if (added.empty()) {
+            where = matched;
+        }
+        added.push_back(&line);
+    }
+    if (matched == x.size() && !added.empty()) {
+        std::string message = begin;
+        message += where < x.size() ? "从要写的整页第 " + std::to_string(x[where].line) + " 行之前开始不同"
+                                    : std::string("要写的内容末尾之后开始不同");
+        message += "：IDE 在这里自动补了“" + added.front()->text + "”（IDE 得到的整页第 " +
+                   std::to_string(added.front()->line) + " 行）";
+        if (added.size() > 1) {
+            message += "，一共补了 " + std::to_string(added.size()) + " 行";
+        }
+        if (std::ranges::any_of(added, [](const auto* line) { return IsFlowClosing(line->text); })) {
+            message += "。很可能是流程缺少结束语句，请补全后再写";
+        }
+        return message;
+    }
+
+    // 只差空行时上面看不出来。
+    const auto [line, actual_line] = code_text::FirstDifference(wanted, actual);
+    if (line != 0) {
+        std::string message = begin + "从要写的整页第 " + std::to_string(line) + " 行开始不同：应为" + LineAt(wanted, line) + "，";
+        if (actual_line == 0) {
+            return message + "IDE 得到的内容到这里就结束了";
+        }
+        message += "IDE 得到的是" + LineAt(actual, actual_line);
+        if (IsFlowDropped(code_text::Lines(wanted)[static_cast<std::size_t>(line) - 1],
+                          code_text::Lines(actual)[static_cast<std::size_t>(actual_line) - 1])) {
+            message += "，没有当成流程语句。很可能是它或它里面的流程缺少结束语句，请补全后再写";
+        }
+        return message;
+    }
+    if (actual_line != 0) {
+        return begin + "要写的内容末尾之后开始不同：IDE 得到的整页第 " + std::to_string(actual_line) + " 行多了" +
+               LineAt(actual, actual_line);
+    }
+    return begin + "没能找出是哪一行不同，请读取这一页核对后再写";
+}
 
 // ---------------------------------------------------------------- 找页
 
@@ -559,9 +645,7 @@ Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run,
         }
         const std::string actual = WithoutReturns(GbkToUtf8(outcome.text));
         if (!outcome.matched) {
-            const auto [line, actual_line] = code_text::FirstDifference(new_text, actual);
-            throw Problem("IDE 没有按原样接受这次修改，已经恢复成原来的内容。整页的第 " + std::to_string(line) + " 行应为" +
-                          LineAt(new_text, line) + "，IDE 得到的是" + LineAt(actual, actual_line));
+            throw Problem(MismatchProblem(new_text, actual));
         }
         result.hash = checks::Sha256(actual);
         result.notes = std::move(outcome.notes);

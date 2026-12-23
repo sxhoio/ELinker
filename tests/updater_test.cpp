@@ -1,4 +1,4 @@
-// 检查更新和自动更新：发布信息的各种情况、下载核对、替换文件和还原、取消。
+// 检查更新和自动更新：跳转和校验值的各种情况、下载核对、替换文件和还原、取消。
 // 只用假的网络和本机的假服务器，不访问外网。
 // 用法：updater_test <ELinker.fne 的路径>
 #include "http_client.h"
@@ -27,14 +27,16 @@ namespace fs = std::filesystem;
 
 namespace {
 
-const std::wstring kApi = L"https://example.test/latest";
-const std::wstring kFiles = L"https://example.test/download/";
+const std::wstring kLatest = L"https://example.test/releases/latest";
+const std::wstring kTags = L"https://example.test/releases/tag/";
+const std::wstring kFiles = L"https://example.test/releases/download/";
 
 class FakeNetwork : public UpdateNetwork {
 public:
-    HttpReply Get(const std::wstring& url, size_t limit, FunctionRef<void(size_t)> progress) override {
+    HttpReply Get(const std::wstring& url, size_t limit, Progress progress, bool follow_redirects) override {
         ++requests;
-        if (hang) {
+        CHECK(follow_redirects == (url != kLatest));  // 只有查版本号时不跟随跳转
+        if (url == hang) {
             WaitForSingleObject(cancel_, INFINITE);
             return {ERROR_CANCELLED};
         }
@@ -43,15 +45,19 @@ public:
         if (reply.body.size() > limit) {
             return {ERROR_FILE_TOO_LARGE};
         }
-        progress(reply.body.size() / 2);
-        progress(reply.body.size());
+        progress(reply.body.size() / 2, reply.content_length);
+        if (halfway) {
+            halfway(url);
+        }
+        progress(reply.body.size(), reply.content_length);
         return reply;
     }
     void Cancel() override { SetEvent(cancel_); }
 
     std::map<std::wstring, HttpReply> replies;
     std::atomic<int> requests = 0;
-    bool hang = false;
+    std::wstring hang;  // 这个地址一直没有回应，直到取消
+    std::function<void(const std::wstring&)> halfway;
 
 private:
     const HANDLE cancel_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -67,10 +73,6 @@ std::string Read(const fs::path& path) {
     return ReadFileBytes(path.wstring(), 16 * 1024 * 1024);
 }
 
-nlohmann::json Asset(const std::string& name, size_t size) {
-    return {{"name", name}, {"size", size}, {"browser_download_url", ToUtf8(kFiles) + name}};
-}
-
 // 一个放着插件的 lib 文件夹，加上假的发布。
 struct Scene {
     explicit Scene(const fs::path& root) {
@@ -83,19 +85,20 @@ struct Scene {
     }
 
     // 发布一个版本。
-    void Publish(const std::string& tag, const std::string& bytes, bool digest = true) {
-        release = {{"tag_name", tag}, {"assets", nlohmann::json::array({Asset("ELinker.fne", bytes.size())})}};
-        if (digest) {
-            release["assets"][0]["digest"] = "sha256:" + HashOf(bytes);
-        }
-        network->replies[kFiles + L"ELinker.fne"] = {0, 200, bytes};
-        Update();
+    void Publish(const std::wstring& name, const std::string& bytes) {
+        tag = name;
+        Latest() = {0, 302, "", kTags + tag};
+        Plugin() = {0, 200, bytes, L"", bytes.size()};
+        Hashes() = {0, 200, HashOf(bytes) + "  ELinker.fne\n"};
     }
-    void Update() { network->replies[kApi] = {0, 200, release.dump()}; }
+    HttpReply& Latest() const { return network->replies[kLatest]; }
+    HttpReply& Plugin() const { return network->replies[PluginUrl()]; }
+    HttpReply& Hashes() const { return network->replies[kFiles + tag + L"/SHA256SUMS.txt"]; }
+    std::wstring PluginUrl() const { return kFiles + tag + L"/ELinker.fne"; }
 
     UpdateOptions Options() const {
         UpdateOptions options;
-        options.api_url = kApi;
+        options.latest_url = kLatest;
         options.download_prefix = kFiles;
         options.version = "1.6";
         options.plugin_path = plugin.wstring();
@@ -113,7 +116,7 @@ struct Scene {
 
     fs::path folder;
     fs::path plugin;
-    nlohmann::json release;
+    std::wstring tag;
     std::shared_ptr<FakeNetwork> network = std::make_shared<FakeNetwork>();
     std::function<bool(const std::wstring&, const std::wstring&)> move;
 };
@@ -175,48 +178,71 @@ void TestPluginFile(const std::string& plugin) {
 
 void TestCheck(const TestData& data) {
     Scene scene(data.path);
-    scene.Publish("v1.10", "x");
+    scene.Publish(L"v1.10", "x");
     UpdateStatus status = RunCheck(scene);
     CHECK(status.state == State::kAvailable && status.version == "1.10");
     Config config = LoadConfig();
     CHECK(config.latest_version == "1.10" && std::time(nullptr) - config.last_update_check < 60);
 
-    for (const char* tag : {"v1.6", "1.5", "v1.6.0"}) {
+    for (const wchar_t* tag : {L"v1.6", L"1.5", L"v1.6.0"}) {
         scene.Publish(tag, "x");
+        scene.network->requests = 0;
         status = RunCheck(scene);
         CHECK(status.state == State::kUpToDate && status.version.empty());
+        CHECK(scene.network->requests == 1);  // 没有新版本就不取校验值
         CHECK(RunInstall(scene).state == State::kUpToDate && scene.Untouched());  // 绝不降级
     }
 
     // 别的 IDE 已经换好了文件。
-    scene.Publish("v1.7", "old plugin");
+    scene.Publish(L"v1.7", "old plugin");
     CHECK(RunCheck(scene).state == State::kInstalled);
 
-    auto& api = scene.network->replies[kApi];
+    // 取不到校验值时照样提示有新版本，但不能安装。
+    const std::pair<HttpReply, const wchar_t*> hashes[] = {
+        {{0, 404}, L"没有附带 SHA256SUMS.txt"},
+        {{0, 502}, L"502"},
+        {{ERROR_WINHTTP_TIMEOUT}, L"超时"},
+        {{0, 200, "x", L"", 2}, L"不完整"},
+        {{0, 200, ""}, L"没有 ELinker.fne 的校验值"},
+        {{0, 200, std::string(64, 'a') + "  ELinker-v1.7-win32.zip\n"}, L"没有 ELinker.fne 的校验值"},
+        {{0, 200, "md5  ELinker.fne\n"}, L"没有 ELinker.fne 的校验值"},
+        {{0, 200, std::string(64, 'z') + "  ELinker.fne\n"}, L"没有 ELinker.fne 的校验值"},
+    };
+    for (const auto& [reply, text] : hashes) {
+        scene.Hashes() = reply;
+        status = RunCheck(scene);
+        CHECK(status.state == State::kAvailable && status.version == "1.7");
+        status = RunInstall(scene);
+        CHECK(FailedWith(status, L"校验值") && FailedWith(status, text) && scene.Untouched());
+    }
+
     const std::pair<HttpReply, const wchar_t*> failures[] = {
-        {{0, 404, "{}"}, L"还没有发布"},
-        {{0, 403, "{}"}, L"限制了查询次数"},
-        {{0, 429, "{}"}, L"限制了查询次数"},
+        {{0, 404}, L"还没有发布"},
+        {{0, 302, "", L"https://example.test/releases"}, L"还没有发布"},
+        {{0, 403}, L"限制了访问"},
+        {{0, 429}, L"限制了访问"},
         {{0, 407}, L"代理"},
         {{0, 502}, L"502"},
+        {{0, 301, "", kTags + L"v1.7"}, L"301"},
         {{ERROR_WINHTTP_TIMEOUT}, L"超时"},
         {{ERROR_WINHTTP_NAME_NOT_RESOLVED}, L"找不到 GitHub"},
         {{ERROR_WINHTTP_CANNOT_CONNECT}, L"连不上 GitHub"},
         {{ERROR_WINHTTP_SECURE_FAILURE}, L"安全证书"},
         {{0, 200, "<html>"}, L"看不懂"},
-        {{0, 200, "[]"}, L"看不懂"},
-        {{0, 200, "null"}, L"看不懂"},
-        {{0, 200, R"({"tag_name": 17, "assets": []})"}, L"看不懂"},
-        {{0, 200, R"({"tag_name": "nightly", "assets": []})"}, L"看不懂"},
-        {{0, 200, R"({"tag_name": "v1.7", "assets": {}})"}, L"看不懂"},
-        {{0, 200, R"({"tag_name": "v1.7", "assets": []})"}, L"没有 ELinker.fne"},
-        {{0, 200, R"({"tag_name": "v1.7", "assets": [1, null, {"name": "ELinker.fne"}]})"}, L"没有 ELinker.fne"},
-        // 只从自己的发布页下载
-        {{0, 200, R"({"tag_name": "v1.7", "assets": [{"name": "ELinker.fne",
-             "browser_download_url": "https://evil.test/ELinker.fne"}]})"}, L"没有 ELinker.fne"},
+        {{0, 302}, L"看不懂"},
+        {{0, 302, "", L"/releases/tag/v1.7"}, L"看不懂"},
+        {{0, 302, "", L"https://evil.test/releases/tag/v1.7"}, L"看不懂"},
+        {{0, 302, "", L"https://example.test/other/releases/tag/v1.7"}, L"看不懂"},
+        {{0, 302, "", L"https://example.test/login"}, L"看不懂"},
+        {{0, 302, "", kTags}, L"看不懂"},
+        {{0, 302, "", kTags + L"v"}, L"看不懂"},
+        {{0, 302, "", kTags + L"nightly"}, L"看不懂"},
+        {{0, 302, "", kTags + L"v1.7-beta"}, L"看不懂"},
+        {{0, 302, "", kTags + L"v1.7/../../evil"}, L"看不懂"},
+        {{0, 302, "", kTags + L"v1.7?x=1"}, L"看不懂"},
     };
     for (const auto& [reply, text] : failures) {
-        api = reply;
+        scene.Latest() = reply;
         CHECK(FailedWith(RunCheck(scene), text));
         CHECK(FailedWith(RunInstall(scene), text) && scene.Untouched());
     }
@@ -224,7 +250,7 @@ void TestCheck(const TestData& data) {
 
 void TestDaily(const TestData& data) {
     Scene scene(data.path);
-    scene.Publish("v1.7", "x");
+    scene.Publish(L"v1.7", "x");
     const auto start = [&](const Config& saved, const Config& loaded) {
         SaveConfig(saved);
         scene.network->requests = 0;
@@ -237,7 +263,7 @@ void TestDaily(const TestData& data) {
     const long long now = std::time(nullptr);
 
     UpdateStatus status = start({}, {});
-    CHECK(status.state == State::kAvailable && scene.network->requests == 1);
+    CHECK(status.state == State::kAvailable && scene.network->requests == 2);  // 版本号和校验值
 
     // 不到 24 小时：不联网，接着用上次的结果。
     status = start({true, true, now - 3600, "1.7"}, {true, true, now - 3600, "1.7"});
@@ -248,8 +274,8 @@ void TestDaily(const TestData& data) {
     CHECK(status.state == State::kUnknown && scene.network->requests == 0);
 
     // 过了 24 小时，或者系统时间被往回调过。
-    CHECK(start({true, true, now - 86401}, {true, true, now - 86401}).version == "1.7" && scene.network->requests == 1);
-    CHECK(start({true, true, now + 9999}, {true, true, now + 9999}).version == "1.7" && scene.network->requests == 1);
+    CHECK(start({true, true, now - 86401}, {true, true, now - 86401}).version == "1.7" && scene.network->requests == 2);
+    CHECK(start({true, true, now + 9999}, {true, true, now + 9999}).version == "1.7" && scene.network->requests == 2);
     // 关掉了。
     CHECK(start({true, false}, {true, false}).state == State::kUnknown && scene.network->requests == 0);
     // 别的 IDE 刚查过，用它的结果。
@@ -257,7 +283,7 @@ void TestDaily(const TestData& data) {
     CHECK(status.version == "1.8" && scene.network->requests == 0);
 
     // 自动检查失败：不改变状态，今天不再试，其他设置不变。
-    scene.network->replies[kApi] = {ERROR_WINHTTP_TIMEOUT};
+    scene.Latest() = {ERROR_WINHTTP_TIMEOUT};
     status = start({false, true, 0, "1.7"}, {false, true, 0, "1.7"});
     CHECK(status.state == State::kAvailable && status.version == "1.7" && status.error.empty());
     CHECK(scene.network->requests == 1);
@@ -269,7 +295,7 @@ void TestDaily(const TestData& data) {
 void TestInstall(const TestData& data, const std::string& plugin) {
     {
         Scene scene(data.path);
-        scene.Publish("v1.7", plugin);
+        scene.Publish(L"v1.7", plugin);
         const UpdateStatus status = RunInstall(scene);
         CHECK(status.state == State::kInstalled && status.version == "1.7");
         CHECK(Read(scene.plugin) == plugin && scene.Count(L".old") == 1 && scene.Count(L".tmp") == 0);
@@ -283,49 +309,51 @@ void TestInstall(const TestData& data, const std::string& plugin) {
         CHECK(scene.Count(L".old") == 0 && Read(scene.plugin) == plugin);
     }
     {
-        // 发布信息里没有校验值，用 SHA256SUMS.txt。
+        // SHA256SUMS.txt 里还有别的文件。
         Scene scene(data.path);
-        scene.Publish("v1.7", plugin, false);
-        CHECK(FailedWith(RunInstall(scene), L"没有附带校验值") && scene.Untouched());
-        scene.release["assets"].push_back(Asset("SHA256SUMS.txt", 100));
-        scene.Update();
-        auto& list = scene.network->replies[kFiles + L"SHA256SUMS.txt"];
-        list = {0, 200, std::string(64, 'a') + "  ELinker-v1.7-win32.zip\n"};
-        CHECK(FailedWith(RunInstall(scene), L"没有附带校验值") && scene.Untouched());
-        list.body = "\n" + std::string(64, 'a') + "  other.zip\r\n" + HashOf(plugin) + " *ELinker.fne\r\n";
+        scene.Publish(L"v1.7", plugin);
+        scene.Hashes().body = "\n" + std::string(64, 'a') + "  other.zip\r\n" + HashOf(plugin) + " *ELinker.fne\r\n";
         CHECK(RunInstall(scene).state == State::kInstalled && Read(scene.plugin) == plugin);
+    }
+    // 进度按 Content-Length 算；没有这个头也能下载，只是没有进度。
+    for (const bool known : {true, false}) {
+        Scene scene(data.path);
+        scene.Publish(L"v1.7", plugin);
+        if (!known) scene.Plugin().content_length = 0;
+        Updater updater(scene.Options());
+        int percent = -1;
+        scene.network->halfway = [&](const std::wstring& url) {
+            if (url == scene.PluginUrl()) percent = updater.Status().percent;
+        };
+        updater.Install();
+        CHECK(Finish(updater).state == State::kInstalled && Read(scene.plugin) == plugin);
+        CHECK(known ? percent >= 49 && percent <= 50 : percent == 0);
     }
     {
         Scene scene(data.path);
-        scene.Publish("v1.7", plugin);
-        auto& asset = scene.release["assets"][0];
-        const auto fails = [&](const wchar_t* text) {
-            scene.Update();
-            return FailedWith(RunInstall(scene), text) && scene.Untouched();
-        };
-        asset["size"] = plugin.size() + 1;
+        const auto fails = [&](const wchar_t* text) { return FailedWith(RunInstall(scene), text) && scene.Untouched(); };
+        scene.Publish(L"v1.7", plugin);
+        scene.Plugin().content_length = plugin.size() + 1;
         CHECK(fails(L"不完整"));
-        asset["size"] = plugin.size() - 1;
-        CHECK(fails(L"太大"));
-        for (const nlohmann::json& size : {nlohmann::json(0), nlohmann::json(-1), nlohmann::json(5 * 1024 * 1024), nlohmann::json("9")}) {
-            asset["size"] = size;
-            CHECK(fails(L"大小不对"));
-        }
-        asset["size"] = plugin.size();
-        asset["digest"] = "sha256:" + std::string(64, '0');
+        // 没有 Content-Length 时，不完整的文件靠校验值挡住。
+        scene.Plugin() = {0, 200, plugin.substr(0, plugin.size() - 1)};
         CHECK(fails(L"不一致"));
-        asset["digest"] = "md5:123";
-        CHECK(fails(L"没有附带校验值"));
-        scene.network->replies[kFiles + L"ELinker.fne"] = {ERROR_WINHTTP_TIMEOUT};
-        asset["digest"] = "sha256:" + HashOf(plugin);
+        scene.Plugin() = {0, 200, std::string(4 * 1024 * 1024 + 1, 'x')};
+        CHECK(fails(L"太大"));
+        scene.Plugin() = {0, 404};
+        CHECK(fails(L"最新版里没有 ELinker.fne"));
+        scene.Plugin() = {ERROR_WINHTTP_TIMEOUT};
         CHECK(fails(L"超时"));
-        scene.Publish("v1.7", "not a plugin");
+        scene.Publish(L"v1.7", plugin);
+        scene.Hashes().body = std::string(64, '0') + "  ELinker.fne\n";
+        CHECK(fails(L"不一致"));
+        scene.Publish(L"v1.7", "not a plugin");
         CHECK(fails(L"不是 ELinker 插件"));
     }
     {
         // 改名失败。
         Scene scene(data.path);
-        scene.Publish("v1.7", plugin);
+        scene.Publish(L"v1.7", plugin);
         int moves = 0;
         int failing = 1;
         scene.move = [&](const std::wstring& from, const std::wstring& to) {
@@ -351,22 +379,22 @@ void TestInstall(const TestData& data, const std::string& plugin) {
     {
         // 文件夹不能写：下载之前就说明。
         Scene scene(data.path);
-        scene.Publish("v1.7", plugin);
+        scene.Publish(L"v1.7", plugin);
         scene.plugin = scene.folder / "missing" / "ELinker.fne";
-        CHECK(FailedWith(RunInstall(scene), L"没有权限") && scene.network->requests == 1);
+        CHECK(FailedWith(RunInstall(scene), L"没有权限") && scene.network->requests == 2);  // 没有下载插件
     }
     {
         // 失败后还记得有新版本，可以重试。
         Scene scene(data.path);
-        scene.Publish("v1.7", plugin);
+        scene.Publish(L"v1.7", plugin);
         Updater updater(scene.Options());
         updater.Check();
         Finish(updater);
-        scene.network->replies[kFiles + L"ELinker.fne"].body[0] = 'X';
+        scene.Plugin().body[0] = 'X';
         updater.Install();
         const UpdateStatus status = Finish(updater);
         CHECK(status.state == State::kFailed && status.version == "1.7");
-        scene.Publish("v1.7", plugin);
+        scene.Publish(L"v1.7", plugin);
         updater.Install();
         CHECK(Finish(updater).state == State::kInstalled);
         const int requests = scene.network->requests;
@@ -381,7 +409,7 @@ void TestSeveralIdes(const TestData& data, const std::string& plugin) {
     Scene scene(data.path);
     WriteFileBytes(scene.plugin.wstring(), plugin);
     const std::string next = plugin + "newer";
-    scene.Publish("v1.7", next);
+    scene.Publish(L"v1.7", next);
     const HMODULE loaded = LoadLibraryW(scene.plugin.c_str());
     CHECK(loaded != nullptr);
     {
@@ -458,12 +486,16 @@ void WaitClosed(SOCKET client) {
 void TestWinHttp() {
     const std::string content(100'000, 'x');
     std::string request;
+    std::atomic<int> files = 0;
     Server server([&](SOCKET client, const std::string& received) {
         if (received.starts_with("GET /file ")) {
             request = received;
+            ++files;
             Send(client, "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nSet-Cookie: a=b\r\n\r\n" + content);
         } else if (received.starts_with("GET /moved ")) {
             Send(client, "HTTP/1.1 302 Found\r\nLocation: /file\r\nSet-Cookie: a=b\r\nContent-Length: 0\r\n\r\n");
+        } else if (received.starts_with("GET /unsized ")) {
+            Send(client, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + content);
         } else if (received.starts_with("GET /cut ")) {
             Send(client, "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\nabc");
         } else if (received.starts_with("GET /silent ")) {
@@ -475,24 +507,34 @@ void TestWinHttp() {
             Send(client, "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}");
         }
     });
-    const auto get = [&](UpdateNetwork& network, const std::wstring& url, size_t limit = 1 << 20) {
-        return network.Get(url, limit, [](size_t) {});
+    const auto get = [&](UpdateNetwork& network, const std::wstring& url, size_t limit = 1 << 20, bool follow = true) {
+        return network.Get(url, limit, [](size_t, size_t) {}, follow);
     };
     const auto network = MakeUpdateNetwork(false);
-    HttpReply reply = get(*network, server.Url(L"/moved"));
-    CHECK(reply.error == 0 && reply.status == 200 && reply.body == content);
+    HttpReply reply = get(*network, server.Url(L"/moved"), 1 << 20, false);
+    CHECK(reply.error == 0 && reply.status == 302 && reply.location == L"/file" && reply.body.empty());
+    CHECK(files == 0);  // 没有跟过去
+    reply = get(*network, server.Url(L"/moved"));
+    CHECK(reply.error == 0 && reply.status == 200 && reply.body == content && reply.content_length == content.size());
+    CHECK(files == 1 && reply.location.empty());
     std::printf("%s", request.c_str());
     // 除了必需的头，只有 User-Agent，跳转以后也不带 Cookie。
     CHECK(request.find("\r\nUser-Agent: ELinker/" + std::string(kVersion) + "\r\n") != std::string::npos);
     CHECK(request.find("\r\nHost: ") != std::string::npos && request.find("\r\nConnection: ") != std::string::npos);
     CHECK(std::count(request.begin(), request.end(), '\n') == 5);  // 请求行、上面三个头、空行
-    size_t seen = 0;
-    bool increasing = true;
-    network->Get(server.Url(L"/file"), 1 << 20, [&](size_t received) {
-        increasing = increasing && received > seen;
-        seen = received;
-    });
-    CHECK(seen == content.size() && increasing);
+    for (const bool sized : {true, false}) {
+        size_t seen = 0;
+        bool increasing = true;
+        reply = network->Get(
+            server.Url(sized ? L"/file" : L"/unsized"), 1 << 20,
+            [&](size_t received, size_t total) {
+                increasing = increasing && received > seen && total == (sized ? content.size() : 0);
+                seen = received;
+            },
+            true);
+        CHECK(reply.error == 0 && reply.body == content && seen == content.size() && increasing);
+        CHECK(reply.content_length == (sized ? content.size() : 0));
+    }
     reply = get(*network, server.Url(L"/missing"));
     CHECK(reply.error == 0 && reply.status == 404 && reply.body == "{}");
     CHECK(get(*network, server.Url(L"/file"), 99'999).error == ERROR_FILE_TOO_LARGE);
@@ -546,14 +588,27 @@ void TestWinHttp() {
 }
 
 void TestCancel(const TestData& data) {
+    {
+        Scene scene(data.path);
+        scene.network->hang = kLatest;
+        auto updater = std::make_unique<Updater>(scene.Options());
+        updater->Install();
+        CHECK(updater->Status().state == State::kDownloading);
+        updater->Check();  // 正在忙，不会重复开始
+        Sleep(100);
+        CHECK(scene.network->requests == 1);
+        const auto start = Clock::now();
+        updater.reset();
+        CHECK(Clock::now() - start < 1s && scene.Untouched());
+    }
+    // 下载插件的途中取消。
     Scene scene(data.path);
-    scene.network->hang = true;
+    scene.Publish(L"v1.7", "x");
+    scene.network->hang = scene.PluginUrl();
     auto updater = std::make_unique<Updater>(scene.Options());
     updater->Install();
-    CHECK(updater->Status().state == State::kDownloading);
-    updater->Check();  // 正在忙，不会重复开始
-    Sleep(100);
-    CHECK(scene.network->requests == 1);
+    for (int i = 0; i < 500 && scene.network->requests < 3; ++i) Sleep(10);
+    CHECK(scene.network->requests == 3);
     const auto start = Clock::now();
     updater.reset();
     CHECK(Clock::now() - start < 1s && scene.Untouched());
