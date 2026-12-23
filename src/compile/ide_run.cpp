@@ -333,6 +333,9 @@ Target ProjectTarget() {
         }
         project::CheckWritable();  // 编译会刷新页面，所以和修改一样，先清掉失效的设计器指针
     } catch (const project::Error& error) {
+        if (error.brief) {
+            throw;  // 交给 MainThread 再试
+        }
         throw Error(error.what());
     }
     const int type = At<int>(kProjectType);

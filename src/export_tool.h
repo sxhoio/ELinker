@@ -25,6 +25,7 @@ struct Resource {
     std::size_t size;
     bool is_public;
     std::string comment;
+    bool missing = false;  // 这次没能写出
 };
 // 图片或声音目录里的 清单.txt。
 std::string Resources(const std::vector<Resource>& resources);

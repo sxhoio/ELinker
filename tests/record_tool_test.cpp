@@ -63,8 +63,8 @@ void TestResults() {
     const json resource = ResourceJson({project::PageType::kSound, "提示音", 1234, "wav", false, "", "h"});
     Print(resource);
     CHECK((resource == json{{"type", "sound"}, {"name", "提示音"}, {"size", 1234}, {"format", "wav"}, {"item_hash", "h"}}));
-    const json picture = ResourceJson({project::PageType::kPicture, "图标", 0, "未知", true, "说明", "h"});
-    CHECK(picture["type"] == "picture" && picture["public"] == true && picture["comment"] == "说明");
+    const json picture = ResourceJson({project::PageType::kPicture, "图标", 0, "unknown", true, "说明", "h"});
+    CHECK(picture["format"] == "unknown" && picture["type"] == "picture" && picture["public"] == true && picture["comment"] == "说明");
 
     const Workspace::Conflict conflict("“甲”的内容已经变了", {"甲", ".常量 甲, \"1\", , ", "abc", 1, 1}, true);
     const json latest = RecordConflictJson(conflict);

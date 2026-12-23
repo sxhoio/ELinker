@@ -126,6 +126,7 @@ void ReadResources(Export& job, PageType type, const char* dir) {
         return;
     }
     std::vector<export_text::Resource> listed;
+    std::vector<std::string> paths;  // 和 listed 一一对应
     job.names.Add(dir, "清单", ".txt");  // 先占住这个名字
     for (const project::RecordName& item : records) {
         if (item.type != type || item.hidden || item.name.empty()) {
@@ -159,8 +160,8 @@ void ReadResources(Export& job, PageType type, const char* dir) {
                                       : format == "midi"                       ? ".mid"
                                       : format == "gzip"                       ? ".gz"
                                       : format == "image_list"                 ? ".imagelist"
-                                      : format == "未知" || format == "riff" ? ".bin"
-                                                                               : "." + format;
+                                      : format == "unknown" || format == "riff" ? ".bin"
+                                                                                : "." + format;
         file.path = job.Path(dir, name, extension.c_str(), file.name);
         file.load = [read, format] {
             try {
@@ -179,10 +180,19 @@ void ReadResources(Export& job, PageType type, const char* dir) {
         };
         resource.file = file.path.substr(file.path.find('/') + 1);
         listed.push_back(std::move(resource));
+        paths.push_back(file.path);
         job.files.push_back(std::move(file));
     }
     if (!listed.empty()) {
-        job.files.push_back({std::string(dir) + "/清单.txt", {}, export_text::Resources(listed), {}, false});
+        // 清单排在这些文件后面，写到它时才知道哪些没写出来。
+        const auto list = [&job, listed, paths]() mutable {
+            for (std::size_t i = 0; i < listed.size(); ++i) {
+                listed[i].missing = std::ranges::any_of(job.summary.failed,
+                                                        [&](const auto& each) { return each.first == paths[i]; });
+            }
+            return export_text::Resources(listed);
+        };
+        job.files.push_back({std::string(dir) + "/清单.txt", {}, {}, list, false});
     }
 }
 
@@ -249,6 +259,13 @@ json Run(MainThread& main_thread, Workspace& workspace, const Tool& read_form, c
     CharLowerW(folded.data());
     const export_files::Project owner{project_path.empty() ? std::string() : checks::Sha256(ToUtf8(folded)),
                                       SessionToken(identity)};
+    // 中止时带上已经写出了多少。
+    const auto written = [&job] { return job.summary.added + job.summary.updated; };
+    const auto abort = [&written](const std::string& reason) {
+        return ToolError(Sentence(reason) + (written() ? "中止前已写出 " + std::to_string(written()) +
+                                                             " 个文件，清单已记下，再导出到同一文件夹可以接着做。"
+                                                       : std::string()));
+    };
     try {
         const std::vector<project::Page> pages = job.Read(project::ListPages);
         for (const project::Page& page : pages) {
@@ -284,10 +301,18 @@ json Run(MainThread& main_thread, Workspace& workspace, const Tool& read_form, c
             std::filesystem::path(FromUtf8(folder_path)), owner, job.files, job.keep,
             [&job] { job.Read([] { return true; }); }, job.summary);
     } catch (const export_files::Problem& problem) {
-        const int written = job.summary.added + job.summary.updated;
-        throw ToolError(Sentence(problem.what()) + (written ? "中止前已写出 " + std::to_string(written) +
-                                                                  " 个文件，清单已记下，再导出到同一文件夹可以接着做。"
-                                                            : std::string()));
+        throw abort(problem.what());
+    } catch (const project::Error& error) {
+        if (!written()) {
+            throw;
+        }
+        throw abort(error.what());
+    } catch (const MainThreadBusy&) {
+        if (!written()) {
+            throw;
+        }
+        RequireNotCompiling();
+        throw abort(kMainThreadBusy);
     }
 
     json counts = json::object();

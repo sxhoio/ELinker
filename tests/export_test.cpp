@@ -194,6 +194,43 @@ void TestWriteFailure(const fs::path& root) {
     CHECK(summary.removed == 4 && !fs::exists(folder / L"代码"));
 }
 
+// 路径太长、末尾带空格或点时说清原因，什么都不建。
+void TestBadFolder(const fs::path& root) {
+    const std::vector<File> files = {Text("代码/甲.txt", "1")};
+    const auto of_length = [&](std::size_t length) {
+        std::wstring path = root.native() + L"\\长";
+        while (path.size() + 41 < length) path += L"\\" + std::wstring(40, L'长');
+        path += L"\\" + std::wstring(length - path.size() - 1, L'长');
+        return fs::path(path);
+    };
+    CHECK(Export(of_length(247), files).added == 1);
+    CHECK(Export(of_length(247), files).unchanged == 1);
+    CHECK(Refusal(of_length(248), files).find("太长") != std::string::npos);
+    for (const wchar_t* name : {L"尾空格 ", L"尾点.", L"中间 \\子"}) {
+        CHECK(Refusal(root / name, files).find("末尾有空格或点") != std::string::npos);
+    }
+    CHECK(!fs::exists(root / L"尾空格") && !fs::exists(root / L"尾点") && !fs::exists(root / L"中间"));
+}
+
+// 没写出来的资源，清单里注明；一直写不出时再次导出不算变化。
+void TestMissing(const fs::path& root) {
+    const fs::path folder = root / L"缺";
+    File blocked = Text("图片/甲.bin", "");
+    blocked.load = []() -> std::string { throw export_files::Unreadable("拦下了"); };
+    Summary summary;
+    File list = Text("图片/清单.txt", "");
+    list.load = [&summary] {
+        export_text::Resource resource{"甲.bin", "甲", "unknown", 1, false, {}};
+        resource.missing = !summary.failed.empty();
+        return export_text::Resources({resource});
+    };
+    export_files::Write(folder, kProject, {blocked, list}, {}, [] {}, summary);
+    CHECK(Read(folder / L"图片" / L"清单.txt").find("状态: 没有写出\n") != std::string::npos && summary.added == 1);
+    summary = {};
+    export_files::Write(folder, kProject, {blocked, list}, {}, [] {}, summary);
+    CHECK(summary.unchanged == 1 && summary.updated == 0);
+}
+
 void TestText() {
     const std::string text = export_text::Constants(
         {{"甲", records::Type::kLongText, "a\"b\n[常量] 假的\n", {}, true, "备注", ""},
@@ -232,6 +269,8 @@ int main() {
     TestSync(data.path);
     TestRefusals(data.path);
     TestWriteFailure(data.path);
+    TestBadFolder(data.path);
+    TestMissing(data.path);
     TestText();
     return Failures();
 }

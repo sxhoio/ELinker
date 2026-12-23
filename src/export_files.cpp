@@ -20,6 +20,8 @@ namespace export_files {
 namespace {
 
 constexpr std::size_t kMaxStem = 100;  // 字符数，给扩展名和文件夹路径留出余地
+// 目标文件夹自己按普通路径创建和查看，CreateDirectoryW 最多接受这么多字；里面的文件按长路径写，不受它限制。
+constexpr std::size_t kMaxFolder = 247;
 constexpr char kTool[] = "ELinker export_project";
 constexpr wchar_t kTemp[] = L".elinker-tmp";
 constexpr const char* kFolders[] = {"代码", "窗口", "图片", "声音", "模块"};
@@ -269,9 +271,21 @@ void Write(const fs::path& folder, const Project& project, const std::vector<Fil
     const std::string shown = ToUtf8(folder.wstring());
     fs::path root = folder.lexically_normal();
     root.make_preferred();
+    // 末尾的空格和点会被系统悄悄去掉，建出来的和要写的不是同一个地方。
+    for (const fs::path& part : folder.relative_path()) {
+        const std::wstring& name = part.native();
+        if (name != L"." && name != L".." && (name.ends_with(L' ') || name.ends_with(L'.'))) {
+            throw Problem("folder_path 里的“" + ToUtf8(name) + "”末尾有空格或点，Windows 不支持，请去掉后再导出");
+        }
+    }
     // 长路径要带前缀。
     const std::wstring& plain = root.native();
     if (!plain.starts_with(L"\\\\?\\")) {
+        const std::size_t length = plain.size() - plain.ends_with(L'\\');
+        if (length > kMaxFolder) {
+            throw Problem("folder_path 太长：" + std::to_string(length) + " 字，最多 " + std::to_string(kMaxFolder) +
+                          " 字，请换一个短一些的文件夹");
+        }
         root = plain.starts_with(L"\\\\") ? L"\\\\?\\UNC" + plain.substr(1) : L"\\\\?\\" + plain;
     }
     const auto full = [&](const std::string& path) {

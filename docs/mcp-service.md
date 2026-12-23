@@ -12,6 +12,7 @@ http://127.0.0.1:<端口>/mcp
 - **本地隔离**：仅监听 `127.0.0.1`，校验 `Host`（仅允许 `127.0.0.1:<端口>` / `localhost:<端口>`），拒绝带 `Origin` 的请求（返回 403，无 CORS 头），请求体上限 16 MiB。设置页关闭连接开关时立即断开并停服。
 - **协议范围**：遵循 MCP Streamable HTTP 规范，仅提供工具（Tools），不提供 Resources、Prompts 或服务端推送。初始化时的 `instructions` 与 [ai-instructions.md](ai-instructions.md) 保持一致（不超过 1500 字）。失败时在工具结果中标错并以中文给出原因与建议。
 - **主线程派发**：IDE 访问全部派发至主线程，等待超时 5 秒即作废并返回“IDE 正在忙”；写入与编译执行前再次检查，若客户端已断开或排队超过 30 秒则作废。
+- **短暂忙时自动等待**：用户按着鼠标点程序树、拖滚动条时，请求会从控件自己的消息循环进来，这时不能访问工程。ELinker 在工作线程里每隔 50 毫秒再试，一次请求总共最多等 2 秒，仍不行才返回“IDE 正在打开工程，或者正在执行别的操作”。没轮到执行的任务才会再试，所以写入不会做两次。开着对话框、菜单，正在移动窗口、预览、编译或编辑事务没结束时不这样等。客户端断开或服务停止时立即放弃。
 
 ## 通用读写规则
 
@@ -73,9 +74,9 @@ http://127.0.0.1:<端口>/mcp
 
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
-| `read_constants` | 可选 `filter`、`full`（默认 false） | 返回常量名、类型（数值/文本/长文本/逻辑/日期/空/`invalid`）、值、公开、备注、`item_hash`；超 100 字文本默认截断；`item_hash` 只用于 `write_constants` |
-| `write_constants` | `items`：`name`、`value`、`type`，可选 `new_name`、`public`、`comment`、`item_hash`、`delete` | 新增、修改、删除常量（含长文本）；改删已有项须带 `item_hash` |
-| `list_resources` | 可选 `type`（`picture`、`sound`） | 列出资源名、大小、按文件头识别的真实格式、公开、备注、`item_hash`（由名称、公开状态、备注和内容一起算出，不是文件的 SHA-256，只用于 `add_resource`、`delete_resource`） |
+| `read_constants` | 可选 `filter`、`full`（默认 false） | 返回常量名、类型（数值/文本/长文本/逻辑/日期/空/`invalid`）、值、公开、备注、`item_hash`；超 100 字文本默认截断，`length` 是全文字数（换行算 1 个）；常量页里的 `<文本长度: N>` 是 GBK 字节数（汉字 2，换行 2）；`item_hash` 只用于 `write_constants` |
+| `write_constants` | `items`：`name`、`value`、`type`，可选 `new_name`、`public`、`comment`、`item_hash`、`delete` | 新增、修改、删除常量（含长文本）；改删已有项须带 `item_hash`，有一项对不上时整批都不改，多于一项时错误里会说明 |
+| `list_resources` | 可选 `type`（`picture`、`sound`） | 列出资源名、大小、按文件头识别的真实格式（认不出时是 `unknown`）、公开、备注、`item_hash`（由名称、公开状态、备注和内容一起算出，不是文件的 SHA-256，只用于 `add_resource`、`delete_resource`） |
 | `add_resource` | `type`、`name`、`file_path`，可选 `comment`、`public`、`item_hash` | 原样写入任意文件并逐字节核对；覆盖同名须带 `item_hash` |
 | `export_resource` | `type`、`name`、`file_path` | 原样导出至文件（不覆盖已有文件） |
 | `delete_resource` | `type`、`name`、`item_hash` | 删除指定资源；标注 `destructiveHint` |
@@ -94,7 +95,7 @@ http://127.0.0.1:<端口>/mcp
 
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
-| `read_form` | `form`，可选 `components`、`depth`、`detail`（`outline`/`normal`/`full`）、`offset`、`limit`（默认 200） | 无需打开设计器；返回 `text`、`form_hash`、`total`、`detail`，可选 `assembly`、`next_offset` |
+| `read_form` | `form`，可选 `components`、`depth`、`detail`（`outline`/`normal`/`full`）、`offset`、`limit`（默认 200） | 无需打开设计器；返回 `text`、`form_hash`、`total`（组件个数，不含窗口和菜单）、`detail`，可选 `assembly`、`next_offset` |
 | `edit_form` | `form`、`form_hash`、`edits`，可选 `dry_run` | 顺序执行多项编辑（全成功或全不改，一步撤销）；返回新 `form_hash`、`changed` 及相关变动字段 |
 | `add_form` | `name`，可选 `like`（复制已有窗口界面，不含代码）、`text` | 新建窗口，返回窗口名、`form_hash`、`assembly` 与未能照搬的 `skipped` |
 | `delete_form` | `form`、`form_hash` | 删除窗口并保留其窗口程序集（转为普通程序集）；标注 `destructiveHint` |
@@ -117,7 +118,7 @@ http://127.0.0.1:<端口>/mcp
 ```
 
 - **值写法**：文本加双引号（支持 `\"`、`\\`、`\r`、`\n`、`\t`），逻辑 `真`/`假`（JSON 支持 `true`/`false`），颜色 `#RRGGBB`，字体 `"宋体, 9, 粗体"`，列表 `["甲", "乙"]`。
-- **详细级别**：`outline`（类型/名称/位置/标题/事件）、`normal`（仅非默认属性）、`full`（全属性与可绑定事件）；默认策略为指定 `components` 时 `full`、组件 > 120 时 `outline`、其余 `normal`。
+- **详细级别**：`outline`（类型/名称/位置/标题/事件）、`normal`（仅非默认属性）、`full`（全属性与可绑定事件；菜单只给没有下级、不是分隔条的列出，不指名时只列一次）；默认策略为指定 `components` 时 `full`、组件 > 120 时 `outline`、其余 `normal`。
 - **特殊标记**：与固定属性同名的库属性记为 `可视@0`；系统鼠标指针用数字编号（`0` 默认）；二进制/超长值记为 `（N字节）` / `（太长，共N字节）`（不可写回）；分页截断标记 `（续）` / `（含 N 个子组件）` 不可传入 `add_form`。
 
 ### `edit_form` 的 `edits` 操作
@@ -151,8 +152,9 @@ http://127.0.0.1:<端口>/mcp
 
 - **内容**：`代码\` 每个程序集、类一个 `.txt`（同 `read_page`）；`窗口\` 每个窗口一个 `.txt`（同 `read_form` 读全部、`detail=normal`）；根目录 `全局变量.txt`、`数据类型.txt`、`DLL命令.txt`、`常量.txt`（长文本给全文，值的每一行前加 `|`）、`引用.txt`（支持库和模块路径）；`图片\`、`声音\` 按识别出的格式原样写出（认不出的用 `.bin`），备注和公开状态在各自的 `清单.txt`；`模块\` 每个模块一个 `.txt`，是它公开内容的声明。没有内容的项不生成文件。文本为不带 BOM 的 UTF-8，换行为 `\n`。
 - **文件名**：Windows 不允许的字符换成 `_`，保留名、末尾的点和空格、超长、不分大小写的重名都会处理，改过的名称在清单 `.elinker-export.json` 里记有原名。
+- **路径限制**：`folder_path` 最多 247 字（`\\?\` 开头的长路径写法除外），任何一级末尾不能是空格或点。里面的文件按长路径写入，不受 260 字限制；但最长的相对路径约 130 字，`folder_path` 超过约 130 字时，个别很长名字的文件可能有别的程序打不开。
 - **再次导出**：内容没变的文件不重写；工程里已经没有的、清单里列出的旧文件删掉。只动清单里的文件。以下情况拒绝且什么都不写：文件夹非空又没有清单；清单属于另一个工程（按工程路径判断，没保存过的工程只认同一次打开）；清单里有越界路径或链接；要写的位置已有清单以外的文件。
-- **失败**：某页、某个模块或资源读不出来时其余照常导出，返回 `failed` 列出，并保留该目录里上次导出的旧文件。被杀毒软件拦下的文件（例如资源里放的 exe）同样列入 `failed`。切换或关闭工程、停止服务时中止。写文件出错时说明写到了哪里，下次导出到同一文件夹可以接着做。
+- **失败**：某页、某个模块或资源读不出来时其余照常导出，返回 `failed` 列出，并保留该目录里上次导出的旧文件。被杀毒软件拦下的文件（例如资源里放的 exe）同样列入 `failed`。没写出来的图片、声音在 `清单.txt` 里注明“状态: 没有写出”。切换或关闭工程、停止服务、IDE 一直忙时中止。中止或写文件出错时说明写到了哪里，下次导出到同一文件夹可以接着做。
 - **取舍**：文本先全部读完再写；图片和声音可达 128 MB，IDE 是 32 位进程，因此逐个读、逐个写，导出期间改过的资源以写到它时的内容为准。
 - **返回**：`folder`、各类文件个数 `files`、`total_bytes`、`added`/`updated`/`removed`/`unchanged`、`failed`、`elapsed_ms`。
 - **隐私**：有密码的工程导出后是明文；长文本常量可能含账号密钥；`引用.txt` 有本机路径。公开前要检查。

@@ -120,6 +120,7 @@ Workspace::WriteResult Workspace::AddPage(bool is_class, const std::string& name
         "页面有没有建出来不确定，重试前先用 list_pages 或请用户看程序树确认",
         [&] {
             return main_thread_.Call([&] {
+                project::GetIdentity();    // 不能访问时在碰撤销记录之前就抛出
                 project::UndoPoint point;  // 新建和检查语句要合成一步，见 page_writer.h
                 project::AddResult added = project::AddPage(page);
                 if (added.matched) {

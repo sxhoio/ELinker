@@ -243,7 +243,7 @@ void TestLifecycle(const wchar_t* path, const std::string& project) {
     CHECK(library.notify(NL_ADD_NEW_ELEMENT, NAN_NEW_SUB, 0) == 0);
 
     const auto info = CallWhile(port, "get_current_eide_info", true).Json()["result"]["structuredContent"];
-    CHECK(info["port"] == port && info["project_path"] == project && info["plugin_version"] == "1.5.4");
+    CHECK(info["port"] == port && info["project_path"] == project && info["plugin_version"] == "1.5.5");
     CHECK(info["ide_supported"] == false && info["ide_sha256"].get<std::string>().size() == 64);
     CHECK(info["window_title"].get<std::string>().starts_with("易语言 - "));
 

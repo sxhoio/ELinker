@@ -28,8 +28,12 @@ struct Error : std::runtime_error {
         kChanged,      // 页的内容和调用者以为的不同，没有做任何改动
         kFailed,       // IDE 执行失败
     };
-    Error(Reason reason, const std::string& message) : std::runtime_error(message), reason(reason) {}
+    Error(Reason reason, const std::string& message, bool brief = false)
+        : std::runtime_error(message), reason(reason), brief(brief) {}
     const Reason reason;
+    // 只会是 kBusy：请求从别的消息循环进来，又看不出是对话框、菜单这些要等用户的情况，多半一会儿就好。
+    // 同一个任务里第一次访问工程就会抛出，所以什么都没做，可以整个重来。MainThread 会自己再试。
+    const bool brief;
 };
 
 // 核对主程序的 SHA-256 和用到的每个内部入口，全部一致才启用。返回空表示已启用，否则是停用的原因。

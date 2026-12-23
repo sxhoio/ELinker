@@ -23,6 +23,9 @@ struct MainThreadStopped : std::exception {};
 // 可以超过一分钟。对方早就放弃了，这时再写进去，AI 会以为没写成。所以动手之前最后确认一次对方还在等。
 class RequestScope {
 public:
+    // 一次请求里，IDE 短暂忙时总共最多等多久。
+    static constexpr std::chrono::milliseconds kBriefWait{2000};
+
     // connected 报告对方还连着没有，会在主线程调用，要很快返回。limit 是从现在起最晚多久可以动手。
     explicit RequestScope(FunctionRef<bool()> connected, std::chrono::milliseconds limit = std::chrono::seconds(30))
         : connected_(connected), deadline_(std::chrono::steady_clock::now() + limit) {
@@ -49,6 +52,7 @@ private:
     const FunctionRef<bool()> connected_;
     const std::chrono::steady_clock::time_point deadline_;
     bool confirm_ = false;
+    std::optional<std::chrono::milliseconds> patience_;  // 还能等多久，空表示还没等过
 };
 
 // 把工作派到 IDE 主线程执行。构造、析构、Stop 都必须在主线程调用。
@@ -58,12 +62,16 @@ private:
 class MainThread {
 public:
     // ide_window 被禁用说明开着模态框，期间不执行任务。
-    MainThread(HWND ide_window, std::chrono::milliseconds timeout);
+    // brief_wait 是 IDE 短暂忙时一次请求总共最多等多久，只有测试会改短。
+    MainThread(HWND ide_window, std::chrono::milliseconds timeout,
+               std::chrono::milliseconds brief_wait = RequestScope::kBriefWait);
     ~MainThread();
     MainThread(const MainThread&) = delete;
     MainThread& operator=(const MainThread&) = delete;
 
     // 在其他线程调用。返回 work 的结果，work 抛出的异常原样抛出。
+    // 例外：work 抛出 project::Error 而且 brief 为 true 时，说明什么都没做，在调用线程里等一会儿再执行一次，
+    // 等满 brief_wait、请求方断开或者服务停止就放弃。
     template <class Work>
     auto Call(Work work) {
         std::optional<std::invoke_result_t<Work>> result;
@@ -91,12 +99,15 @@ private:
     };
 
     void Run(FunctionRef<void()> work);
+    // 排一次队。request 不为空时，执行前先确认请求方还在等。
+    void RunOnce(FunctionRef<void()> work, const RequestScope* request, std::chrono::milliseconds timeout);
     void Wake();  // 让主线程来取任务。要先拿到 mutex_
     void RunJobs(void* const* frame);
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 
     const HWND ide_window_;
     const std::chrono::milliseconds timeout_;
+    const std::chrono::milliseconds brief_wait_;
     HWND window_ = nullptr;
     bool running_ = false;  // 这两项只在主线程使用
     std::function<void()> after_job_;

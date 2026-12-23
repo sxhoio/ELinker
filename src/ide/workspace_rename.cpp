@@ -436,6 +436,7 @@ bool Workspace::WriteRenamed(const Target& page, const std::string& old_raw, con
     try {
         std::vector<std::string> notes;
         outcome = main_thread_.Call([&] {
+            project::GetIdentity();    // 不能访问时在碰撤销记录之前就抛出
             project::UndoPoint point;  // 改名和写入各提交一次，后一次失败时要一起退回
             project::RenameOutcome renamed = project::Rename(prepared.request);
             if (dry_run) {

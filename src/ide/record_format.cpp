@@ -322,7 +322,7 @@ const char* FormatOf(std::string_view file) {
             return magic.format;
         }
     }
-    return "未知";
+    return "unknown";
 }
 
 }  // namespace record_format

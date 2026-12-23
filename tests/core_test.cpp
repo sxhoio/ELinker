@@ -11,6 +11,7 @@
 #include "check.h"
 #include "background.h"
 #include "hash.h"
+#include "ide/project.h"
 #include "ide_title.h"
 #include "main_thread.h"
 #include "mcp_service.h"
@@ -126,6 +127,95 @@ std::thread CallFromWorker(MainThread& main_thread, std::atomic<int>& executed, 
     });
 }
 
+// IDE 短暂忙：任务什么都没做就抛出 brief，由等待的线程过一会儿再试。
+void TestBriefBusy(HWND window) {
+    constexpr auto kWait = 200ms;  // 产品里是 RequestScope::kBriefWait，测试缩短
+    MainThread main_thread(window, 5s, kWait);
+    struct Tried {
+        std::string text;
+        int attempts = 0;  // 主线程上执行了几次
+        int written = 0;   // 真正做了几次
+        Clock::duration elapsed{};
+    };
+    std::atomic<bool> connected = true;
+    std::atomic<int> attempts = 0;
+    // 前 failures 次忙。calls 是一次请求里连续访问几次。
+    const auto run = [&](int failures, bool brief, bool in_request, int calls, auto meanwhile,
+                         std::chrono::milliseconds limit = 30s) {
+        Tried tried;
+        std::atomic<bool> finished = false;
+        attempts = 0;
+        std::thread worker([&] {
+            const auto is_connected = [&] { return connected.load(); };
+            std::optional<RequestScope> scope;
+            if (in_request) scope.emplace(is_connected, limit);
+            const auto start = Clock::now();
+            for (int i = 0; i < calls; ++i) {
+                int count = 0;
+                RequestScope::ConfirmNextCall();
+                try {
+                    main_thread.Call([&] {
+                        ++attempts;
+                        if (count++ < failures) {
+                            throw project::Error(project::Error::Reason::kBusy, "忙", brief);
+                        }
+                        return ++tried.written;
+                    });
+                    tried.text += "done ";
+                } catch (const project::Error& error) {
+                    tried.text += std::string(error.what()) + " ";
+                } catch (const MainThreadBusy&) {
+                    tried.text += "busy ";
+                } catch (const MainThreadStopped&) {
+                    tried.text += "stopped ";
+                }
+            }
+            tried.elapsed = Clock::now() - start;
+            finished = true;
+        });
+        meanwhile();
+        CHECK(Pump([&] { return finished.load(); }));
+        worker.join();
+        tried.attempts = attempts;
+        return tried;
+    };
+    const auto nothing = [] {};
+    const auto until_tried = [&] { Pump([&] { return attempts.load() >= 2; }); };
+
+    for (const bool in_request : {false, true}) {
+        const Tried soon = run(1, true, in_request, 1, nothing);  // 一会儿就好：只做一次
+        CHECK(soon.text == "done " && soon.attempts == 2 && soon.written == 1 && soon.elapsed < kWait);
+        const Tried never = run(1 << 30, true, in_request, 1, nothing);  // 一直忙：等满后返回原来的提示
+        CHECK(never.text == "忙 " && never.written == 0 && never.elapsed > kWait - 50ms && never.elapsed < kWait + 500ms);
+    }
+    const Tried other = run(1, false, true, 1, nothing);  // 开着菜单之类，不等
+    CHECK(other.text == "忙 " && other.attempts == 1 && other.written == 0);
+
+    // 一次请求里的几次共用这段时间。
+    const Tried shared = run(1 << 30, true, true, 3, nothing);
+    CHECK(shared.text == "忙 忙 忙 " && shared.elapsed < kWait * 2);
+
+    // 等待期间请求方断开、服务停止，都立即放弃，没有执行过。
+    const Tried gone = run(1 << 30, true, true, 1, [&] { until_tried(); connected = false; });
+    CHECK(gone.text == "忙 " && gone.written == 0 && gone.elapsed < kWait);
+    connected = true;
+    const Tried late = run(1 << 30, true, true, 1, nothing, 100ms);  // 从收到请求起太久了
+    CHECK(late.text == "忙 " && late.written == 0 && late.elapsed < kWait);
+
+    // 再试时开了对话框：不执行，也不超过等待时间。
+    const Tried modal = run(2, true, true, 1, [&] {
+        until_tried();
+        EnableWindow(window, FALSE);
+    });
+    EnableWindow(window, TRUE);
+    CHECK(modal.text == "忙 " && modal.written == 0 && modal.elapsed < kWait + 500ms);
+    Pump([] { return false; }, 100ms);
+    CHECK(modal.written == 0 && attempts == 2);
+
+    const Tried stopped = run(1 << 30, true, true, 1, [&] { until_tried(); main_thread.Stop(); });
+    CHECK(stopped.text == "stopped " && stopped.written == 0 && stopped.elapsed < kWait);
+}
+
 void TestMainThread(HWND window) {
     MainThread main_thread(window, 300ms);
     std::atomic<int> executed = 0;
@@ -200,6 +290,8 @@ void TestMainThread(HWND window) {
         RequestScope::ConfirmNextCall();  // 不是在处理请求，什么都不做
         executed = before;
     }
+
+    TestBriefBusy(window);
 
     // 任务里处理消息时，不能插入另一个任务。
     std::atomic<bool> nested = false, overlapped = false, second_done = false;

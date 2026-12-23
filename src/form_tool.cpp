@@ -192,8 +192,8 @@ constexpr char kReadDescription[] =
     "窗口 启动窗口 50,50,400,300 标题=\"示例\" 事件:创建完毕\n"
     "  分组框 分组框1 16,16,200,88\n"
     "    按钮 按钮1 16,24,80,32 标题=\"确定\" 禁止=真 事件:被单击\n"
-    "组件很多时默认只给概要（detail=outline）并分批（next_offset）。用 components 指名可以看某几个组件的全部属性"
-    "和能绑定的事件。事件子程序叫 _组件名_事件名，在 assembly 这个程序集里。";
+    "组件很多时默认只给概要（detail=outline）并分批（next_offset）。total 只算组件，不含窗口和菜单。"
+    "用 components 指名可以看某几个组件的全部属性和能绑定的事件，菜单也行。事件子程序叫 _组件名_事件名，在 assembly 这个程序集里。";
 
 constexpr char kEditDescription[] =
     "修改窗口。edits 按顺序执行，全部成功或全部不改，是一步撤销；不会自动保存工程。form_hash 用 read_form 返回的。"

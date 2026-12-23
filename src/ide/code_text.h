@@ -62,6 +62,11 @@ std::string ShowMaskedSwitch(std::string_view text);
 // 被屏蔽的流程语句去掉行首行尾空格和屏蔽后的写法，没有屏蔽时返回空。UTF-8 和 GBK 都可以。
 std::string Unmask(std::string_view line);
 
+// 子程序代码的结构对不对。marks 是代码里每个单元的第一个字节，依次排开。
+// 要求流程的开头、分支和结束配对，每个分支里至少有一条语句（空行也算）。IDE 画流程线时认定是这样，不检查，
+// 不符合就访问空指针，在写入以后的下一次重画时崩溃。所以拼好的代码放进工程以前都要过这一关。
+bool IsSoundCode(std::string_view marks);
+
 // 语句开头（屏蔽的“.' ”去掉以后）是不是循环、如果、判断这些成块的流程语句。line 是 UTF-8。
 bool IsBlockStatement(std::string_view line);
 

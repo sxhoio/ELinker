@@ -345,10 +345,22 @@ private:
     mutable std::set<std::string> listed_events_;                 // 写过参数的事件
 };
 
+// 有下级的菜单点了只是展开，分隔条点不到，绑了也不会触发。
+bool CanBeChosen(const std::vector<FormItem>& menus, std::size_t index) {
+    return menus[index].title != "-" && (index + 1 == menus.size() || menus[index + 1].level <= menus[index].level);
+}
+
 void AddMenus(std::string& text, const forms::View& view, const FormApi& api,
-              const std::set<std::uint32_t>* only) {
+              const std::set<std::uint32_t>* only, Detail detail) {
     bool header = false;
-    for (const FormItem& menu : view.form.menus) {
+    std::string available;  // 菜单只有一个事件
+    if (detail == Detail::kFull && api.events && !(only ? only->empty() : view.form.menus.empty())) {
+        if (const std::vector<FormEvent> events = api.events(view, form_format::kMenuType); !events.empty()) {
+            available = "可绑定: " + events.front().name + "()\n";
+        }
+    }
+    for (std::size_t i = 0; i < view.form.menus.size(); ++i) {
+        const FormItem& menu = view.form.menus[i];
         if (only && !only->contains(menu.id)) {
             continue;
         }
@@ -374,6 +386,12 @@ void AddMenus(std::string& text, const forms::View& view, const FormApi& api,
             text += " 事件:被选择";
         }
         text += "\n";
+        if (!available.empty() && CanBeChosen(view.form.menus, i)) {
+            text += std::string(6 + 2 * static_cast<std::size_t>(std::max(menu.level, 0)), ' ') + available;
+            if (!only) {
+                available.clear();  // 没有指名时菜单可能很多，都一样，只写一次
+            }
+        }
     }
 }
 
@@ -518,7 +536,7 @@ Page Render(const forms::View& view, const Options& options, const FormApi& api)
         page.text = head + "（续）\n";
     }
     if (begin == 0) {
-        AddMenus(page.text, view, api, options.components.empty() ? nullptr : &menus);
+        AddMenus(page.text, view, api, options.components.empty() ? nullptr : &menus, page.detail);
     }
 
     // 组件
@@ -732,7 +750,8 @@ void ParseRest(Cursor& cursor, const std::string& component, forms::Properties& 
     }
 }
 
-std::vector<forms::Menu> Menus(const std::vector<Line>& lines, std::vector<std::string>* events) {
+std::vector<forms::Menu> Menus(std::vector<Line> lines, std::vector<std::string>* events) {
+    std::erase_if(lines, [](const Line& line) { return line.text.starts_with("可绑定:"); });
     std::vector<forms::Menu> menus;
     for (const Line& line : lines) {
         Cursor cursor{line.text, line.number};
@@ -797,7 +816,7 @@ std::vector<forms::Menu> ParseMenu(std::string_view text) {
     if (!lines.empty() && lines.front().text == "菜单") {
         lines.erase(lines.begin());
     }
-    return Menus(lines, nullptr);
+    return Menus(std::move(lines), nullptr);
 }
 
 Parsed Parse(std::string_view text, const std::string& form) {
@@ -828,7 +847,7 @@ Parsed Parse(std::string_view text, const std::string& form) {
                 menu_lines.push_back(lines[++i]);
             }
             std::vector<std::string> selected;
-            push(forms::SetMenus{Menus(menu_lines, &selected)}, line.number);
+            push(forms::SetMenus{Menus(std::move(menu_lines), &selected)}, line.number);
             for (std::string& name : selected) {
                 binds.emplace_back(forms::BindEvent{std::move(name), "被选择"}, line.number);
             }

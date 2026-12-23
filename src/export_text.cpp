@@ -116,7 +116,8 @@ std::string Resources(const std::vector<Resource>& resources) {
     for (const Resource& resource : resources) {
         text += (text.empty() ? "" : "\n") + std::string("[资源] ") + resource.file + "\n名称: " + resource.name +
                 "\n格式: " + resource.format + "\n大小: " + std::to_string(resource.size) + "\n公开: " +
-                (resource.is_public ? "是" : "否") + "\n备注: " + OneLine(resource.comment) + "\n";
+                (resource.is_public ? "是" : "否") + "\n备注: " + OneLine(resource.comment) + "\n" +
+                (resource.missing ? "状态: 没有写出\n" : "");
     }
     return text;
 }

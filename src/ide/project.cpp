@@ -44,6 +44,36 @@ void Fail(const char* action, DWORD code, bool fatal) {
     throw Error(Reason::kDisabled, message);
 }
 
+namespace {
+
+// 用户开着对话框、菜单之类，要等他做完。没有这种情况时返回空。
+const char* WaitingForUser() {
+    const void* frame = At<const void*>(kMainFrame);
+    const HWND window = frame ? Field<HWND>(frame, 0x1C) : nullptr;
+    if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) {
+        return "IDE 主窗口还没有准备好，或者不是在主线程调用";
+    }
+    if (!IsWindowEnabled(window)) {
+        return "IDE 正开着对话框，请关掉后重试";
+    }
+    GUITHREADINFO gui{.cbSize = sizeof(gui)};
+    if (GetGUIThreadInfo(GetCurrentThreadId(), &gui) &&
+        gui.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) {
+        return "IDE 正打开菜单或拖动窗口，请稍后重试";
+    }
+    if (At<int>(kPreviewForm) != 0) {
+        return "IDE 正在预览窗口，请退出预览后重试";
+    }
+    return nullptr;
+}
+
+bool Working() {
+    return At<int>(kUndoTransaction) != -1 || At<int>(kParsing) != 0 || At<int>(kStaticCompiling) != 0 ||
+           At<int>(kPackageCompiling) != 0;
+}
+
+}  // namespace
+
 void CheckAccess() {
     if (!g_enabled) {
         throw Error(Reason::kDisabled, "没有通过主程序核对，读写功能没有启用");
@@ -52,29 +82,16 @@ void CheckAccess() {
         throw Error(Reason::kDisabled, "之前发生过严重错误，读写功能已停用。请保存工程并重新启动易语言");
     }
     if (!g_from_main_loop) {
-        throw Error(Reason::kBusy, "IDE 正在打开工程，或者正在执行别的操作，请等几秒再试");
+        throw Error(Reason::kBusy, "IDE 正在打开工程，或者正在执行别的操作，请等几秒再试",
+                    !WaitingForUser() && !Working());
     }
-    const void* frame = At<const void*>(kMainFrame);
-    const HWND window = frame ? Field<HWND>(frame, 0x1C) : nullptr;
-    if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) {
-        throw Error(Reason::kBusy, "IDE 主窗口还没有准备好，或者不是在主线程调用");
-    }
-    if (!IsWindowEnabled(window)) {
-        throw Error(Reason::kBusy, "IDE 正开着对话框，请关掉后重试");
-    }
-    GUITHREADINFO gui{.cbSize = sizeof(gui)};
-    if (GetGUIThreadInfo(GetCurrentThreadId(), &gui) &&
-        gui.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) {
-        throw Error(Reason::kBusy, "IDE 正打开菜单或拖动窗口，请稍后重试");
-    }
-    if (At<int>(kPreviewForm) != 0) {
-        throw Error(Reason::kBusy, "IDE 正在预览窗口，请退出预览后重试");
+    if (const char* const problem = WaitingForUser()) {
+        throw Error(Reason::kBusy, problem);
     }
     if (!(Field<std::uint32_t>(kProject, kFlags) & 1)) {
         throw Error(Reason::kNoProject, "IDE 没有打开工程");
     }
-    if (At<int>(kUndoTransaction) != -1 || At<int>(kParsing) != 0 || At<int>(kStaticCompiling) != 0 ||
-        At<int>(kPackageCompiling) != 0) {
+    if (Working()) {
         throw Error(Reason::kBusy, "IDE 正在编辑或编译工程，请稍后重试");
     }
 }

@@ -12,6 +12,7 @@
 #include "compile/ide_run.h"
 #include "compile/output_file.h"
 #include "ide/gbk.h"
+#include "ide/project.h"
 #include "main_thread.h"
 #include "text.h"
 
@@ -75,7 +76,7 @@ void Compile(const Request& request, const Host& host, Result& result) {
     IdeOutcome outcome;
     std::exception_ptr error;
     RequestScope::ConfirmNextCall();  // 编译会占住 IDE 很久，还会覆盖输出文件，没人等就不要开始
-    host.on_main_thread([&] {
+    const auto work = [&] {
         const Clock::time_point begin = Clock::now();
         try {
             const Target own = ProjectTarget();
@@ -88,12 +89,22 @@ void Compile(const Request& request, const Host& host, Result& result) {
             outcome = CompileInIde(file->temporary_path(), target, static_link, host);
             result.target = target;
             result.static_link = static_link;
+        } catch (const project::Error& busy) {
+            if (busy.brief) {
+                throw;  // 还没有开始编译，MainThread 过一会儿再试
+            }
+            error = std::current_exception();
         } catch (...) {
             error = std::current_exception();  // 不能让异常穿过 IDE 的消息循环
         }
         result.main_thread_ms = static_cast<int>(
             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin).count());
-    });
+    };
+    try {
+        host.on_main_thread(work);
+    } catch (const project::Error& busy) {
+        throw Error(busy.what());  // 一直没等到
+    }
     if (error) {
         std::rethrow_exception(error);
     }

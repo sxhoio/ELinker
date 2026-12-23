@@ -25,6 +25,12 @@ bool IsDeclaration(std::string_view line, std::string_view keyword) {
     return line.starts_with(keyword) && (line.size() == keyword.size() || line[keyword.size()] == ' ');
 }
 
+// rest 是一行里关键字后面的部分：这个关键字是不是到这里为止。IDE 也认紧跟着的全角左括号。
+bool EndsWord(std::string_view rest) {
+    return rest.empty() || rest.front() == ' ' || rest.front() == '(' || rest.starts_with("\xEF\xBC\x88") ||
+           rest.starts_with("\xA3\xA8");  // UTF-8 和 GBK 的全角左括号
+}
+
 std::string_view Trim(std::string_view text) {
     const auto first = text.find_first_not_of(' ');
     return first == std::string_view::npos ? std::string_view() : text.substr(first, text.find_last_not_of(' ') - first + 1);
@@ -106,8 +112,7 @@ Word WordOf(std::string_view line) {
     const std::string_view plain = unmasked.empty() ? line : std::string_view(unmasked);
     for (const Keyword& keyword : kKeywords) {
         for (const std::string& name : {std::cref(keyword.utf8), std::cref(keyword.gbk)}) {
-            if (plain.starts_with(name) &&
-                (plain.size() == name.size() || plain[name.size()] == ' ' || plain[name.size()] == '(')) {
+            if (plain.starts_with(name) && EndsWord(plain.substr(name.size()))) {
                 return keyword.word;
             }
         }
@@ -743,6 +748,16 @@ std::size_t SpaceRun(std::string_view line, std::size_t begin, bool& wide) {
     return end - begin;
 }
 
+// 逗号前、左括号后、右括号前的空格，IDE 写入时会去掉，预览里也不留。
+bool DroppedByIde(std::string_view line, std::size_t begin, std::size_t end) {
+    const std::string_view before = line.substr(0, begin);
+    const std::string_view after = line.substr(end);
+    const auto starts = [&](std::string_view half, std::string_view wide) {
+        return after.starts_with(half) || after.starts_with(wide);
+    };
+    return before.ends_with("(") || before.ends_with("\xA3\xA8") || starts(",", "\xA3\xAC") || starts(")", "\xA3\xA9");
+}
+
 // 一行里行首以外的部分。引号不配对时返回空。
 std::optional<std::string> NarrowInside(std::string_view line) {
     const std::size_t remark = names::RemarkBegin(line);
@@ -759,7 +774,10 @@ std::optional<std::string> NarrowInside(std::string_view line) {
             if (wide && InCode(line, i)) {
                 const std::size_t end = i + run;
                 result.append(line.substr(copied, i - copied));
-                result += end == line.size() ? "" : end == remark && !fields ? "  " : " ";
+                result += end == line.size()           ? ""
+                          : end == remark && !fields   ? "  "
+                          : DroppedByIde(line, i, end) ? ""
+                                                       : " ";
                 copied = end;
             }
             i += run;
@@ -779,8 +797,7 @@ bool StartsWithWord(std::string_view line, std::initializer_list<std::string_vie
     const std::string unmasked = Unmask(line);
     const std::string_view plain = unmasked.empty() ? Trim(line) : std::string_view(unmasked);
     return std::ranges::any_of(words, [&](std::string_view word) {
-        return plain.starts_with(word) &&
-               (plain.size() == word.size() || plain[word.size()] == ' ' || plain[word.size()] == '(');
+        return plain.starts_with(word) && EndsWord(plain.substr(word.size()));
     });
 }
 
@@ -818,6 +835,13 @@ std::string CheckMasks(std::string_view old_text, std::string_view new_text) {
             return At(number) + "的“.' " + unmasked.substr(1) + "”要写成“" + unmasked + "”：屏蔽整块时，“.否则”“.默认”“.如果结束”"
                    "“.如果真结束”“.判断结束”这几种行都不加屏蔽号，IDE 不能屏蔽它们；其他行照常逐行屏蔽";
         }
+        // 全角左括号前面只有名称时，才是语句自己的括号；参数和注释里的不管。
+        const std::size_t wide = unmasked.find("\xEF\xBC\x88");
+        const std::string_view word = Trim(std::string_view(unmasked).substr(0, wide));
+        if (!unmasked.empty() && !old_masked.contains(unmasked) && wide != std::string::npos &&
+            word.find_first_of(" ('") == std::string_view::npos && IsBlockStatement(word)) {
+            return At(number) + "的“.' " + unmasked.substr(1) + "”用了全角括号“（”，屏蔽的流程语句要用半角括号“(”";
+        }
         if (!unmasked.empty() && !old_masked.contains(unmasked) && !IsBlockStatement(line)) {
             const std::string statement = unmasked.substr(1);
             return At(number) + "的“.' " + statement + "”不能这样屏蔽：开头的“.' ”只能屏蔽流程语句（如果、判断、循环）。" +
@@ -828,6 +852,49 @@ std::string CheckMasks(std::string_view old_text, std::string_view new_text) {
 }
 
 }  // namespace
+
+bool IsSoundCode(std::string_view marks) {
+    // 必须挨在一起的两个标记。
+    const auto joined = [](char first, char second) {
+        constexpr std::string_view kPairs[] = {"\x6D\x6E", "\x53\x6E", "\x53\x6F", "\x51\x72",
+                                               "\x52\x73", "\x54\x74", "\x55\x71"};
+        return std::ranges::any_of(kPairs, [&](std::string_view pair) { return pair[0] == first && pair[1] == second; });
+    };
+    std::string open;  // 还没结束的流程，记它接下来应该出现的分界
+    char previous = 0;
+    for (std::size_t i = 0; i < marks.size(); ++i) {
+        const char mark = marks[i];
+        const char next = i + 1 < marks.size() ? marks[i + 1] : '\0';
+        if (mark >= 0x50 && mark <= 0x55) {  // 分界：0x50 是“否则”，0x53 是一个“判断”分支的末尾，其他是整个流程的末尾
+            const bool empty = previous == 0x6B || previous == 0x50 || previous == 0x6E || previous == 0x6F;
+            if (empty || open.empty() || open.back() != mark || (mark != 0x50 && !joined(mark, next))) {
+                return false;
+            }
+            if (mark == 0x50) {
+                open.back() = 0x51;
+            } else if (mark == 0x53) {
+                open.back() = next == 0x6F ? 0x54 : 0x53;
+            } else {
+                open.pop_back();
+            }
+        } else if (mark == 0x6B) {  // 如果
+            open += '\x50';
+        } else if (mark == 0x6C) {  // 如果真
+            open += '\x52';
+        } else if (mark == 0x70) {  // 循环首
+            open += '\x55';
+        } else if (mark == 0x6D) {  // 判断开始
+            open += '\x53';
+            if (!joined(mark, next)) {
+                return false;
+            }
+        } else if (mark != 0x6A && !joined(previous, mark)) {
+            return false;  // 分支和结束的标记，没有跟在自己的分界后面
+        }
+        previous = mark;
+    }
+    return !marks.empty() && open.empty();
+}
 
 bool IsBlockStatement(std::string_view line) {
     return StartsWithWord(line, {".如果", ".如果真", ".否则", ".如果结束", ".如果真结束", ".判断开始", ".判断", ".默认",

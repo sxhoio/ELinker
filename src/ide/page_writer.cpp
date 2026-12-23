@@ -812,6 +812,20 @@ std::optional<Units> SplitCode(std::string_view code) {
     return begin == code.size() ? std::optional(std::move(units)) : std::nullopt;
 }
 
+// 代码的结构 IDE 能不能接受，见 code_text::IsSoundCode。
+bool IsSound(std::string_view code) {
+    std::string marks;
+    for (std::size_t at = 0; at < code.size();) {
+        const char mark = code[at];
+        marks += mark;
+        at += IsStatement(mark) ? static_cast<std::size_t>(GetUnitSize(&code[at])) : 1;
+        if (at > code.size()) {
+            return false;
+        }
+    }
+    return code_text::IsSoundCode(marks);
+}
+
 // 从 statement 开始的被屏蔽的程序块，它里面的语句占多少字节。不是这种语句时为 0。
 //
 // 整块屏蔽是 IDE 的功能，和给流程语句加屏蔽不同：语句保持原样，只是不显示、不编译。IDE 输出文本时，
@@ -943,7 +957,8 @@ struct Composed {
 };
 
 // 拼出子程序的新代码：parsed 是 IDE 解析新文本得到的，流程的结构以它为准；没改的语句用原来的数据；空行按要求补齐。
-// target 是代码要放进去的子程序。行数对不上时返回空。
+// target 是代码要放进去的子程序。行数对不上时返回空；结构不完整时也返回空，说明有的行我们和 IDE 认成了不同的语句，
+// 空行没有补在 IDE 要求的地方。这时工程里留的是 IDE 自己解析出来的，由调用者核对内容、不一样就退回。
 std::optional<Composed> Compose(std::string_view parsed, const std::vector<CodeLine>& lines, const OldSubs& old,
                                 const Slot& target) {
     const std::optional<Units> units = SplitCode(parsed);
@@ -1010,6 +1025,9 @@ std::optional<Composed> Compose(std::string_view parsed, const std::vector<CodeL
             Field<std::uint32_t>(&result.code[ends[i] - (unit.end - unit.statement)], kStatementId) =
                 static_cast<std::uint32_t>(ends[i + static_cast<std::size_t>(block->second)] - ends[i]);
         }
+    }
+    if (!IsSound(result.code)) {
+        return std::nullopt;
     }
     return result;
 }
@@ -1081,6 +1099,19 @@ std::string MaskFlows(void* editor, const Slot& slot, const std::vector<int>& li
     return {};
 }
 
+// 第 index 个子程序的流程语句 IDE 解析不出完整的结构，说明是哪里不对。text 是整页内容。
+std::string FlowProblem(const std::string& text, std::size_t index) {
+    const std::vector<std::vector<code_text::BodyLine>> bodies = code_text::Bodies(text, false);
+    for (const code_text::BodyLine& line : index < bodies.size() ? bodies[index] : std::vector<code_text::BodyLine>()) {
+        const std::string statement = GbkToUtf8(line.text);
+        if (statement.starts_with('.') && !code_text::IsBlockStatement(statement)) {
+            return "第 " + std::to_string(line.line) + " 行的“" + statement + "”IDE 不认识，没有修改。"
+                   "以点开头的只能是流程语句，名称后面是括号，例如“.如果 (甲 ＝ 1)”";
+        }
+    }
+    return "流程语句没有配对，没有修改。请检查每个“.如果”“.如果真”“.判断开始”和循环有没有自己的分支和结束行，顺序对不对";
+}
+
 // 代码页里的一处改动，下标都从 BlockChange 的第一个子程序数起。
 struct SubStep {
     Range removed;                     // 去掉哪几个子程序。换语句时只有一个
@@ -1143,6 +1174,14 @@ std::vector<SubStep> PlanSteps(const BlockChange& change, std::vector<SubChange>
                     line.source_line = static_cast<int>(found - body.begin());
                 }
             }
+        }
+    }
+
+    // 流程没有配对，或者有的行 IDE 不认识时，它解析出来的结构也可能是坏的，放进工程就会崩溃。
+    for (std::size_t j = 0; j < subs.size(); ++j) {
+        if (!subs[j].unchanged && !IsSound(CodeOf(parsed.sub(static_cast<int>(j))))) {
+            problem = FlowProblem(wanted, static_cast<std::size_t>(change.first) + j);
+            return {};
         }
     }
 
@@ -1943,6 +1982,12 @@ void RestoreBlankLines(entries::Package& package, const std::string& source) {
             auto& buffer = Field<entries::Buffer>(sub, kCode);
             entries::FreeBuffer(&buffer);
             entries::AppendBuffer(&buffer, code->code.data(), static_cast<int>(code->code.size()));
+            entries::RebuildIndexes(sub, -1);
+        } else if (!IsSound(CodeOf(sub))) {
+            // IDE 自己解析出来的也是坏的，不能放进工程。换成一条空语句，核对时内容不同，就会撤销。
+            auto& buffer = Field<entries::Buffer>(sub, kCode);
+            entries::FreeBuffer(&buffer);
+            entries::AppendBuffer(&buffer, kBlankStatement, static_cast<int>(sizeof(kBlankStatement)));
             entries::RebuildIndexes(sub, -1);
         }
     }

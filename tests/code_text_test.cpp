@@ -312,6 +312,11 @@ void TestNarrowSpaces() {
     CHECK(narrow(L"\u3000甲\n\u3000乙", L"\u3000甲") == ToUtf8(L"\u3000甲\n乙"));
     CHECK(narrow(L".局部变量 甲,\u3000整数型, , \"0\", 备注\u3000甲, 乙") == ToUtf8(L".局部变量 甲, 整数型, , \"0\", 备注\u3000甲, 乙"));
     CHECK(narrow(L"\u3000.' 如果真 (甲\u3000＝ 1)") == ToUtf8(L".' 如果真 (甲 ＝ 1)"));
+    // 逗号前、括号内侧由全角空格换来的空格不留；本来写的半角空格和文本里的全角空格不动。
+    CHECK(narrow(L"甲 (\u3000乙\u3000, 丙\u3000)") == ToUtf8(L"甲 (乙, 丙)"));
+    CHECK(narrow(L"甲 (\u3000“\u3000,\u3000”\u3000\u3000，\u3000丙)") == ToUtf8(L"甲 (“\u3000,\u3000”， 丙)"));
+    CHECK(narrow(L"甲\u3000( 乙 , 丙 )") == ToUtf8(L"甲 ( 乙 , 丙 )"));
+    CHECK(narrow(L"甲 (\u3000)  ' (\u3000)") == ToUtf8(L"甲 ()  ' (\u3000)"));
     CHECK(code_text::IsBlockStatement(ToUtf8(L".' 如果真 (甲)")) && !code_text::IsBlockStatement(ToUtf8(L".调试输出 (甲)")));
 }
 
@@ -326,6 +331,28 @@ void TestMaskedStatement() {
     CHECK(problem.find(ToUtf8(L"“.' 调试输出 (临时文本)”")) != std::string::npos &&
           problem.find(ToUtf8(L"写成“' 调试输出 (临时文本)”")) != std::string::npos);
     CHECK(plan(L"返回 ()\n", L".' 计次循环首 (2, )\n.' 计次循环尾 ()\n返回 ()\n").empty());
+    // 屏蔽的流程语句用了全角括号：说明要用半角的。
+    for (const wchar_t* line : {L".' 如果真（真）", L".' 如果真 （真）", L".' 如果（真）", L".' 计次循环首（2, ）"}) {
+        const std::wstring text = std::wstring(line) + L"\n返回 ()\n";
+        CHECK(plan(L"返回 ()\n", text.c_str()).find(ToUtf8(L"要用半角括号")) != std::string::npos);
+    }
+    // 参数的文本和注释里有全角括号没有关系。
+    for (const wchar_t* line : {L".' 如果真 (甲 ＝ “（”)", L".' 如果真 (真)  ' 说明（一）", L".' 如果真(取（甲）)"}) {
+        const std::wstring text = std::wstring(line) + L"\n.如果真结束\n返回 ()\n";
+        CHECK(plan(L"返回 ()\n", text.c_str()).empty());
+    }
+    CHECK(plan(L"返回 ()\n", L".' 认不出的（）\n返回 ()\n").find(ToUtf8(L"不能这样屏蔽")) != std::string::npos);
+    // 没屏蔽的全角括号 IDE 认得，空行要和半角的一样安排。
+    {
+        project::PageChange half, full;
+        const auto text = [&](const wchar_t* body) { return head + ToUtf8(body); };
+        CHECK(code_text::PlanChange(project::PageType::kCode, text(L"返回 ()\n"),
+                                    text(L".如果 (真)\n.否则\n.如果结束\n返回 ()\n"), half).empty());
+        CHECK(code_text::PlanChange(project::PageType::kCode, text(L"返回 ()\n"),
+                                    text(L".如果（真)\n.否则\n.如果结束\n返回 ()\n"), full).empty());
+        CHECK(!half.blocks.subs.empty() && full.blocks.subs.size() == half.blocks.subs.size() &&
+              full.blocks.subs[0].lines.size() == half.blocks.subs[0].lines.size());
+    }
     CHECK(plan(L".' 认不出的 ()\n", L".' 认不出的 ()\n返回 ()\n").empty());
     // “否则”“默认”和三种结束行不能屏蔽，报错里要有正确的写法。
     for (const wchar_t* word : {L"否则", L"默认", L"如果结束", L"如果真结束", L"判断结束"}) {
@@ -373,7 +400,26 @@ void TestFindInLines() {
     CHECK((columns == std::map<int, int>{{1, 0}, {2, 0}}));
 }
 
+// 代码的结构：配对，每个分支至少有一条语句。
+void TestSoundCode() {
+    const auto sound = [](std::string_view marks) { return code_text::IsSoundCode(marks); };
+    CHECK(sound("\x6A") && !sound(""));
+    CHECK(sound("\x6B\x6A\x50\x6A\x51\x72\x6A"));
+    CHECK(!sound("\x6B\x50\x6A\x51\x72\x6A") && !sound("\x6B\x6A\x50\x51\x72\x6A"));  // 1.5.4 写入后崩溃的样子
+    CHECK(sound("\x6D\x6E\x6A\x53\x6E\x6A\x53\x6F\x6A\x54\x74"));
+    CHECK(!sound("\x6D\x6E\x53\x6E\x6A\x53\x6F\x6A\x54\x74") && !sound("\x6D\x6E\x6A\x53\x6F\x54\x74") &&
+          !sound("\x6D\x6E\x6A\x54\x74") && !sound("\x6E\x6A\x53\x6F\x6A\x54\x74"));
+    CHECK(sound("\x6C\x52\x73\x6A") && sound("\x70\x55\x71"));  // 空的“如果真”和循环可以没有语句
+    CHECK(sound("\x70\x6B\x6C\x52\x73\x6A\x50\x6A\x51\x72\x55\x71"));
+    // 多余、缺少、错位的标记。
+    for (const std::string_view bad : {"\x6A\x51\x72", "\x72", "\x6B\x6A\x50\x6A", "\x6C\x6A", "\x70\x6C\x55\x71\x52\x73",
+                                       "\x6C\x52\x72", "\x6C\x55\x71", "\x6D\x6A", "\x6A\x40", "\x6B\x6A\x51\x72"}) {
+        CHECK(!sound(bad));
+    }
+}
+
 int main() {
+    TestSoundCode();
     TestFindInLines();
     TestRemarkBegin();
     TestNarrowSpaces();

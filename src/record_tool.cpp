@@ -123,7 +123,7 @@ json DeleteResource(Workspace& workspace, const json& arguments) {
 constexpr WorkspaceTool kTools[] = {
     {"read_constants", "读取常量",
      "列出工程里的常量：名称、类型、值、备注和 item_hash；public 只在公开时出现。item_hash 只用于 write_constants。"
-     "超过 100 个字的文本默认只给开头 100 字，length 是全文字数；要全文时用 full，最好同时用 filter 限定。"
+     "超过 100 个字的文本默认只给开头 100 字，length 是全文字数（常量页的 <文本长度: N> 是 GBK 字节数，换行算 2）；要全文时用 full，最好同时用 filter 限定。"
      "type 为 invalid 表示填的内容 IDE 不认识。代码里用“#名称”引用。",
      R"({"additionalProperties":false,"type":"object","properties":{
        "filter":{"description":"只列出名称匹配的常量。* 代表任意多个字符，? 代表一个字符，不区分英文大小写","type":"string"},
@@ -131,7 +131,7 @@ constexpr WorkspaceTool kTools[] = {
      ReadConstants, kRecordConflict},
     {"write_constants", "写入常量",
      "新增、修改、删除常量，含长文本常量。一批改动要么全部成功，要么全部不改，是一步撤销；不保存工程。"
-     "修改和删除已有常量要带 item_hash，对不上时不改，错误里带有最新内容。"
+     "修改和删除已有常量要带 item_hash，有一项对不上就都不改，错误里带有最新内容。"
      "要改值或改名就直接改，不要先删再加，否则旧引用以后不会跟着改名。"
      "改名：编译检查过的代码会自动用新名称。但某个子程序只要被工具写过、还没编译，它里面所有的引用都不会跟着改名，"
      "包括原来编译过的行。改名后用 search_code 搜一遍“#旧名称”。"
@@ -151,7 +151,7 @@ constexpr WorkspaceTool kTools[] = {
      WriteConstants, kChanges | kNeedsNoDialog | kRecordConflict},
     {"list_resources", "列出图片和声音",
      "列出工程里的图片和声音：名称、大小（字节）、按文件头识别的真实格式、备注和 item_hash。"
-     "里面可以放任意文件。format 为 image_list 的是图片组，只能列出和导出。"
+     "里面可以放任意文件。format 为 image_list 的是图片组，只能列出和导出；unknown 是认不出。"
      "item_hash 由名称、公开状态、备注和内容一起算出，不是文件的 SHA-256，只能交给 add_resource 和 delete_resource。",
      R"({"additionalProperties":false,"type":"object","properties":{
        "type":{"description":"只列图片或声音。默认都列","enum":["picture","sound"],"type":"string"}}})",

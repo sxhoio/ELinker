@@ -58,7 +58,7 @@ struct Resource {
     project::PageType type;           // kPicture 或 kSound
     std::string name;
     std::uint32_t size;
-    std::string format;               // 按文件头识别，例如“png”；图片组是“image_list”，它只能列出和导出；认不出时是“未知”
+    std::string format;               // 按文件头识别，例如“png”；图片组是“image_list”，它只能列出和导出；认不出时是“unknown”
     bool is_public;
     std::string comment;
     std::string hash;                 // 连同名称、备注和内容的 SHA-256，替换和删除时要带上

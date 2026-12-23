@@ -95,11 +95,13 @@ records::Resource ToResource(PageType type, const record_format::Record& record,
             (record.flags & record_format::kPublic) != 0, GbkToUtf8(record.comment), checks::Sha256(content)};
 }
 
-// hash 对不上时，和代码一样把最新的内容带给调用者。
-[[noreturn]] void ThrowConflict(const std::string& name, std::string text, const std::string& hash, bool has_hash) {
+// hash 对不上时，和代码一样把最新的内容带给调用者。batch 表示同一批里还有别的项。
+[[noreturn]] void ThrowConflict(const std::string& name, std::string text, const std::string& hash, bool has_hash,
+                                bool batch = false) {
+    const std::string unchanged = batch ? "这一批的所有项都没有修改" : "没有修改";
     throw Workspace::Conflict(
-        has_hash ? "“" + name + "”的内容已经变了，没有修改。下面是最新的内容和 item_hash，请确认后再决定"
-                 : "已经有“" + name + "”，修改或删除它要带上 item_hash。没有修改，下面是现在的内容和 item_hash",
+        has_hash ? "“" + name + "”的内容已经变了，" + unchanged + "。下面是最新的内容和 item_hash，请确认后再决定"
+                 : "已经有“" + name + "”，修改或删除它要带上 item_hash。" + unchanged + "，下面是现在的内容和 item_hash",
         {name, std::move(text), hash, 1, 1}, true);
 }
 
@@ -281,7 +283,8 @@ records::ConstantsWritten Workspace::WriteConstants(const std::vector<records::C
             if (old) {
                 record = Split(PageType::kConstant, old->content);
                 if (const std::string hash = checks::Sha256(old->content); hash != code_text::AsciiLower(edit.hash)) {
-                    ThrowConflict(edit.name, Describe(ToConstant(record, old->content, false)), hash, !edit.hash.empty());
+                    ThrowConflict(edit.name, Describe(ToConstant(record, old->content, false)), hash, !edit.hash.empty(),
+                                  edits.size() > 1);
                 }
                 if (std::ranges::find(changes, old->id, &project::RecordChange::id) != changes.end()) {
                     fail("同一个常量出现了两次，请合并成一项");

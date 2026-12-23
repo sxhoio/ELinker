@@ -15,11 +15,12 @@ constexpr wchar_t kWindowClass[] = L"ELinkerMainThread";
 constexpr UINT kRunJobs = WM_APP;
 constexpr UINT_PTR kRetryTimer = 1;
 constexpr UINT kRetryInterval = 100;  // 毫秒
+constexpr std::chrono::milliseconds kBriefInterval{50};  // IDE 短暂忙时，隔多久再试
 
 }  // namespace
 
-MainThread::MainThread(HWND ide_window, std::chrono::milliseconds timeout)
-    : ide_window_(ide_window), timeout_(timeout) {
+MainThread::MainThread(HWND ide_window, std::chrono::milliseconds timeout, std::chrono::milliseconds brief_wait)
+    : ide_window_(ide_window), timeout_(timeout), brief_wait_(brief_wait) {
     WNDCLASSW window_class{};
     window_class.lpfnWndProc = WindowProc;
     window_class.hInstance = ThisModule();
@@ -55,12 +56,58 @@ void MainThread::Wake() {
 }
 
 void MainThread::Run(FunctionRef<void()> work) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout_;
+    using Clock = std::chrono::steady_clock;
+    using std::chrono::milliseconds;
+    RequestScope* const request = RequestScope::current_;
+    // 再试时也要确认，所以在这里取一次，每次都带上。
+    const RequestScope* const confirm = request && std::exchange(request->confirm_, false) ? request : nullptr;
+
+    std::exception_ptr busy;
+    try {
+        return RunOnce(work, confirm, timeout_);
+    } catch (const project::Error& error) {
+        if (!error.brief) {
+            throw;
+        }
+        busy = std::current_exception();
+    }
+
+    // 期限是整个请求共用的：一次请求要访问 IDE 很多次，每次都等满的话加起来会很久。
+    const Clock::time_point begin = Clock::now();
+    const milliseconds patience = request ? request->patience_.value_or(brief_wait_) : brief_wait_;
+    const auto left = [&] { return patience - std::chrono::duration_cast<milliseconds>(Clock::now() - begin); };
+    while (left() > milliseconds::zero() && (!request || request->wanted())) {
+        {
+            std::unique_lock lock(mutex_);
+            if (changed_.wait_for(lock, std::min(left(), kBriefInterval), [&] { return stopped_; })) {
+                throw MainThreadStopped();
+            }
+        }
+        try {
+            RunOnce(work, confirm, std::clamp(left(), milliseconds(1), timeout_));
+            if (request) {
+                request->patience_ = left();
+            }
+            return;
+        } catch (const project::Error& error) {
+            if (!error.brief) {
+                throw;
+            }
+        } catch (const MainThreadBusy&) {
+            break;  // 没有轮到，或者请求方不等了。都没有执行，原因还是前面那个
+        }
+    }
+    if (request) {
+        request->patience_ = milliseconds::zero();
+    }
+    std::rethrow_exception(busy);
+}
+
+void MainThread::RunOnce(FunctionRef<void()> work, const RequestScope* request, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     const auto job = std::make_shared<Job>();
     job->work = work;
-    if (RequestScope* const request = RequestScope::current_; request && std::exchange(request->confirm_, false)) {
-        job->request = request;
-    }
+    job->request = request;
 
     std::unique_lock lock(mutex_);
     if (stopped_) {

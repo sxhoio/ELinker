@@ -197,6 +197,7 @@ FormApi Api() {
     FormApi api;
     api.hot_key = [](std::uint32_t) { return std::string("Ctrl+Q"); };
     api.events = [](const forms::View&, std::uint32_t type) {
+        if (type == form_format::kMenuType) return std::vector<FormEvent>{{"被选择", "", ""}};
         return type == kButton ? std::vector<FormEvent>{{"被单击", "", ""}, {"按下某键", "键代码: 整数型", "逻辑型"}}
                                : std::vector<FormEvent>();
     };
@@ -284,6 +285,41 @@ void TestRender() {
     only.detail = form_text::Detail::kOutline;
     const auto inside = form_text::Render(b.view, only, Api());
     CHECK(inside.total == 3 && Has(inside.text, "标签4") && Has(inside.text, "退出菜单") && !Has(inside.text, "文件菜单"));
+
+    // 菜单能绑定的事件：没有下级、不是分隔条的才有。指名时每个都写，不指名时只写一次。
+    Builder menus = Sample();
+    menus.Menu("分隔条1", "-", 1);
+    menus.Menu("更多菜单", "更多", 1);
+    menus.Menu("关于菜单", "关于", 2);
+    form_text::Options named;
+    named.components = {"文件菜单", "退出菜单", "分隔条1", "更多菜单", "关于菜单"};
+    const auto listed = form_text::Render(menus.view, named, Api());
+    std::printf("%s\n", listed.text.c_str());
+    CHECK(listed.total == 0);
+    CHECK(Has(listed.text, "    文件菜单 \"文件(&F)\"\n"
+                           "      退出菜单 \"退出 \\\"现在\\\"\" 快捷键=Ctrl+Q 禁止=真 事件:被选择\n"
+                           "        可绑定: 被选择()\n"
+                           "      分隔条1 \"-\"\n"
+                           "      更多菜单 \"更多\"\n"
+                           "        关于菜单 \"关于\"\n"
+                           "          可绑定: 被选择()\n"));
+    form_text::Options whole;
+    whole.detail = form_text::Detail::kFull;
+    const std::string once = form_text::Render(menus.view, whole, Api()).text;
+    CHECK(once.find("可绑定: 被选择()") != once.npos && once.find("可绑定: 被选择()") == once.rfind("可绑定: 被选择()"));
+    CHECK(!Has(form_text::Render(menus.view, {}, Api()).text, "可绑定"));
+    // 读到的文本写回去，“可绑定”行不算菜单。
+    const std::string menu_text = listed.text.substr(listed.text.find("  菜单\n"));
+    const std::vector<forms::Menu> again = form_text::ParseMenu(menu_text);
+    CHECK(again.size() == 5 && again[2].name == "分隔条1" && again[4].name == "关于菜单" && again[4].level == 2);
+    const form_text::Parsed full_text = form_text::Parse(once, "新窗口");
+    const auto* full_menus = [&]() -> const forms::SetMenus* {
+        for (const forms::Edit& edit : full_text.edits) {
+            if (const auto* found = std::get_if<forms::SetMenus>(&edit)) return found;
+        }
+        return nullptr;
+    }();
+    CHECK(full_menus && full_menus->menus.size() == 5);
 
     form_text::Options shallow;
     shallow.depth = 1;
