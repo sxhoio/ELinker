@@ -9,13 +9,16 @@ Debug（默认）或 Release。
 只编译，不跑单元测试。平时改代码用它，交付前再完整跑一次。
 .PARAMETER SdkDir
 易语言支持库 SDK 中 lib2.h 所在的目录。省略时沿用上次的设置或默认值。
+.PARAMETER Toolset
+指定 MSVC 工具集版本，例如 14.44。省略时用已安装的 Visual Studio 的默认版本。
 #>
 param(
     [ValidateSet('Debug', 'Release')]
     [string]$Config = 'Debug',
     [switch]$Clean,
     [switch]$NoTest,
-    [string]$SdkDir
+    [string]$SdkDir,
+    [string]$Toolset
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,9 +57,11 @@ function Import-VcEnvironment {
         $versionPath = Join-Path $build 'Microsoft.VCToolsVersion.default.txt'
     }
     $toolsetArg = ''
-    if (Test-Path -LiteralPath $versionPath) {
-        $toolset = (Get-Content $versionPath -TotalCount 1).Trim()
-        if ($toolset) { $toolsetArg = " -vcvars_ver=$toolset" }
+    if ($Toolset) {
+        $toolsetArg = " -vcvars_ver=$Toolset"
+    } elseif (Test-Path -LiteralPath $versionPath) {
+        $default = (Get-Content $versionPath -TotalCount 1).Trim()
+        if ($default) { $toolsetArg = " -vcvars_ver=$default" }
     }
 
     $env:PATH = "$installer;$env:PATH"  # vcvars32.bat 自己也要调用 vswhere
