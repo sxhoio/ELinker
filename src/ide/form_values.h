@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,8 +37,11 @@ struct ComponentClasses {
     std::vector<ComponentClass::Event> common_events;  // 第 i 个的事件号是 -1 - i。功能组件没有
     std::vector<std::string> hot_keys;                 // 菜单快捷键的名称，下标就是记录里的数值，第一个表示没有
 };
-// 只能在主线程调用，出错抛 Error。
+// 以下三个只能在主线程调用，出错抛 Error。
 ComponentClasses ListComponentClasses();
+// 只要一种组件能绑定的事件（包括通用事件），或者只要快捷键时，用这两个，比上面的快几十倍。
+std::vector<ComponentClass::Event> ListEvents(std::uint32_t type);
+std::vector<std::string> ListHotKeys();
 // 记下这种组件会接管整个窗口。只在主线程调用。
 void MarkWindowOwner(std::uint32_t type);
 
@@ -68,6 +72,9 @@ int CountTabs(const UnitData& unit);  // 选择夹有几个子夹
 // 把调用者给的值换成支持库要的值，写法见 form_writer.h 的 forms::Value。不合法时返回说明（UTF-8），成功返回空。
 // 图片、声音这类要读文件的，result.bytes 得到的是路径，is_file 为 true，由调用者换成文件内容。可以在任意线程调用。
 std::string ParseValue(const PropertyInfo& info, const forms::Value& value, PropertyValue& result, bool& is_file);
+
+// 整段文字是不是一个小数，不是时返回空。小数点总是“.”，不受进程的区域设置影响。
+std::optional<double> ParseNumber(const std::string& text);
 
 // 列表项目、子夹这类文本的列表。
 std::string BuildTextList(const std::vector<std::string>& gbk);

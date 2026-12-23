@@ -2,13 +2,16 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <system_error>
+#include <tuple>
 
 #include "app_data.h"
 #include "ide/checks.h"
 #include "ide/code_text.h"
 #include "ide/gbk.h"
 #include "ide/page_writer.h"
+#include "line_regex.h"
 #include "text.h"
 
 using project::PageType;
@@ -21,6 +24,9 @@ constexpr std::size_t kSnapshotLimit = 2 << 20;  // 全部快照最多占的字�
 constexpr int kBackupsKept = 10;
 constexpr int kConflictLines = 1000;  // hash 对不上时，最多带上整页开头的这么多行
 constexpr int kRetries = 3;
+
+// 最近备份过的是哪一次打开。用户关掉再打开 AI 连接时 Workspace 会重建，不用因此再备份一份。
+std::optional<project::Identity> g_backed_up;  // 和 Workspace 的 session_ 一样，持有写入锁时才用
 
 std::string WithoutReturns(std::string text) {
     std::erase(text, '\r');
@@ -206,9 +212,13 @@ std::string ApplyLineEdits(std::string_view text, std::vector<Workspace::LineEdi
         return "start=" + std::to_string(edit.start) + "、end=" + std::to_string(edit.end) + " 这一组";
     };
     // 插入点相同的几组保持给出的先后。
-    std::ranges::stable_sort(edits, [](const auto& a, const auto& b) {
-        return a.start != b.start ? a.start < b.start : a.end < b.end;
-    });
+    // 用插入排序：最多一百来组，std::ranges::stable_sort 要多占 2 KB。
+    for (auto each = edits.begin(); each != edits.end(); ++each) {
+        const auto place = std::upper_bound(edits.begin(), each, *each, [](const auto& a, const auto& b) {
+            return a.start != b.start ? a.start < b.start : a.end < b.end;
+        });
+        std::rotate(place, each, each + 1);
+    }
     std::string result;
     int next = 1;  // 下一个还没处理的行
     for (std::size_t i = 0; i < edits.size(); ++i) {
@@ -309,15 +319,23 @@ Workspace::SearchResult Workspace::Search(const SearchOptions& options) {
         if (pattern.empty() || pattern.find_first_of("\r\n") != std::string::npos) {
             throw Problem("patterns 里的文本不能为空，也不能跨行");
         }
-        if (options.case_insensitive) {
+        if (options.case_insensitive && !options.regex) {
             pattern = code_text::AsciiLower(pattern);
+        }
+    }
+    std::optional<LineRegex> regex;
+    if (options.regex) {
+        try {
+            regex.emplace(patterns, options.case_insensitive);
+        } catch (const LineRegex::Error& error) {
+            throw Problem(error.what());
         }
     }
     // 页的原始文本是 GBK。先在上面直接找，确实可能命中的页才转成 UTF-8。按字节找只会多不会漏。
     std::vector<std::string> raw_patterns;
     for (const std::string& pattern : patterns) {
         std::string bad;
-        if (const std::optional<std::string> gbk = Utf8ToGbk(pattern, bad)) {
+        if (const std::optional<std::string> gbk = Utf8ToGbk(pattern, bad); gbk && !options.regex) {
             raw_patterns.push_back(options.case_insensitive ? code_text::AsciiLower(*gbk) : *gbk);
         }
     }
@@ -329,13 +347,20 @@ Workspace::SearchResult Workspace::Search(const SearchOptions& options) {
         const std::string raw = ReadRaw(page);
         const std::string folded = options.case_insensitive ? code_text::AsciiLower(raw) : std::string();
         const std::string_view haystack = options.case_insensitive ? folded : raw;
-        if (std::ranges::none_of(raw_patterns, [&](const std::string& each) { return haystack.find(each) != haystack.npos; })) {
+        if (!regex && std::ranges::none_of(raw_patterns, [&](const std::string& each) { return haystack.find(each) != haystack.npos; })) {
             continue;
         }
         const std::string text = WithoutReturns(GbkToUtf8(raw));
-        const std::string lowered = options.case_insensitive ? code_text::AsciiLower(text) : std::string();
+        const std::string lowered = options.case_insensitive && !regex ? code_text::AsciiLower(text) : std::string();
         std::map<int, std::vector<int>> hits;  // 行号 → 命中的文本
-        for (std::size_t i = 0; i < patterns.size(); ++i) {
+        if (regex) {
+            try {
+                hits = regex->Find(text);
+            } catch (const LineRegex::Error& error) {
+                throw Problem(error.what());
+            }
+        }
+        for (std::size_t i = 0; !regex && i < patterns.size(); ++i) {
             for (const int line : FindLines(options.case_insensitive ? lowered : text, patterns[i])) {
                 std::vector<int>& matched = hits[line];
                 if (matched.empty() || matched.back() != static_cast<int>(i)) {
@@ -384,11 +409,13 @@ void Workspace::RequireIdle() const {
     if (!IsWindowEnabled(ide_window_)) {
         throw project::Error(project::Error::Reason::kBusy, "IDE 正开着对话框，没有修改。请关掉后重试");
     }
+    // 每一种写入在动手前都会到这里，紧接着的那次 Call 就是写入。
+    RequestScope::ConfirmNextCall();
 }
 
-template <class Change>
-Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run, Change change, std::string* written,
-                                        const ItemEdit* item) {
+Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run,
+                                        FunctionRef<std::string(const Target&, const std::string&)> change,
+                                        std::string* written, const ItemEdit* item) {
     const std::lock_guard lock(write_mutex_);
     WriteResult result;
     for (int attempt = 0;; ++attempt) {
@@ -469,8 +496,8 @@ Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run, C
     }
 }
 
-template <class Change>
-Workspace::WriteResult Workspace::WriteItem(const ItemRef& ref, bool dry_run, Change change) {
+Workspace::WriteResult Workspace::WriteItem(const ItemRef& ref, bool dry_run,
+                                            FunctionRef<std::string(const std::string&)> change) {
     PageText before;
     std::string page_text;
     ItemEdit edit;
@@ -570,7 +597,7 @@ std::string Workspace::Modify(const std::function<void()>& work) {
 
 // 换了工程，或者重新打开过，旧快照就不能再用，也要重新备份。
 void Workspace::CheckSession() {
-    if (session_ && !session_->SameSession(main_thread_.Call(project::GetIdentity))) {
+    if (session_ && *session_ != main_thread_.Call(project::GetIdentity)) {
         session_.reset();
         snapshots_.clear();
     }
@@ -578,11 +605,14 @@ void Workspace::CheckSession() {
 
 // 这次打开工程后还没备份过就备份，返回备份文件的路径。失败时抛异常，不能写入。
 std::string Workspace::Backup() {
+    if (!session_ && g_backed_up && *g_backed_up == main_thread_.Call(project::GetIdentity)) {
+        session_ = g_backed_up;
+    }
     if (session_) {
         return {};
     }
-    auto [identity, image] =
-        main_thread_.Call([] { return std::pair(project::GetIdentity(), project::ExportImage()); });
+    auto [identity, project_path, image] = main_thread_.Call(
+        [] { return std::tuple(project::GetIdentity(), project::GetState().path, project::ExportImage()); });
 
     namespace fs = std::filesystem;
     std::error_code ignored;
@@ -593,7 +623,7 @@ std::string Workspace::Backup() {
     swprintf_s(stamp, L"%04u%02u%02u-%02u%02u%02u-%03u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
                now.wSecond, now.wMilliseconds);
     const std::wstring project_name =
-        identity.path.empty() ? L"未保存的工程" : fs::path(FromUtf8(GbkToUtf8(identity.path))).stem().wstring();
+        project_path.empty() ? L"未保存的工程" : fs::path(FromUtf8(GbkToUtf8(project_path))).stem().wstring();
     const fs::path path = backup_folder_ / (std::wstring(stamp) + L" " + project_name + L".e");
     const fs::path partial = path.wstring() + L".tmp";
     {
@@ -615,10 +645,14 @@ std::string Workspace::Backup() {
             backups.push_back(entry.path());
         }
     }
-    std::ranges::sort(backups, std::greater());
-    for (std::size_t i = kBackupsKept; i < backups.size(); ++i) {
-        fs::remove(backups[i], ignored);
+    while (backups.size() > kBackupsKept) {
+        const auto oldest = std::ranges::min_element(backups);
+        fs::remove(*oldest, ignored);
+        backups.erase(oldest);
     }
-    session_ = std::move(identity);
+    if (main_thread_.Call(project::GetIdentity) != identity) {
+        throw project::Error(project::Error::Reason::kBusy, "用户刚刚打开了别的工程，没有修改。请重新读取后再试");
+    }
+    session_ = g_backed_up = identity;
     return ToUtf8(path.wstring());
 }

@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "function_ref.h"
 #include "ide/project.h"
 
 namespace entries {
@@ -77,18 +78,40 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
 // 要在并入工程之前、在 guard::Run 里调用。
 void RestoreBlankLines(entries::Package& package, const std::string& source);
 
+// 修改工程之前的样子，失败时退回来。每个修改工程的函数开头都建一个，放在 guard::Run 外面，
+// 一直留到核对完结果、需要时也退回以后。可以嵌套，例如改名以后接着写入。
+//
+// IDE 的撤销记录有上限（默认 2 MB）。提交时超过了，就从头部丢掉整步，撤销位置跟着变小，几步里前面的也会丢。
+// 所以存在期间先不限制：撤销位置只增不减，我们的每一步都在，能准确地退回。结束时再照 IDE 的办法丢掉多余的。
+class UndoPoint {
+public:
+    UndoPoint();
+    ~UndoPoint();
+    UndoPoint(const UndoPoint&) = delete;
+    UndoPoint& operator=(const UndoPoint&) = delete;
+
+    // 退回到建立的时候，不管提交了几步、有没有提交。用户原来能重做的步骤也还能重做。
+    // 要在 guard::Run 里调用。IDE 撤销时不报告失败，所以调用后必须核对内容，才能说已经恢复。
+    void Return();
+    // guard::Run 返回异常码以后调用：先退回，再抛出 Error，说明有没有恢复。same 核对内容是否和写入前一样。
+    [[noreturn]] void Crashed(const char* action, DWORD code, FunctionRef<bool()> same);
+    // 建立时用户正在里面打字的编辑器，没有时为空。
+    void* typing() const { return typing_; }
+
+private:
+    const int limit_;
+    const int position_;
+    const int forced_;  // “强制视为已修改”
+    std::string redo_;
+    void* typing_ = nullptr;
+};
+
 // 以下几个给同样要修改工程的模块用，都要在 guard::Run 里调用。
 
 // ELinker 的每一步撤销里都有这样一条没有内容的记录，用来和用户自己改的区分开。
 inline constexpr std::uint16_t kOwnMark = 0x7E17;
 // 开始一步撤销并留下记号。view 是编辑器的视图状态，可以为空。
 void BeginOwnStep(entries::Buffer* view);
-// 撤销到 position，并去掉留下的“重做”。
-void UndoTo(int position);
-// 用户正在里面打字的编辑器，没有时为空。
-void* TypingEditor();
-// ELinker 刚改了别处。用户没有新动作，不要因此当成他停下了。
-void KeepTyping(void* editor);
 // 编辑器里的一行，和读取时的写法相同，不带行首行尾的空格。
 std::string RowText(void* editor, int row);
 

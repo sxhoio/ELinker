@@ -10,6 +10,7 @@
 #include <set>
 
 #include "form_tool.h"
+#include "ide/form_values.h"
 #include "ide/gbk.h"
 
 using project::FormItem;
@@ -97,8 +98,8 @@ bool SameValue(const PropertyInfo& info, const PropertyValue& value, const Prope
     if (!original.known) {
         return value.bytes.empty() && value.number == 0 && value.real == 0;
     }
-    if (IsBlob(info.type)) {
-        return value.bytes == original.bytes;
+    if (value == original || IsBlob(info.type)) {
+        return value == original;
     }
     // 字体名后面是没有初始化的内存，按写法比较。
     return ValueText(info, value) == ValueText(info, original);
@@ -118,6 +119,15 @@ public:
         const auto& items = view.form.components;
         for (std::size_t i = 1; i < items.size(); ++i) {
             by_id_.emplace(items[i].id, &items[i]);
+        }
+        for (const project::ComponentKind& kind : view.properties.kinds) {
+            std::vector<std::string>& names = names_.emplace_back();
+            for (const PropertyInfo& info : kind.properties) {
+                // 和固定属性或前面的重名时带上序号，不管这一个写不写出来。
+                std::string name = GbkToUtf8(info.name);
+                const bool taken = IsFixed(name) || std::ranges::find(names, name) != names.end();
+                names.push_back(taken ? name + "@" + std::to_string(info.index) : name);
+            }
         }
         // 记录里靠前的在上层。这里倒过来列，写在后面的盖住前面的，和新建窗口时依次放上去的结果一样。
         std::set<std::uint32_t> seen;
@@ -301,14 +311,10 @@ private:
         if (!kind || !values) {
             return;
         }
-        std::set<std::string> used;
+        const std::vector<std::string>& names = names_[static_cast<std::size_t>(kind - view_.properties.kinds.data())];
         for (std::size_t i = 0; i < kind->properties.size() && i < values->values.size(); ++i) {
             const PropertyInfo& info = kind->properties[i];
-            std::string name = GbkToUtf8(info.name);
-            // 和固定属性或前面的重名时带上序号，不管这一个写不写出来。
-            if (!used.insert(name).second || IsFixed(name)) {
-                name += "@" + std::to_string(info.index);
-            }
+            const std::string& name = names[i];
             const PropertyValue& value = values->values[i];
             if ((info.state & (UW_ONLY_READ | UW_CANNOT_INIT | UW_IS_HIDED)) || !value.known) {
                 continue;
@@ -334,6 +340,7 @@ private:
     const FormApi& api_;
     std::map<std::uint32_t, const FormItem*> by_id_;
     std::vector<Node> nodes_;
+    std::vector<std::vector<std::string>> names_;  // 每种组件自己的属性写成什么名称，和 properties.kinds 一一对应
     mutable std::map<std::uint32_t, std::string> listed_types_;  // 列过可绑定事件的组件类型 → 列在哪个组件下面
     mutable std::set<std::string> listed_events_;                 // 写过参数的事件
 };
@@ -593,12 +600,8 @@ struct Cursor {
         if (word == "真" || word == "假") {
             return forms::Value(word == "真");
         }
-        double number = 0;
-        const auto [last, error] = std::from_chars(word.data(), word.data() + word.size(), number);
-        if (!word.empty() && error == std::errc() && last == word.data() + word.size()) {
-            return forms::Value(number);
-        }
-        return forms::Value(word);
+        const std::optional<double> number = project::ParseNumber(word);
+        return number ? forms::Value(*number) : forms::Value(word);
     }
 };
 

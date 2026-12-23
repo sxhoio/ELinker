@@ -5,10 +5,11 @@
 
 #include "main_thread.h"
 
-// 查当前能用的命令：支持库的命令、对象方法、数据类型、常量，以及已引用模块的公开子程序和类方法。
+// 查当前能用的命令：支持库的命令、对象方法、数据类型、常量，以及已引用模块的公开子程序、类方法、数据类型、
+// DLL 命令、常量和全局变量（IDE 导入模块时只带进公开的这些）。
 //
 // 直接读 IDE 已经加载的支持库信息和工程对象，每次现查，不建索引，不重新加载支持库。
-// 支持库信息是只读的静态数据，在工作线程遍历；主线程只用来取支持库列表、查模块的子程序。
+// 支持库信息是只读的静态数据，在工作线程遍历；主线程只用来取支持库列表、查模块的内容。
 namespace commands {
 
 struct Argument {
@@ -24,31 +25,31 @@ struct Argument {
 // 数据类型的成员、属性、方法，或枚举的取值。
 struct Member {
     std::string name;
-    std::string type;     // 方法和事件为空；枚举是取值
+    std::string type;     // 方法和事件为空；枚举是取值。模块数据类型的数组成员，维数写在名称后面
 };
 
 struct Command {
-    enum class Kind { kCommand, kMethod, kDataType, kConstant, kModuleSub, kModuleMethod };
+    enum class Kind { kCommand, kMethod, kDataType, kConstant, kModuleSub, kModuleMethod, kDllCommand, kGlobalVar };
     Kind kind = Kind::kCommand;
     std::string name;     // 方法写成“类型.方法”，类型是数据类型名，写代码时换成变量名；常量带开头的 #
-    std::string library;  // 支持库名称；模块里的统一是“模块”，IDE 没有记录它来自哪个模块
+    std::string library;  // 支持库名称；模块里的是“模块 模块名”
     std::string explain;
     // 命令、方法、子程序
     std::vector<Argument> arguments;
     bool repeat_last = false;  // 最后一个参数可以重复多次
-    std::string return_type;   // 没有返回值时为空，返回数组时以“[]”结尾
+    std::string return_type;   // 没有返回值时为空，返回数组时以“[]”结尾；全局变量是它的类型
     // 数据类型
     std::vector<Member> members;
     std::vector<std::string> properties;
     std::vector<std::string> methods;
     std::vector<std::string> events;
-    // 常量：文本带引号
+    // 常量：文本带引号。模块的长文本只有长度和开头，图片和声音只有大小
     std::string value;
 };
 
 struct Query {
     std::string text;     // 几个词用空格隔开，要全部命中。可以写“类型.方法”
-    std::string library;  // 只查名称或文件名里含有它的支持库，空串表示全部；“模块”只查模块
+    std::string library;  // 只查名称或文件名里含有它的支持库，空串表示全部；“模块”或模块名只查模块
     int limit = 20;
 };
 

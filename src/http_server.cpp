@@ -1,14 +1,20 @@
+#include "arguments.h"
 #include "http_server.h"
 
 #include <civetweb.h>
+#include <winsock2.h>
 #include <windows.h>
+#include <iphlpapi.h>
 
 #include <algorithm>
 #include <cstring>
 #include <nlohmann/json.hpp>
 
 #include "app_data.h"
+#include "main_thread.h"
 #include "text.h"
+
+#pragma comment(lib, "iphlpapi.lib")
 
 namespace {
 
@@ -20,7 +26,7 @@ bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
 
 // 没有进入 JSON-RPC 处理的请求也返回 JSON-RPC 错误，按规范不带 id。
 HttpResponse Reject(int status, const char* message) {
-    const nlohmann::json body = {{"jsonrpc", "2.0"}, {"error", {{"code", -32600}, {"message", message}}}};
+    const nlohmann::json body = JsonObject({{"jsonrpc", "2.0"}, {"error", JsonObject({{"code", -32600}, {"message", message}})}});
     return {status, body.dump()};
 }
 
@@ -44,6 +50,26 @@ std::optional<std::string> ReadBody(mg_connection* connection, long long content
             return body;
         }
     }
+}
+
+// 对方还连着没有。CivetWeb 不给出套接字，只能查系统的连接表：对方一关闭，我们这一端就不再是“已建立”。
+// 只关闭发送方向的客户端也会被当成断开，但 HTTP 客户端都不这样做。查不到表时当作还连着。
+bool IsConnected(int local_port, int remote_port) {
+    std::string table;
+    ULONG size = 64 * 1024;
+    DWORD error;
+    do {
+        table.resize(size);
+        error = GetExtendedTcpTable(table.data(), &size, FALSE, AF_INET, TCP_TABLE_BASIC_CONNECTIONS, 0);
+    } while (error == ERROR_INSUFFICIENT_BUFFER);
+    if (error != NO_ERROR) {
+        return true;
+    }
+    const auto* const rows = reinterpret_cast<const MIB_TCPTABLE*>(table.data());
+    return std::any_of(rows->table, rows->table + rows->dwNumEntries, [&](const MIB_TCPROW& row) {
+        return row.dwState == MIB_TCP_STATE_ESTAB && ntohs(static_cast<u_short>(row.dwLocalPort)) == local_port &&
+               ntohs(static_cast<u_short>(row.dwRemotePort)) == remote_port;
+    });
 }
 
 int OnLog(const mg_connection*, const char* message) {
@@ -162,5 +188,7 @@ HttpResponse HttpServer::Respond(mg_connection* connection) const {
         return Reject(400, "请求没有发完整");
     }
     request.body = std::move(*body);
+    const auto connected = [&] { return IsConnected(port_, info->remote_port); };
+    const RequestScope scope(connected);
     return handler_(request);
 }

@@ -1,13 +1,36 @@
-CivetWeb 的两个问题，上游 3309a6ca 上的改动只有下面这些。
+CivetWeb 上游 3309a6ca 上的改动只有下面这些：两个问题和一处减小体积。
 
 1. 停止时会丢掉已接受但还没处理的连接，套接字既不关闭也不断开（上游主分支最新版也有）。
 2. 读超时偶尔要多等一整个超时：等满超时后它再看一次时钟，时钟的读数有十几毫秒的误差，
    没走满就又从头等一次。改成等满就放弃（pull_all 和 read_message 各一处）。
 
+3. 减小体积：定义了 ELINKER_CALLBACK_ONLY 时，handle_request 调完 begin_request 就返回。
+   我们的回调处理所有请求，认证、文件、SSI、跳转那些代码因此不再链接进来。
+   出错页面也不再查找自定义的错误页文件，总是用内置的。访问日志整个去掉（我们从不配置它）。
+
 diff --git a/src/civetweb.c b/src/civetweb.c
+index 28b040a..c514733 100644
 --- a/src/civetweb.c
 +++ b/src/civetweb.c
-@@ -6675,7 +6675,6 @@
+@@ -4510,7 +4510,7 @@ mg_send_http_error_impl(struct mg_connection *conn,
+ 	va_list ap;
+ 	int has_body;
+ 
+-#if !defined(NO_FILESYSTEMS)
++#if !defined(NO_FILESYSTEMS) && !defined(ELINKER_CALLBACK_ONLY)
+ 	char path_buf[UTF8_PATH_MAX];
+ 	int len, i, page_handler_found, scope, truncated;
+ 	const char *error_handler = NULL;
+@@ -4560,7 +4560,7 @@ mg_send_http_error_impl(struct mg_connection *conn,
+ 			DEBUG_TRACE(
+ 			    "Recursion when handling error %u - fall back to default",
+ 			    status);
+-#if !defined(NO_FILESYSTEMS)
++#if !defined(NO_FILESYSTEMS) && !defined(ELINKER_CALLBACK_ONLY)
+ 		} else {
+ 			/* Send user defined error pages, if defined */
+ 			error_handler = conn->dom_ctx->config[ERROR_PAGES];
+@@ -6675,7 +6675,6 @@ pull_all(FILE *fp, struct mg_connection *conn, char *buf, int len)
  {
  	int n, nread = 0;
  	double timeout = -1.0;
@@ -15,7 +38,7 @@ diff --git a/src/civetweb.c b/src/civetweb.c
  
  	if (conn->dom_ctx->config[REQUEST_TIMEOUT]) {
  		timeout = atoi(conn->dom_ctx->config[REQUEST_TIMEOUT]) / 1000.0;
-@@ -6684,8 +6683,6 @@
+@@ -6684,8 +6683,6 @@ pull_all(FILE *fp, struct mg_connection *conn, char *buf, int len)
  		timeout = strtod(config_options[REQUEST_TIMEOUT].default_value, NULL)
  		          / 1000.0;
  	}
@@ -24,7 +47,7 @@ diff --git a/src/civetweb.c b/src/civetweb.c
  
  	while ((len > 0) && STOP_FLAG_IS_ZERO(&conn->phys_ctx->stop_flag)) {
  		n = pull_inner(fp, conn, buf + nread, len, timeout);
-@@ -6695,13 +6692,9 @@
+@@ -6695,13 +6692,9 @@ pull_all(FILE *fp, struct mg_connection *conn, char *buf, int len)
  			}
  			break;
  		} else if (n == -1) {
@@ -41,18 +64,46 @@ diff --git a/src/civetweb.c b/src/civetweb.c
  			break;
  		} else if (n == 0) {
  			break; /* No more data to read */
-@@ -11493,6 +11486,10 @@
- 		if (n == -2) {
+@@ -11494,6 +11487,10 @@ read_message(FILE *fp,
  			/* Receive error */
  			return -1;
-+		}
+ 		}
 +		if (n == -1) {
 +			/* ELinker: see elinker.patch. Same as in pull_all. */
 +			return -3;
- 		}
++		}
  
  		/* update clock after every read request */
-@@ -20179,6 +20176,7 @@
+ 		clock_gettime(CLOCK_MONOTONIC, &last_action_time);
+@@ -15170,6 +15167,13 @@ handle_request(struct mg_connection *conn)
+ 		}
+ 	}
+ 
++	/* ELinker: see elinker.patch. Our begin_request handles every request.
++	 * Leaving here keeps the authorization, file, SSI and redirect code out
++	 * of the binary. */
++#if defined(ELINKER_CALLBACK_ONLY)
++	return;
++#endif
++
+ 	/* request not yet handled by a handler or redirect, so the request
+ 	 * is processed here */
+ 
+@@ -16505,6 +16509,13 @@ header_val(const struct mg_connection *conn, const char *header)
+ 
+ #if defined(MG_EXTERNAL_FUNCTION_log_access)
+ #include "external_log_access.inl"
++#elif defined(ELINKER_CALLBACK_ONLY)
++/* ELinker: see elinker.patch. We never configure an access log. */
++static void
++log_access(const struct mg_connection *conn)
++{
++	(void)conn;
++}
+ #elif !defined(NO_FILESYSTEMS)
+ 
+ static void
+@@ -20179,6 +20190,7 @@ consume_socket(struct mg_context *ctx,
                 int thread_index,
                 int counter_was_preincremented)
  {
@@ -60,7 +111,7 @@ diff --git a/src/civetweb.c b/src/civetweb.c
  	(void)thread_index;
  
  	DEBUG_TRACE("%s", "going idle");
-@@ -20196,10 +20194,11 @@
+@@ -20196,10 +20208,11 @@ consume_socket(struct mg_context *ctx,
  	}
  
  	/* If we're stopping, sq_head may be equal to sq_tail. */
@@ -73,7 +124,7 @@ diff --git a/src/civetweb.c b/src/civetweb.c
  
  		DEBUG_TRACE("grabbed socket %d, going busy", sp ? sp->sock : -1);
  
-@@ -20215,7 +20214,7 @@
+@@ -20215,7 +20228,7 @@ consume_socket(struct mg_context *ctx,
  	ctx->idle_worker_thread_count--;
  	(void)pthread_mutex_unlock(&ctx->thread_mutex);
  
@@ -82,7 +133,7 @@ diff --git a/src/civetweb.c b/src/civetweb.c
  }
  
  
-@@ -20878,6 +20877,11 @@
+@@ -20878,6 +20891,11 @@ free_context(struct mg_context *ctx)
  #else
  	(void)pthread_cond_destroy(&ctx->sq_empty);
  	(void)pthread_cond_destroy(&ctx->sq_full);

@@ -1,5 +1,7 @@
 ﻿<#
 把 ELinker.fne 装进易语言并勾选启用；-Uninstall 移除；-DryRun 只显示会做什么。
+-Packager <e-packager v1.2.32 发布包 zip> 另外装上可选的 e-packager（open_external_code 要用），-Uninstall 时一起删掉。
+发布包里没有许可证文件：LICENSE 和 LICENSE.BlackMoonNG.txt 要放在 zip 旁边，或仓库的 third_party\e-packager 里。
 启用列表是 HKCU\Software\FlySky\E\EInf40\SaveStr40 里 7 组字符串中的第 5 组。
 #>
 [CmdletBinding()]
@@ -8,10 +10,12 @@ param(
     [string]$File,
     [switch]$Uninstall,
     [switch]$DryRun,
-    # 下面三个只给测试用：HKCU 下代替 Software\FlySky 的键、备份目录、在哪一步之后故意失败
+    [string]$Packager,
+    # 下面四个只给测试用：HKCU 下代替 Software\FlySky 的键、备份目录、在哪一步之后故意失败、e-packager 放哪
     [string]$RegistryRoot = 'Software\FlySky',
     [string]$BackupRoot = (Join-Path $env:LOCALAPPDATA 'ELinker\install-backup'),
-    [ValidateSet('', 'Copy', 'Registry')][string]$FailAfter = ''
+    [ValidateSet('', 'Copy', 'Registry')][string]$FailAfter = '',
+    [string]$ToolsDir = (Join-Path $env:LOCALAPPDATA 'ELinker\tools')
 )
 
 Set-StrictMode -Version 2.0
@@ -22,6 +26,11 @@ $LibraryName = 'ELinker'
 $LibraryGroup = 4                                   # 启用的支持库名称在这一组
 $TestLock = $env:ELINKER_TEST_LOCK
 $Latin1 = [Text.Encoding]::GetEncoding(28591)       # 名称按原始字节处理，这里只用来比较 ASCII
+$PackagerZipHash = '6FCC12D4165065843A5F7F50C62051A952B52676DB3D492F9732C612778CD1A8'
+$PackagerExeHash = '7416FD0AEE1C366F11B83B742CA3DAC148DA4B50C4E596AD6EC824779044E287'
+$PackagerLicenses = @('LICENSE', 'LICENSE.BlackMoonNG.txt')   # 装过去时名字前面加 e-packager-
+# tools 目录里我们放的文件。日志是 e-packager 在 IDE 目录写不了时落在自己旁边的
+$PackagerFiles = @('e-packager.exe', 'e-packager.log') + @($PackagerLicenses | ForEach-Object { "e-packager-$_" })
 
 function Get-Sha256([string]$Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
@@ -173,6 +182,55 @@ function Restore-Before([string]$Folder, [string]$Target, [bool]$HadFile, $OldVa
     else { Write-Host "没能完全还原，备份在 $Folder" }
 }
 
+# 核对发布包和许可证，返回要装的许可证文件。什么都不改
+function Test-Packager([string]$Zip) {
+    if (-not (Test-Path -LiteralPath $Zip -PathType Leaf)) { throw "找不到 e-packager 发布包：$Zip" }
+    if ((Get-Sha256 $Zip) -ne $PackagerZipHash) { throw "$Zip 不是核对过的 e-packager v1.2.32 发布包（SHA-256 不符），没有改动任何东西。" }
+    $folders = @((Split-Path -Parent $Zip), (Join-Path (Split-Path -Parent $PSScriptRoot) 'third_party\e-packager'))
+    foreach ($name in $PackagerLicenses) {
+        $found = @($folders | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+        if (-not $found.Count) { throw "找不到 e-packager 的许可证文件 $name（发布包里没有）。请把它放在 zip 旁边。没有改动任何东西。" }
+        @{ Source = $found[0]; Name = "e-packager-$name" }
+    }
+}
+
+# 把 e-packager 和许可证放进 tools 目录。新加的文件记到 $Added 里，失败时只删这些
+function Install-Packager([string]$Zip, $Licenses, [string]$Folder, $Added) {
+    [void](New-Item -ItemType Directory -Force -Path $Folder)
+    $exe = Join-Path $Folder 'e-packager.exe'
+    $temp = "$exe.new"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($Zip)
+    try {
+        $entry = $archive.GetEntry('e-packager.exe')
+        if (-not $entry) { throw '发布包里没有 e-packager.exe。' }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $temp, $true)
+    } finally { $archive.Dispose() }
+    try {
+        if ((Get-Sha256 $temp) -ne $PackagerExeHash) { throw '解出的 e-packager.exe 哈希不符。' }
+        foreach ($license in $Licenses) {
+            $target = Join-Path $Folder $license.Name
+            if (-not (Test-Path -LiteralPath $target)) { $Added.Add($target) }
+            Copy-Item -LiteralPath $license.Source -Destination $target -Force
+        }
+        if (-not (Test-Path -LiteralPath $exe)) { $Added.Add($exe) }
+        Move-Item -LiteralPath $temp -Destination $exe -Force
+    } finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+    }
+}
+
+# 只删我们放的文件；目录空了才删目录
+function Uninstall-Packager([string]$Folder) {
+    foreach ($name in $PackagerFiles) {
+        $path = Join-Path $Folder $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+    }
+    if ((Test-Path -LiteralPath $Folder -PathType Container) -and -not (Get-ChildItem -LiteralPath $Folder -Force)) {
+        Remove-Item -LiteralPath $Folder -Force
+    }
+}
+
 function Invoke-Main {
     $action = if ($Uninstall) { '卸载' } else { '安装' }
     $ide = Get-FullPath $IdeDir
@@ -189,6 +247,15 @@ function Invoke-Main {
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "找不到要安装的文件：$source" }
         if ($source -ieq $target) { throw '要安装的文件就是已安装的那个，请用 -File 指定编译出的文件。' }
     }
+
+    $tools = Get-FullPath $ToolsDir
+    $zip = $null
+    $licenses = @()
+    if ($Packager -and -not $Uninstall) {
+        $zip = Get-FullPath $Packager
+        $licenses = @(Test-Packager $zip)
+    }
+    $hasTools = [bool]@($PackagerFiles | Where-Object { Test-Path -LiteralPath (Join-Path $tools $_) -PathType Leaf }).Count
 
     $blockers = @()
     $running = Get-RunningIde $ide
@@ -213,20 +280,28 @@ function Invoke-Main {
         if ($Uninstall) {
             Write-Host $(if ($hadFile) { "删除：$target" } else { "文件不存在，不用删：$target" })
             Write-Host $(if ($null -ne $new) { '启用列表：去掉 ELinker' } else { '启用列表：本来就没有 ELinker' })
+            if ($hasTools) { Write-Host "删除 e-packager 和它的许可证：$tools" }
         } else {
             $same = $hadFile -and (Get-Sha256 $source) -eq (Get-Sha256 $target)
             Write-Host "复制：$source -> $target$(if ($same) { '（内容相同）' } elseif ($hadFile) { '（覆盖旧版）' })"
             Write-Host $(if ($null -ne $new) { '启用列表：末尾加上 ELinker' } else { '启用列表：已有 ELinker，不改' })
+            if ($zip) { Write-Host "装上 e-packager 和许可证：$zip -> $tools" }
         }
         return
     }
 
     if ($blockers.Count) { throw ($blockers -join [Environment]::NewLine) }
-    if ($Uninstall -and -not $hadFile -and $null -eq $new) { Write-Host '没有装 ELinker，不用卸载。'; return }
+    if ($Uninstall -and -not $hadFile -and $null -eq $new) {
+        if (-not $hasTools) { Write-Host '没有装 ELinker，不用卸载。'; return }
+        Uninstall-Packager $tools
+        Write-Host "没有装 ELinker，只删掉了 $tools 里的 e-packager。"
+        return
+    }
 
     $folder = New-Backup $target ($null -ne $old)
     Write-Host "已备份到 $folder"
     $done = $false
+    $added = New-Object 'System.Collections.Generic.List[string]'
     try {
         if ($Uninstall) {
             if ($null -ne $new) { Write-LibraryValue $RegistryRoot $new }
@@ -234,6 +309,7 @@ function Invoke-Main {
             if ($hadFile) { Remove-Item -LiteralPath $target -Force }
             if ($FailAfter -eq 'Copy') { throw '测试用的故意失败' }
         } else {
+            if ($zip) { Install-Packager $zip $licenses $tools $added }
             $hash = Get-Sha256 $source
             Copy-Item -LiteralPath $source -Destination $target -Force
             if ((Get-Sha256 $target) -ne $hash) { throw '复制后哈希不一致。' }
@@ -253,8 +329,17 @@ function Invoke-Main {
         if ((Test-Path -LiteralPath $target) -eq [bool]$Uninstall) { throw 'ELinker.fne 的状态和预期不一致。' }
         $done = $true
     } finally {
-        if (-not $done) { Restore-Before $folder $target $hadFile $old }
+        if (-not $done) {
+            foreach ($path in $added) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+            Restore-Before $folder $target $hadFile $old
+        }
     }
+
+    if ($Uninstall -and $hasTools) {
+        try { Uninstall-Packager $tools; Write-Host "已删除 e-packager：$tools" }
+        catch { Write-Host "注意：e-packager 没删干净（$($_.Exception.Message)），可以手动删除 $tools" }
+    }
+    if ($zip) { Write-Host "已装上 e-packager：$tools" }
 
     if ($Uninstall) { Write-Host '卸载完成。' }
     else { Write-Host "安装完成：$target，已勾选启用。打开易语言即可使用。" }

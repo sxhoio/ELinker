@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,20 @@ struct LibraryRef {
     std::string name;  // 例如“系统核心支持库”，取不到时为空
     bool loaded = true;
 };
+
+// 按编号判断一个声明是哪个模块带来的。
+struct Owners {
+    struct Range {
+        std::uint32_t first;  // 编号去掉高 8 位的类别
+        std::uint32_t count;
+        int module;           // names 里的下标
+    };
+    std::vector<std::string> names;  // 各模块的名称，读不出来的是空串
+    std::vector<Range> ranges;
+    int Find(std::uint32_t id) const;  // 不属于任何模块时返回 -1
+};
+// 只读内存，不检查状态：调用者要先确认能访问，并放在 Protect 里。
+Owners ReadOwners();
 
 // 按 IDE 里的先后。
 std::vector<Module> ListModules();

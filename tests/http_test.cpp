@@ -8,6 +8,7 @@
 #include <chrono>
 
 #include "check.h"
+#include "main_thread.h"
 #include "mcp_service.h"
 
 namespace {
@@ -172,6 +173,60 @@ void TestEarlyTimeout(int port) {
     CHECK(chunked);
 }
 
+// 客户端发完请求就断开时，处理到一半的请求要能发现，不能再写入。
+void TestDisconnect() {
+    using namespace std::chrono_literals;
+    MainThread main_thread(GetDesktopWindow(), 5s);  // 只要求窗口没有被禁用
+    std::atomic<int> entered = 0, wrote = 0, refused = 0;
+    std::atomic<bool> go = false;
+    HttpServer server([&](const HttpRequest&) {
+        ++entered;
+        while (!go) Sleep(5);
+        try {
+            RequestScope::ConfirmNextCall();
+            main_thread.Call([&] { return ++wrote; });
+        } catch (const MainThreadBusy&) {
+            ++refused;
+        }
+        return HttpResponse{200, "{}"};
+    });
+    const int port = ListenAnywhere(server);
+    const std::string request = Request("POST /mcp", "Host: 127.0.0.1:" + std::to_string(port) + "\r\n");
+    const auto pump = [&](int count) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (wrote + refused < count && std::chrono::steady_clock::now() < deadline) {
+            MSG message;
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+            Sleep(1);
+        }
+    };
+    const auto send_one = [&](bool reset) {
+        go = false;
+        const int before = entered;
+        const SOCKET socket = Stall(port, request);
+        while (entered == before) Sleep(1);
+        if (reset) {  // 进程被结束时，连接是直接重置的
+            const linger hard{1, 0};
+            setsockopt(socket, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&hard), sizeof(hard));
+        }
+        return socket;
+    };
+
+    const SOCKET waiting = send_one(false);
+    go = true;
+    pump(1);
+    CHECK(wrote == 1 && refused == 0);
+    closesocket(waiting);
+    for (const bool reset : {false, true}) {
+        const int before = refused;
+        closesocket(send_one(reset));
+        Sleep(50);
+        go = true;
+        pump(wrote + refused + 1);
+        CHECK(wrote == 1 && refused == before + 1);
+    }
+}
+
 }  // namespace
 
 void TestHttp() {
@@ -188,6 +243,7 @@ void TestHttp() {
     TestSize(port, handled, last_body);
     TestStalled(port);
     TestEarlyTimeout(port);
+    TestDisconnect();
 
     HttpServer second([](const HttpRequest&) { return HttpResponse{}; });
     CHECK(!second.Listen(port));  // 独占

@@ -161,7 +161,7 @@ struct NewForm {
 struct View {
     project::FormData data;
     project::Form form;
-    project::FormProperties properties;  // 只含要求的组件；remaining 总是空的，已经分几次读完
+    project::FormProperties properties;  // 只含要求的组件
     std::string hash;                    // 整个窗口的 SHA-256：全部组件、菜单和事件绑定。设计器开没开着不影响它
 };
 

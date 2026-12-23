@@ -12,6 +12,7 @@ namespace {
 constexpr int kFixedProperties = FIXED_WIN_UNIT_PROPERTY_COUNT;
 constexpr int kMaxProperties = 500;
 constexpr int kLargestValue = 64 << 20;
+constexpr std::size_t kWindowHandle = 0x1C;  // 支持库返回的组件是 CWnd*
 
 // 数据源、数据列这几种，lib2.h 只在注释里提到，没有给出宏。值都是文本。
 constexpr short kFirstDatabaseText = 1018;
@@ -93,7 +94,10 @@ std::vector<PropertyValue> ReadValues(const LIB_DATA_TYPE_INFO& type, const std:
 }
 
 Host::~Host() {
-    if (window_) {
+    for (; !made_.empty(); made_.pop_back()) {
+        DestroyWindow(made_.back());
+    }
+    if (IsWindow(window_)) {  // 最后一个扩展界面的组件销毁时，会顺便销毁父窗口
         DestroyWindow(window_);
     }
 }
@@ -110,8 +114,12 @@ HUNIT Host::Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::u
     // 支持库不会修改这份数据，参数只是没写 const。
     auto* const bytes = data.empty() ? nullptr : reinterpret_cast<LPBYTE>(const_cast<char*>(data.data()));
     next_id_ += 50;  // 和 IDE 一样每个组件留出一段控件编号
-    return create(bytes, static_cast<INT>(data.size()), 0, window_, next_id_, nullptr, 0, 0, width, height, form, id, window_,
-                  TRUE);
+    const HUNIT unit = create(bytes, static_cast<INT>(data.size()), 0, window_, next_id_, nullptr, 0, 0, width, height, form, id,
+                              window_, TRUE);
+    if (unit) {
+        made_.push_back(access::Field<HWND>(reinterpret_cast<const void*>(unit), kWindowHandle));
+    }
+    return unit;
 }
 
 }  // namespace project::units

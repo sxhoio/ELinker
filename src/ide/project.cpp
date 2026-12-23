@@ -311,35 +311,18 @@ State GetState() {
     return state;
 }
 
-bool Identity::SameSession(const Identity& later) const {
-    if (path != later.path || later.undo_position < undo_position) {
-        return false;
-    }
-    bool any = objects.empty();
-    for (const auto& [id, address] : objects) {
-        const auto found = later.objects.find(id);
-        if (found != later.objects.end()) {
-            if (found->second != address) {
-                return false;
-            }
-            any = true;
-        }
-    }
-    return any;
-}
-
 Identity GetIdentity() {
     CheckAccess();
-    Identity identity{};
-    Protect("读取工程状态", [&] {
-        identity.path = Text(kProject, kPath);
-        identity.undo_position = At<int>(kUndoPosition);
-        const Table assemblies(Part(kAssemblies));
-        for (std::uint32_t i = 0; i < assemblies.count; ++i) {
-            identity.objects[assemblies.ids[i]] = reinterpret_cast<std::uintptr_t>(assemblies.object(i));
-        }
-    });
-    return identity;
+    // IDE 只用标志的最低 3 位，而且只按位读写；它不存进文件。
+    constexpr int kShift = 16;
+    static std::uint32_t last = 0;  // 重新加载 ELinker 后从 0 数起，所以先看工程里已有的
+    auto& flags = Field<std::uint32_t>(kProject, kFlags);
+    if (const std::uint32_t number = flags >> kShift) {
+        last = number;
+    } else {
+        flags |= ++last << kShift;
+    }
+    return {last};
 }
 
 Image::Image(HGLOBAL memory) : memory_(memory) {

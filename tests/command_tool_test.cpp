@@ -188,6 +188,28 @@ void TestTool() {
     CHECK(refused);
 }
 
+// 模块的数据类型、DLL 命令、全局变量和常量，数据是手写的。
+void TestModuleDeclarations() {
+    Command type = Make(Kind::kDataType, "点", "模块 示例模块", "平面上的点。");
+    type.members = {{"横", "整数型"}, {"名称", "文本型"}, {"历史[10,2]", "整数型"}, {"数据[]", "字节型"}};
+    CHECK(At(Show({{type}, 1})) ==
+          "数据类型 点｜模块 示例模块\n平面上的点。\n成员：整数型 横、文本型 名称、整数型 历史[10,2]、字节型 数据[]");
+
+    Command dll = Make(Kind::kDllCommand, "取光标位置", "模块 示例模块");
+    dll.arguments = {{"位置", "点", "接收结果", "", false, true}};
+    dll.return_type = "逻辑型";
+    CHECK(At(Show({{dll}, 1})) == "取光标位置 (变量 点 位置) → 逻辑型｜模块 示例模块\n  位置：接收结果");
+
+    Command global = Make(Kind::kGlobalVar, "缓存", "模块 示例模块", "说明。");
+    global.return_type = "文本型[]";
+    CHECK(At(Show({{global}, 1})) == "全局变量 文本型[] 缓存｜模块 示例模块\n说明。");
+
+    Command constant = Make(Kind::kConstant, "#版本", "模块 示例模块");
+    constant.value = "（文本，1234 字）“开头”…";
+    CHECK(At(Show({{constant}, 1})) == "#版本 = （文本，1234 字）“开头”…｜模块 示例模块");
+    CHECK(Show({{type, dll, global}, 3})["results"].size() == 3);
+}
+
 // 事件数组有两种结构：旧的 20 字节，新的 24 字节，靠每项的 EV_IS_VER2 区分。
 void TestEvents() {
     const auto text = [](const char* value) { return const_cast<char*>(value); };
@@ -223,5 +245,6 @@ int main() {
     TestSpecialCharacters();
     TestTool();
     TestEvents();
+    TestModuleDeclarations();
     return Failures();
 }

@@ -1,7 +1,10 @@
 #pragma once
 
+#include <memory>
 #include <nlohmann/json.hpp>
+#include <span>
 #include <string>
+#include <vector>
 
 #include "compile/compile.h"
 #include "ide/project.h"
@@ -36,24 +39,36 @@ extern const char kServiceStopping[];
 [[noreturn]] void ThrowConflict(const Workspace::Conflict& conflict);
 [[noreturn]] void ThrowProjectError(const project::Error& error);
 
+// 在 catch 里调用：把正在处理的底层错误换成 ToolError 抛出，不认识的原样抛出。
+[[noreturn]] void ThrowAsToolError();
+
 // 执行 work，把底层抛出的各种错误换成 ToolError。
 template <class Work>
 auto Explain(Work work) {
     try {
         return work();
-    } catch (const MainThreadBusy&) {
-        RequireNotCompiling();  // 等待期间才开始编译的，换成更明确的说明
-        throw ToolError(kMainThreadBusy);
-    } catch (const MainThreadStopped&) {
-        throw ToolError(kServiceStopping);
-    } catch (const project::Error& error) {
-        ThrowProjectError(error);
-    } catch (const Workspace::Conflict& conflict) {
-        ThrowConflict(conflict);
-    } catch (const Workspace::Problem& problem) {
-        throw ToolError(Sentence(problem.what()));
+    } catch (...) {
+        ThrowAsToolError();
     }
 }
+
+// 读写工程的工具写成静态表：用初始化列表直接拼 Tool 和参数的 JSON，每个工具要多占 1 KB 多的代码。
+struct WorkspaceTool {
+    const char* name;
+    const char* title;
+    const char* description;
+    const char* input_schema;  // JSON 原文
+    nlohmann::json (*work)(Workspace&, const nlohmann::json&);
+    unsigned flags = 0;        // 下面几项
+};
+inline constexpr unsigned kChanges = 1;          // 不是只读
+inline constexpr unsigned kNeedsNoDialog = 2;    // 开着对话框时不执行
+inline constexpr unsigned kDestructive = 4;      // 会删掉内容
+inline constexpr unsigned kRecordConflict = 8;   // hash 对不上时按常量和资源的格式报告
+
+// 按表加到 tools 后面。每次调用先做各项检查，结果带上 project_path。
+void AddWorkspaceTools(std::vector<Tool>& tools, std::span<const WorkspaceTool> added, MainThread& main_thread,
+                       const std::shared_ptr<Workspace>& workspace);
 
 namespace schema {
 

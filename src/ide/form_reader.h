@@ -39,6 +39,7 @@ struct FormData {
     std::uint32_t assembly_id = 0;  // 窗口程序集的编号，没有则为 0
     std::string assembly;           // GBK，窗口程序集的名称
     bool designer_open = false;     // 设计器正开着这个窗口
+    std::string session;            // 工程的路径和它用的支持库，变了就说明换了工程，只用来比较
     std::vector<std::uint32_t> ids;
     std::vector<std::string> records;            // 和 ids 一一对应
     std::map<std::uint32_t, ComponentType> types;  // 用到的每一种组件
@@ -58,7 +59,7 @@ struct Form {
 // 只能在 IDE 主线程调用，出错抛 Error。
 FormData ReadForm(PageId id);
 
-// 可以在任意线程调用。有认不出的记录时抛 Error。
+// 可以在任意线程调用。有认不出的记录时抛 Error。私有数据可能有几 MB，只留在 records 里，得到的 data 都是空的。
 Form ParseForm(const FormData& data);
 
 }  // namespace project

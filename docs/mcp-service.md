@@ -29,7 +29,7 @@ http://127.0.0.1:<端口>/mcp
 
 ## 访问 IDE
 
-凡是要访问 IDE 的工作都派到主线程，最多等 5 秒，超时返回“IDE 正在忙”。超时的请求必须作废，不能之后又执行。
+凡是要访问 IDE 的工作都派到主线程，最多等 5 秒，超时返回“IDE 正在忙”。超时的请求必须作废，不能之后又执行。写入和编译动手前再确认一次：客户端已经断开，或从收到请求起超过 30 秒，就作废。
 
 ## 工具
 
@@ -86,7 +86,7 @@ http://127.0.0.1:<端口>/mcp
 | 工具 | 参数 | 结果 | 对应 AutoLinker |
 | --- | --- | --- | --- |
 | `list_pages` | 可选 `filter`（名称通配符） | 工程路径；每页的名称、类型、`rows`（IDE 编辑器里的行数，只用来比较大小；和 `read_page` 的行数不同，因为表头、空行、流程结束语句在两边算法不一样。取准确行数要生成全文，大工程超过 20 毫秒） | `list_files` |
-| `search_code` | `patterns`（1～16 个文本），可选 `page`（名称通配符）、`case_insensitive`（默认 false）、`context`（前后行数，默认 0，最多 5）、`offset`、`limit`（默认 100） | 命中的页面、行号、所在子程序、内容；总数；下一页的 `offset` | `search_code` |
+| `search_code` | `patterns`（1～16 个文本），可选 `page`（名称通配符）、`case_insensitive`（默认 false）、`regex`（默认 false，按行匹配正则）、`context`（前后行数，默认 0，最多 5）、`offset`、`limit`（默认 100） | 命中的页面、行号、所在子程序、内容；总数；下一页的 `offset` | `search_code` |
 | `read_page` | `page`，可选 `start_line`、`line_count`（默认 1000） | 文本、起始行、总行数、`hash` | `read_file`、`read_files`、`read_real_file` |
 | `read_code_item` | `items`（1～20 组 `page`、`name`，可选 `occurrence`） | `items`：每一项的 `page`、`name`、完整代码 `text`、行数 `lines`、整页里的首行号 `page_start_line`、`item_hash`。一次可以读多个函数；某一项找不到时只标明这一项，其他照常返回 | `read_code_item` |
 | `edit_code_item` | `page`、`name`、`item_hash`，以及 `text`（整个替换）或 `lines`（若干组 `start`、`end`、`text`）二选一；可选 `occurrence`、`dry_run` | 按函数或按行修改。行号从子程序第一行数起为 1，和 `read_code_item` 返回的一致；`end` 比 `start` 小 1 表示插入，`text` 为空表示删除。多组行号都以修改前为准，不能重叠。返回新 `item_hash` 和改动的行 | 无 |
@@ -95,7 +95,7 @@ http://127.0.0.1:<端口>/mcp
 | `restore_page` | `page`、`base_hash`，可选 `snapshot_id` | 恢复到 ELinker 某次写入之前的内容，默认最近一次 | `restore_file_snapshot` |
 | `compile` | `output_path`，可选 `target`（`auto`、`win_exe`、`win_console_exe`、`win_dll`、`ecom`，默认 `auto`）、`static`（EXE 和 DLL 默认 true，易模块不适用） | 见下 | `compile_with_output_path` |
 
-`compile` 的结果：是否成功、输出文件大小、IDE 输出的原文，以及 `diagnostics`（消息、页面、行号、出错行前后各两行）。行号必须和 `read_page` 的行一致，不能确定时填 `null`。没有被调用的子程序也会参与编译检查。`ecom` 暂不支持。只有输出文件确实是这次新生成的，才算成功；失败时旧文件不受影响。编译期间的保存框和提示框自动处理，内容放进结果。只编译，不运行。
+`compile` 的结果：是否成功、输出文件大小、IDE 输出的原文，以及 `diagnostics`（消息、页面、行号、出错行前后各两行）。行号必须和 `read_page` 的行一致，不能确定时填 `null`。没有被调用的子程序也会参与编译检查。`target` 的实际规则见下面“1.4 版”。只有输出文件确实是这次新生成的，才算成功；失败时旧文件不受影响。编译期间的保存框和提示框自动处理，内容放进结果。只编译，不运行。
 
 ### 第一批之后（1.1 版）
 
@@ -103,7 +103,7 @@ http://127.0.0.1:<端口>/mcp
 
 | 工具 | 参数 | 结果 |
 | --- | --- | --- |
-| `search_commands` | `query`，可选 `library`、`limit`（默认 20，最多 100） | 当前工程能用的支持库命令、对象方法、数据类型、常量，以及模块的公开子程序：名称、所属库、参数名和类型、哪些可省略、返回类型、说明。结果不超过两条时给完整说明。让 AI 不用猜命令名和参数 |
+| `search_commands` | `query`，可选 `library`、`limit`（默认 20，最多 100） | 当前工程能用的支持库命令、对象方法、数据类型、常量，以及模块的公开子程序、类方法、数据类型、DLL 命令、常量、全局变量：名称、所属库（来自模块的写成“模块 模块名”）、参数名和类型、哪些可省略、返回类型、说明。`library` 除了支持库，还可以写“模块”（只查模块）或某个模块名。结果不超过两条时给完整说明。让 AI 不用猜命令名和参数 |
 | `add_page` | `type`（`assembly`、`class`）、`name`，可选 `text` | 新页面的名称和 `hash` |
 | `delete_page` | `page`、`base_hash` | 是否已删除。只允许普通程序集和类；窗口程序集和固定表拒绝。标注 `destructiveHint` |
 | `read_constants` | 可选 `filter`（名称通配符）、`full`（默认 false） | 每个常量的名称、类型（数值、文本、长文本、逻辑、日期、空；IDE 不认识的内容为 `invalid`）、值、是否公开、备注、`item_hash`。超过 100 字的文本默认只给长度和开头 100 字，`full` 时给全文 |
@@ -189,9 +189,41 @@ http://127.0.0.1:<端口>/mcp
 - 图片属性给文件的完整路径。第三方组件的自定义数据（皮肤等）不能直接写，用 `copy_from` 从同类组件复制；有些选择夹的子夹不能改。
 - 要求和代码一样：写后核对、失败恢复、能撤销、标记已修改、不丢没保存的内容；不自动保存工程。
 
-### 以后
+### 1.4 版
 
-- 查看其他 `.e`、`.ec` 文件的代码，只读，用 e-packager 解包
+补齐和 AutoLinker 对外工具的差距，同时做稳、做快、做小。体积上限仍是 1 MB。
+
+新增的工具：
+
+| 工具 | 参数 | 结果 |
+| --- | --- | --- |
+| `open_external_code` | `file_path` | 把别的 `.e`、`.ec` 解包成文本。`output_dir`、代码文件清单（`files`，文件多时为 `folders` 和 `largest_files`）、`file_count`、`assemblies`、`subs`、`dependencies`、`missing`（没导出或没解开的内容）、`kind`、`source`、`cached`、`next`（怎样看） |
+
+**查看别的工程和模块的代码：`open_external_code`**
+
+- 参数 `file_path`：`.e` 或 `.ec` 的完整路径。只读，不影响当前工程，不要求已打开工程。
+- 用 e-packager（固定 v1.2.32）解包到 `%LOCALAPPDATA%\ELinker\external\`。AI 工具用自己的读文件能力去看，ELinker 不另做读取工具。只保留最近 5 份；源文件没变时直接用上次的结果。
+- e-packager 是可选文件，放在 `%LOCALAPPDATA%\ELinker\tools\`，由安装脚本放入，启动前核对 SHA-256。没装时返回安装办法。ELinker 不联网下载。
+- 不弹出任何窗口或声音，不残留进程，一次只解一个，最多 60 秒，停止服务时立即中止，不占用 IDE 主线程。有密码的文件返回明确的错误。
+
+**编译易模块和指定类型：`compile` 的 `target`**
+
+- 易模块工程：`auto` 和 `ecom` 编译出 `.ec`；要试运行，用 `win_console_exe` 编译出控制台程序。
+- 其他工程：可以指定 `win_exe`、`win_console_exe`、`win_dll`，和工程自身类型不同也行。
+- 没有 `_启动子程序` 的窗口工程只能编成 `win_exe`。
+- `win_dll` 至少要有一个公开的子程序。
+- `ecom` 只用于易模块工程，不能给 `static=true`，工程必须设置程序名称。
+- 只影响这一次编译。工程设置、“已修改”状态、撤销记录都不变，编译失败、中途出错也一样。IDE 本身不允许的组合返回原因。
+
+**查模块的完整接口：`search_commands`**
+
+- 除了模块的公开子程序和类方法，还能查数据类型（含成员）、DLL 命令（含参数）、常量、全局变量。能确定来自哪个模块就写模块名。
+
+**正则搜索：`search_code` 的 `regex`（默认 false）**
+
+- 按行匹配，支持中文，可以和 `case_insensitive` 一起用。写法不对时说明错在哪。单次有时间上限，复杂的表达式不能拖住服务。
+
+**窗口读取**：整窗读取变快，反复读取不再多占内存。
 
 ### 不做
 

@@ -3,6 +3,7 @@
 #include <commctrl.h>
 #include <epl_sdk.h>
 
+#include <clocale>
 #include <cstring>
 
 #include "arguments.h"
@@ -473,6 +474,17 @@ void TestText() {
     full.detail = form_text::Detail::kFull;
     CHECK(form_text::Parse(form_text::Render(b.view, full, Api()).text, "新窗口").edits.size() >= 11);
     CHECK(form_text::Parse("", "a").edits.empty());
+
+    // 小数点总是“.”，和进程的区域设置无关。不是小数的都当成文本。
+    std::setlocale(LC_ALL, "de-DE");
+    const auto numbers = form_text::Parse("按钮 甲 1,2,3,4 a=-0.5 b=1e3 c=12 d=0x10 e=inf f=1,5 g=- h=nan i=1.5x", "a");
+    std::setlocale(LC_ALL, "C");
+    const auto* parts = Get<forms::AddComponent>(numbers.edits, 0);
+    CHECK(parts && parts->properties.size() == 9 && std::get<double>(parts->properties[0].second) == -0.5 &&
+          std::get<double>(parts->properties[1].second) == 1000 && std::get<double>(parts->properties[2].second) == 12);
+    for (std::size_t i = 3; parts && i < parts->properties.size(); ++i) {
+        CHECK(std::holds_alternative<std::string>(parts->properties[i].second));
+    }
     CHECK(form_text::Parse("按钮 甲 1,2,3,4\n  按钮 乙 1,2,3,4\n", "a").edits.size() == 2);
 
     const struct {

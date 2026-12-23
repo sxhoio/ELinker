@@ -85,3 +85,20 @@ std::string CheckObject(const json& schema, const json& object, const std::strin
 std::string CheckArguments(const json& schema, const json& arguments) {
     return CheckObject(schema, arguments, "");
 }
+
+nlohmann::json ParseJson(std::string_view text) {
+    nlohmann::json result;
+    nlohmann::detail::json_sax_dom_parser<nlohmann::json> builder(result, false);
+    if (!nlohmann::json::sax_parse(text.begin(), text.end(), &builder)) {
+        return nlohmann::json::value_t::discarded;
+    }
+    return result;
+}
+
+nlohmann::json JsonObject(std::initializer_list<std::pair<const char*, nlohmann::json>> members) {
+    nlohmann::json object = nlohmann::json::object();
+    for (const auto& [key, value] : members) {
+        object.emplace(key, value);
+    }
+    return object;
+}

@@ -136,11 +136,17 @@ std::string NumberText(double value) {
 std::string ParseNumber(const std::string& text, double& value) {
     const char* const begin = text.data() + (text.starts_with('+') ? 1 : 0);
     const char* const end = text.data() + text.size();
-    const auto [next, error] = std::from_chars(begin, end, value);
-    if (error == std::errc::result_out_of_range) {
+    // 不用 from_chars：小数的那一版会让程序大十几 KB。strtod 多认开头的空白、第二个正号和十六进制，这里排除掉。
+    const char* const digits_at = begin + (*begin == '-' ? 1 : 0);
+    const bool plain = !std::isspace(static_cast<unsigned char>(*begin)) && *begin != '+' &&
+                       !(digits_at[0] == '0' && (digits_at[1] == 'x' || digits_at[1] == 'X'));
+    char* next = nullptr;
+    errno = 0;
+    value = plain ? std::strtod(begin, &next) : 0;
+    if (errno == ERANGE && (value == 0 || std::isinf(value))) {
         return "数值“" + text + "”超出双精度小数的范围";
     }
-    if (error != std::errc() || next != end || !std::isfinite(value)) {
+    if (!plain || next == begin || next != end || !std::isfinite(value)) {
         return "“" + text + "”不是数值。要写成十进制，例如 123、-3.14、1.5e-7";
     }
     // 双精度小数只能精确表示 15 到 17 位，更长的整数会悄悄变成别的数。

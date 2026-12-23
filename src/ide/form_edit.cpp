@@ -1156,21 +1156,15 @@ Baseline TakeBaseline(std::uint32_t form) {
     return before;
 }
 
-// 撤销到开始之前，并确认完全恢复。撤销以后仍然不同时，把记录整块写回去。
-bool RestoreTo(const EditState& state, std::uint32_t form, const Baseline& before) {
+// 退回到开始之前，并确认完全恢复。撤销以后仍然不同时，把记录整块写回去。
+bool RestoreTo(UndoPoint& point, std::uint32_t form, const Baseline& before) {
     bool same = false;
-    const auto undo = [&] {
-        if (At<int>(kUndoTransaction) != -1) {  // 中途出错，事务还开着
-            AbandonUndo(entries::kUndo);
-        }
-        UndoTo(state.position);
-    };
     const auto check = [&] {
         same = FormIds() == before.forms && Table(Part(kAssemblies)).count == before.assemblies &&
                Table(Part(kSubs)).count == before.subs;
         entries::RefreshEditors(kHost, 0, nullptr, 0, 0);
     };
-    if (guard::Run(undo) != 0 || guard::Run(check) != 0 || !same || !form) {
+    if (guard::Run([&] { point.Return(); }) != 0 || guard::Run(check) != 0 || !same || !form) {
         return same;
     }
     const auto matches = [&] {
@@ -1208,19 +1202,14 @@ FormChanged WriteForm(const FormChange& change) {
     if (size > kLargestContent) {
         throw Error(Reason::kUnsupported, "窗口的内容超过 64 MB，没有修改。请换小一点的图片");
     }
+    UndoPoint point;
     const Baseline before = TakeBaseline(change.form);
-    void* editor = nullptr;
-    Protect("检查窗口", [&] { editor = TypingEditor(); });
     try {
-        FormChanged changed = Writer(change).Run();
-        if (editor) {
-            Protect("恢复光标", [&] { KeepTyping(editor); });
-        }
-        return changed;
+        return Writer(change).Run();
     } catch (const Crash& crash) {
-        ReportCrash(crash, RestoreTo(change.state, change.form, before));
+        ReportCrash(crash, RestoreTo(point, change.form, before));
     } catch (const Error& error) {
-        const bool restored = RestoreTo(change.state, change.form, before);
+        const bool restored = RestoreTo(point, change.form, before);
         if (error.reason == Reason::kDisabled || !restored) {
             throw Error(error.reason == Reason::kDisabled ? Reason::kDisabled : Reason::kFailed,
                         std::string(error.what()) + (restored ? "。窗口已经恢复原状" : "。没能恢复原来的内容，请让用户检查这个窗口，必要时用备份恢复"));
@@ -1234,6 +1223,7 @@ void RemoveForm(std::uint32_t form, const EditState& state) {
     CheckWritable();
     CheckEntries();
     CheckIdle(form, state);
+    UndoPoint point;
     const Baseline before = TakeBaseline(form);
     bool removed = false;
     try {
@@ -1251,10 +1241,10 @@ void RemoveForm(std::uint32_t form, const EditState& state) {
             removed = FormIds() == wanted;
         });
     } catch (const Crash& crash) {
-        ReportCrash(crash, RestoreTo(state, form, before));
+        ReportCrash(crash, RestoreTo(point, form, before));
     }
     if (!removed) {
-        const bool restored = RestoreTo(state, form, before);
+        const bool restored = RestoreTo(point, form, before);
         throw Error(Reason::kFailed, restored ? "IDE 没能删除这个窗口，已经恢复原状"
                                               : "删除的结果不对，而且没能恢复。请让用户检查程序树，必要时用备份恢复");
     }
@@ -1276,10 +1266,10 @@ std::vector<SubInfo> ListFormSubs(std::uint32_t assembly) {
     Protect("读取窗口程序集", [&] {
         const void* const object = assembly ? Table(Part(kAssemblies)).find(assembly) : nullptr;
         const auto count = object ? Field<std::uint32_t>(object, 0x3C) / 4 : 0;
-        const Table table(Part(kSubs));
+        SubFinder find;
         for (std::uint32_t i = 0; i < count; ++i) {
             const std::uint32_t id = Field<const std::uint32_t*>(object, 0x34)[i];
-            const void* const sub = table.find(id);
+            const void* const sub = find(id);
             if (!sub) {
                 continue;
             }

@@ -11,6 +11,7 @@
 #include "compile/ide_run.h"
 #include "compile/output_file.h"
 #include "ide/gbk.h"
+#include "main_thread.h"
 #include "text.h"
 
 namespace compile {
@@ -57,7 +58,7 @@ std::string FailureReason(const Result& result) {
         return "编译失败：" + result.diagnostics.front().message;
     }
     if (!result.prompts.empty()) {
-        return "编译没有完成。IDE 提示：" + result.prompts.back().text;
+        return "编译没有完成。IDE 提示：“" + result.prompts.back().text + "”";
     }
     return "编译失败，原因见 IDE 的输出";
 }
@@ -66,17 +67,16 @@ void Compile(const Request& request, const Host& host, Result& result) {
     std::optional<OutputFile> file;
     IdeOutcome outcome;
     std::exception_ptr error;
+    RequestScope::ConfirmNextCall();  // 编译会占住 IDE 很久，还会覆盖输出文件，没人等就不要开始
     host.on_main_thread([&] {
         const Clock::time_point begin = Clock::now();
         try {
-            const Target target = ProjectTarget();
-            if (target == Target::kEcom || request.target == Target::kEcom) {
-                throw Error("暂不支持编译易模块");
+            const Target own = ProjectTarget();
+            const Target target = request.target == Target::kAuto ? own : request.target;
+            if (target == Target::kEcom && own != Target::kEcom) {
+                throw Error("当前工程不是易模块，不能编译成 .ec。确实需要时，请让用户先在 IDE 的工程配置里改成易模块");
             }
-            if (request.target != Target::kAuto && request.target != target) {
-                throw Error("暂不支持编译成和工程不同的类型，请不要指定 target，或者改用 auto");
-            }
-            const bool static_link = request.static_link.value_or(true);
+            const bool static_link = request.static_link.value_or(target != Target::kEcom);
             file.emplace(request.output_path, target);
             outcome = CompileInIde(file->temporary_path(), target, static_link, host);
             result.target = target;
@@ -98,13 +98,16 @@ void Compile(const Request& request, const Host& host, Result& result) {
         result.output.replace(at, temporary.size(), ToUtf8(file->path()));  // 临时文件的路径对调用者没有意义
     }
     for (const Prompt& prompt : outcome.prompts) {
-        result.prompts.push_back({GbkToUtf8(prompt.text), prompt.answer});
+        const std::size_t end = prompt.text.find_last_not_of("\r\n ") + 1;  // 全是空白时为 0
+        result.prompts.push_back({GbkToUtf8(prompt.text.substr(0, end)), prompt.answer});
     }
     result.diagnostics = ParseDiagnostics(result.output, outcome.jump);
     if (!outcome.crash.empty()) {
         throw Error(outcome.crash);
     }
-    if (!ReportsSuccess(outcome.output, file->temporary_path())) {
+    // 易模块写好之后，IDE 还可能按用户的设置自动签名，签名失败时“写出…成功”已经输出过了。
+    const bool sign_failed = result.target == Target::kEcom && !result.diagnostics.empty();
+    if (sign_failed || !ReportsSuccess(outcome.output, file->temporary_path())) {
         throw Error(FailureReason(result));
     }
     if (outcome.uncertain) {

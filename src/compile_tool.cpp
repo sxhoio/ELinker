@@ -1,9 +1,9 @@
 #include "compile_tool.h"
 
 #include <algorithm>
-#include <iterator>
 #include <string_view>
 
+#include "arguments.h"
 #include "compile/compile.h"
 #include "ide/code_text.h"
 #include "ide.h"
@@ -100,38 +100,52 @@ json ToJson(const compile::Result& result) {
     const bool started = result.target != compile::Target::kAuto;
     json diagnostics = json::array();
     for (const compile::Diagnostic& each : result.diagnostics) {
-        json item = {{"message", each.message}, {"page", OrNull(each.page)}, {"line", nullptr}, {"first_line", nullptr},
-                     {"text", nullptr}};
+        json line, first_line, text;
         if (each.line) {
-            item["line"] = *each.line;
-            item["first_line"] = each.first_line;
-            std::string text;
+            line = *each.line;
+            first_line = each.first_line;
+            std::string joined;
             for (std::size_t i = 0; i < each.context.size(); ++i) {
-                text += (i ? "\n" : "") + each.context[i];
+                joined += (i ? "\n" : "") + each.context[i];
             }
-            item["text"] = text;
+            text = std::move(joined);
         }
-        diagnostics.push_back(std::move(item));
+        diagnostics.push_back(JsonObject({{"message", each.message},
+                                          {"page", OrNull(each.page)},
+                                          {"line", std::move(line)},
+                                          {"first_line", std::move(first_line)},
+                                          {"text", std::move(text)}}));
     }
     json prompts = json::array();
     for (const compile::Prompt& prompt : result.prompts) {
-        prompts.push_back({{"text", prompt.text}, {"answer", prompt.answer}});
+        prompts.push_back(JsonObject({{"text", prompt.text}, {"answer", prompt.answer}}));
     }
-    return {{"ok", result.ok},
-            {"error", result.ok ? json(nullptr) : json(Sentence(result.error))},
-            {"output_path", OrNull(ToUtf8(result.output_path))},
-            {"target", started ? json(TargetName(result.target)) : json(nullptr)},
-            {"static", started ? json(result.static_link) : json(nullptr)},
-            {"size", result.ok ? json(result.size) : json(nullptr)},
-            {"output", result.output},
-            {"prompts", std::move(prompts)},
-            {"diagnostics", std::move(diagnostics)}};
+    json error, target, static_link, size;
+    if (result.ok) {
+        size = result.size;
+    } else {
+        error = Sentence(result.error);
+    }
+    if (started) {
+        target = TargetName(result.target);
+        if (result.target != compile::Target::kEcom) {
+            static_link = result.static_link;
+        }
+    }
+    return JsonObject({{"ok", result.ok},
+                       {"error", std::move(error)},
+                       {"output_path", OrNull(ToUtf8(result.output_path))},
+                       {"target", std::move(target)},
+                       {"static", std::move(static_link)},
+                       {"size", std::move(size)},
+                       {"output", result.output},
+                       {"prompts", std::move(prompts)},
+                       {"diagnostics", std::move(diagnostics)}});
 }
 
 }  // namespace
 
 Tool MakeCompileTool(MainThread& main_thread) {
-    using namespace schema;
     const compile::Host host = {
         .on_main_thread =
             [&main_thread](const std::function<void()>& work) {
@@ -147,8 +161,6 @@ Tool MakeCompileTool(MainThread& main_thread) {
         .locate = Locate,
     };
     const HWND ide_window = ide::MainWindow();
-    std::vector<std::string> targets;
-    std::ranges::transform(kTargets, std::back_inserter(targets), [](const auto& each) { return each.name; });
     return {
         "compile", "编译工程",
         "编译 IDE 里当前的工程，包括还没保存的修改；只编译，不运行，也不保存工程。做完才返回，大工程可能要几分钟，"
@@ -156,7 +168,9 @@ Tool MakeCompileTool(MainThread& main_thread) {
         "diagnostics 是错误信息和出错的页面、行号（和 read_page 一致，不能确定时为 null）；output 是 IDE 输出的原文；"
         "prompts 是编译期间 IDE 弹出的提示和 ELinker 代为做出的选择。"
         "没有被调用的子程序也会参与编译检查，不需要为了检查而添加调用。"
-        "代码有错时，IDE 会像用户自己编译一样打开出错的页面，光标停在出错的位置。暂不支持编译易模块，也不支持编译成和工程自身不同的类型。",
+        "代码有错时，IDE 会像用户自己编译一样打开出错的页面，光标停在出错的位置。"
+        "可以用 target 编译成和工程自身不同的类型，只影响这一次，不改工程设置。"
+        "易模块工程默认编译出 .ec；要试运行，就用 win_console_exe 编译成控制台程序，它从 _启动子程序 开始执行。",
         [&main_thread, host, ide_window](int, const json& arguments) {
             RequireNotCompiling();
             RequireSupportedIde();
@@ -170,12 +184,10 @@ Tool MakeCompileTool(MainThread& main_thread) {
             }
             return content;
         },
-        Object({{"output_path", Text("输出文件的完整路径，所在目录必须已经存在。没有扩展名时按类型补上")},
-                {"target", Choice(std::move(targets), "编译成什么：auto 是工程自身的类型，默认；win_exe 窗口程序，"
-                                                      "win_console_exe 控制台程序，win_dll 动态库；ecom（易模块）暂不支持。"
-                                                      "目前只能是工程自身的类型，一般不用给出")},
-                {"static", Flag("是否静态编译，默认 true。静态编译的程序不依赖支持库文件，但编译更慢")}},
-               {"output_path"}),
+        ParseJson(R"({"additionalProperties":false,"required":["output_path"],"type":"object","properties":{
+          "output_path":{"description":"输出文件的完整路径，所在目录必须已经存在。没有扩展名时按类型补上","type":"string"},
+          "static":{"description":"是否静态编译，默认 true。静态编译的程序不依赖支持库文件，但编译更慢。易模块没有静态编译，不要给出","type":"boolean"},
+          "target":{"description":"编译成什么：auto 是工程自身的类型，默认；win_exe 窗口程序；win_console_exe 控制台程序；win_dll 动态库，至少要有一个公开的子程序；ecom 易模块，只用于易模块工程。没有 _启动子程序 的窗口工程只能编译成 win_exe","enum":["auto","win_exe","win_console_exe","win_dll","ecom"],"type":"string"}}})"),
         false,
     };
 }

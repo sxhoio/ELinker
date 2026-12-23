@@ -12,10 +12,44 @@
 #include <optional>
 #include <type_traits>
 
+#include "function_ref.h"
+
 // 主线程在限定时间内没有执行任务，任务已作废。
 struct MainThreadBusy : std::exception {};
 // 服务正在停止，任务已作废。
 struct MainThreadStopped : std::exception {};
+
+// 正在处理的请求，和处理它的线程绑定。每一步等主线程都有期限，但一次写入有很多步，机器很忙时加起来
+// 可以超过一分钟。对方早就放弃了，这时再写进去，AI 会以为没写成。所以动手之前最后确认一次对方还在等。
+class RequestScope {
+public:
+    // connected 报告对方还连着没有，会在主线程调用，要很快返回。limit 是从现在起最晚多久可以动手。
+    explicit RequestScope(FunctionRef<bool()> connected, std::chrono::milliseconds limit = std::chrono::seconds(30))
+        : connected_(connected), deadline_(std::chrono::steady_clock::now() + limit) {
+        current_ = this;
+    }
+    ~RequestScope() { current_ = nullptr; }
+    RequestScope(const RequestScope&) = delete;
+    RequestScope& operator=(const RequestScope&) = delete;
+
+    // 当前线程的下一次 MainThread::Call 要动手了：轮到它时先确认，对方不等了就作废，抛 MainThreadBusy。
+    // 只管下一次，写完以后的 Call 不受影响。当前线程不是在处理请求时什么都不做。
+    static void ConfirmNextCall() {
+        if (current_) {
+            current_->confirm_ = true;
+        }
+    }
+
+private:
+    friend class MainThread;
+
+    bool wanted() const { return std::chrono::steady_clock::now() < deadline_ && connected_(); }
+
+    static inline thread_local RequestScope* current_ = nullptr;
+    const FunctionRef<bool()> connected_;
+    const std::chrono::steady_clock::time_point deadline_;
+    bool confirm_ = false;
+};
 
 // 把工作派到 IDE 主线程执行。构造、析构、Stop 都必须在主线程调用。
 //
@@ -33,7 +67,8 @@ public:
     template <class Work>
     auto Call(Work work) {
         std::optional<std::invoke_result_t<Work>> result;
-        Run([&] { result.emplace(work()); });
+        const auto run = [&] { result.emplace(work()); };
+        Run(run);
         return std::move(*result);
     }
 
@@ -45,16 +80,19 @@ public:
 
     // 作废所有还没开始的任务，并拒绝新任务。之后等待方会立即返回，不再依赖主线程。
     void Stop();
+    // Stop 之后置位。长时间的后台工作（解包别的工程）等它，停止服务时不用陪着等。
+    HANDLE stop_event() const { return stop_event_; }
 
 private:
     struct Job {
         enum class State { kWaiting, kRunning, kDone, kCancelled };
-        std::function<void()> work;
+        FunctionRef<void()> work;  // 指向调用方的局部变量。只有调用方还在等时才会调用
+        const RequestScope* request = nullptr;  // 不为空时，执行前先确认请求方还在等。也属于调用方
         State state = State::kWaiting;
         std::exception_ptr error;
     };
 
-    void Run(std::function<void()> work);
+    void Run(FunctionRef<void()> work);
     void Wake();  // 让主线程来取任务。要先拿到 mutex_
     void RunJobs(void* const* frame);
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
@@ -62,6 +100,7 @@ private:
     const HWND ide_window_;
     const std::chrono::milliseconds timeout_;
     HWND window_ = nullptr;
+    const HANDLE stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     bool running_ = false;  // 这两项只在主线程使用
     std::function<void()> after_job_;
 

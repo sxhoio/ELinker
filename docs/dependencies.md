@@ -43,6 +43,8 @@ e-packager 自身还可能联网：从 GitHub 下载 BlackMoonModernCore；经�
 
 `ELinker.fne` 实际用到的开源组件只有 CivetWeb 和 nlohmann/json。
 
+正则搜索用 Windows 自带的 ICU（`icu.dll`，较早的系统用 `icuin.dll`），用到时才从系统目录加载，不随插件分发。
+
 选型时排除的：cpp-httplib（README 写明不支持 32 位平台，没有做过 32 位的安全检查，监听默认允许共用端口）、Mongoose（GPL）、libmicrohttpd（LGPL）。
 
 固定在提交而不是发布版：最新发布版 v1.16（2023-04）有已公开的漏洞，修复只在主分支上。主分支最新的 `588860e3` 有语法错误，编译不过，所以用它的前一个提交。
@@ -60,9 +62,22 @@ e-packager 自身还可能联网：从 GitHub 下载 BlackMoonModernCore；经�
 
 NVD 里另有几条提到 CivetWeb 的是 Pi-hole 自己的问题，与我们无关。升级版本或增加编译选项时要重新核对这张表。
 
-补丁 `third_party\civetweb\elinker.patch`：修两个问题：停止服务时，已接受但还没处理的连接会被丢掉，套接字既不关闭也不断开（上游没有修复）；读超时偶尔会多等一整个超时。升级版本时要重新打这个补丁，`tests\core_test.cpp` 和 `tests\http_test.cpp` 里有对应的测试。
+补丁 `third_party\civetweb\elinker.patch`：修两个问题：停止服务时，已接受但还没处理的连接会被丢掉，套接字既不关闭也不断开（上游没有修复）；读超时偶尔会多等一整个超时。另有一处减小体积：定义 `ELINKER_CALLBACK_ONLY` 时，请求交给我们的回调后就返回，认证、文件服务、SSI、跳转、自定义错误页和访问日志的代码不链接进来。升级版本时要重新打这个补丁，`tests\core_test.cpp` 和 `tests\http_test.cpp` 里有对应的测试。回调必须处理所有请求（返回非 0），否则这个请求得不到回应。
 
-编译选项见 `third_party\CMakeLists.txt`：关掉 TLS、CGI 和文件服务；把 `SOCKET_TIMEOUT_QUANTUM` 设成最大，否则它每 2 秒醒一次。
+编译选项见 `third_party\CMakeLists.txt`：关掉 TLS、CGI、文件服务和缓存头；把 `SOCKET_TIMEOUT_QUANTUM` 设成最大，否则它每 2 秒醒一次。
+
+## e-packager（`open_external_code` 用，可选）
+
+不随 `ELinker.fne` 分发，由 `scripts\install.ps1 -Packager <发布包 zip>` 解出 `e-packager.exe`，放到 `%LOCALAPPDATA%\ELinker\tools\`。发布包里没有许可证文件，两份许可证（`LICENSE`、`LICENSE.BlackMoonNG.txt`）放在 `third_party\e-packager\`，安装时一起复制过去。仓库里只有许可证，没有程序。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `e-packager-v1.2.32-windows-win32.zip` | `6fcc12d4165065843a5f7f50c62051a952b52676db3d492f9732c612778cd1a8` |
+| `e-packager.exe`（zip 内） | `7416fd0aee1c366f11b83b742ca3dac148da4b50c4e596ad6ec824779044e287` |
+
+启动前核对 `e-packager.exe` 的 SHA-256（`src\external_code.h` 的 `kPackagerSha256` 和 `install.ps1` 各有一份，换版本时一起改）。
+
+**更新检查。** 发布版每次启动都会去查新版本，没有选项能关。ELinker 把它放进 Job 对象，出站限到每秒 1 字节，看到结果行就结束进程。这样连接发不出数据，但仍可能有一次 `api.github.com` 的域名查询。
 
 ## 许可证依据与注意点
 

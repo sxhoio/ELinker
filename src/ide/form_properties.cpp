@@ -4,9 +4,11 @@
 #include <commctrl.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -38,24 +40,93 @@ std::vector<PropertyValue> TryRead(const LIB_DATA_TYPE_INFO& type, const std::ve
     return code == 0 ? values : std::vector<PropertyValue>();
 }
 
-std::optional<std::string_view> FindRecord(const FormRecords& records, std::uint32_t id) {
+// 设计器里的活动组件，没有时返回 0。
+HUNIT ActiveUnit(const void* form, std::uint32_t id, std::uint32_t type) {
+    const FormRecords records(form);
     for (std::uint32_t i = 0; i < records.count; ++i) {
-        if (records.ids[i] == id) {
-            return records.at(i);
+        form_format::Item item;
+        if (records.ids[i] == id && form_format::Parse(records.at(i), item) && item.type == type) {
+            return item.live;
         }
     }
-    return std::nullopt;
+    return 0;
 }
 
-std::vector<std::uint32_t> AllComponents(const FormRecords& records) {
-    std::vector<std::uint32_t> ids;
-    for (std::uint32_t i = 0; i < records.count; ++i) {
-        if (Field<std::uint32_t>(records.at(i).data(), 0) != form_format::kMenuType) {
-            ids.push_back(records.ids[i]);
+// ---------------------------------------------------------------- 记住读出的属性
+
+// 压紧的属性值：每个值先是 1 字节种类，后面是内容。图片这类长的内容本来就在组件的私有数据里，只记位置。
+enum Packed : char { kUnknown, kZero, kNumber, kReal, kBytes, kInData };
+
+template <class T>
+void Put(std::string& out, const T& value) {
+    out.append(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+template <class T>
+T Get(const char*& at) {
+    T value;
+    std::memcpy(&value, at, sizeof(value));
+    at += sizeof(value);
+    return value;
+}
+
+std::string Pack(const std::vector<PropertyValue>& values, std::string_view data) {
+    std::string out;
+    for (const PropertyValue& value : values) {
+        if (!value.bytes.empty()) {
+            const std::size_t place = value.bytes.size() > 2 * sizeof(std::uint32_t) ? data.find(value.bytes) : data.npos;
+            out += place == data.npos ? kBytes : kInData;
+            Put(out, value.bytes.size());
+            if (place == data.npos) {
+                out += value.bytes;
+            } else {
+                Put(out, place);
+            }
+        } else if (value.real != 0) {
+            out += kReal;
+            Put(out, value.real);
+        } else if (value.number != 0) {
+            out += kNumber;
+            Put(out, value.number);
+        } else {
+            out += value.known ? kZero : kUnknown;
         }
     }
-    return ids;
+    return out;
 }
+
+std::vector<PropertyValue> Unpack(const std::string& packed, std::string_view data) {
+    std::vector<PropertyValue> values;
+    for (const char *at = packed.data(), *const end = at + packed.size(); at != end;) {
+        PropertyValue& value = values.emplace_back();
+        const char kind = *at++;
+        value.known = kind != kUnknown;
+        if (kind == kNumber) {
+            value.number = Get<int>(at);
+        } else if (kind == kReal) {
+            value.real = Get<double>(at);
+        } else if (kind == kBytes) {
+            const auto size = Get<std::size_t>(at);
+            value.bytes.assign(at, size);
+            at += size;
+        } else if (kind == kInData) {
+            const auto size = Get<std::size_t>(at);
+            value.bytes = data.substr(Get<std::size_t>(at), size);
+        }
+    }
+    return values;
+}
+
+constexpr std::size_t kLargestMemory = 1 << 20;  // 大约记到这么多字节就清空重来
+constexpr std::size_t kNodeSize = 100;           // 每一条除了内容以外占的内存，大约
+
+struct Memory {
+    std::mutex mutex;
+    std::string session;  // 记的是哪个工程的
+    std::size_t size = 0;
+    std::map<std::string, std::string> values;
+};
+Memory g_memory;
 
 // ---------------------------------------------------------------- 写成文本
 
@@ -139,59 +210,134 @@ std::optional<std::string> TextList(std::string_view bytes) {
 
 }  // namespace
 
-FormProperties ReadFormProperties(PageId id, const std::vector<std::uint32_t>& components, int budget_ms) {
+std::vector<ComponentKind> DescribeKinds(const FormData& data) {
     CheckAccess();
-    FormProperties result;
-    bool found = false;
+    std::vector<ComponentKind> kinds;
     Protect("读取组件属性", [&] {
-        const void* form = FindForm(id);
-        if (!form) {
-            return;
-        }
-        found = true;
-        const ULONGLONG begin = GetTickCount64();
-        const FormRecords records(form);
-        const bool live = DesignerOpen(form);
-        const std::vector<std::uint32_t> wanted = components.empty() ? AllComponents(records) : components;
-        Host host;
-        for (std::size_t i = 0; i < wanted.size(); ++i) {
-            if (i > 0 && GetTickCount64() - begin >= static_cast<ULONGLONG>(budget_ms)) {
-                result.remaining.assign(wanted.begin() + static_cast<std::ptrdiff_t>(i), wanted.end());
-                break;
+        for (const auto& [number, unused] : data.types) {
+            const LIB_DATA_TYPE_INFO* const type = number == form_format::kMenuType ? nullptr : FindComponentType(number);
+            if (type) {
+                kinds.push_back({number, type, Describe(*type), {}});
             }
-            const auto record = FindRecord(records, wanted[i]);
-            form_format::Item item;
-            const LIB_DATA_TYPE_INFO* const type =
-                record && form_format::Parse(*record, item) && !item.is_menu() ? FindComponentType(item.type) : nullptr;
-            if (!type) {
-                result.unreadable.push_back(wanted[i]);
-                continue;
-            }
-            auto kind = std::ranges::find(result.kinds, item.type, &ComponentKind::type);
-            if (kind == result.kinds.end()) {
-                ComponentKind added{item.type, Describe(*type), {}};
-                added.defaults = TryRead(*type, added.properties, [&] {
-                    return host.Create(*type, {}, id.object, wanted[i], item.width, item.height);
-                });
-                added.defaults.resize(added.properties.size());
-                result.kinds.push_back(std::move(added));
-                kind = result.kinds.end() - 1;
-            }
-            std::vector<PropertyValue> values = TryRead(*type, kind->properties, [&] {
-                return live && item.live ? item.live
-                                         : host.Create(*type, item.data, id.object, wanted[i], item.width, item.height);
-            });
-            if (values.size() != kind->properties.size()) {
-                result.unreadable.push_back(wanted[i]);
-                continue;
-            }
-            result.components.push_back({wanted[i], std::move(values)});
         }
     });
-    if (!found) {
-        throw Error(Reason::kNotFound, "找不到这个窗口，它可能已经被删除，请重新列出页");
+    return kinds;
+}
+
+PropertyReader::PropertyReader(const FormData& data, const std::vector<std::string>& digests, std::vector<ComponentKind> kinds,
+                               const std::vector<std::uint32_t>& wanted)
+    : data_(data) {
+    result_.kinds = std::move(kinds);
+    std::vector<char> used(result_.kinds.size(), 0);
+    for (std::size_t i = 0; i < data.ids.size(); ++i) {
+        const std::uint32_t id = data.ids[i];
+        const std::string_view record = data.records[i];
+        form_format::Item item;
+        if ((!wanted.empty() && std::ranges::find(wanted, id) == wanted.end()) || !form_format::Parse(record, item) ||
+            item.is_menu()) {
+            continue;
+        }
+        const auto kind = std::ranges::find(result_.kinds, item.type, &ComponentKind::type);
+        if (kind == result_.kinds.end()) {
+            result_.unreadable.push_back(id);
+            continue;
+        }
+        const auto place = static_cast<std::size_t>(kind - result_.kinds.begin());
+        std::string key;
+        Put(key, kind->definition);
+        if (!used[place]) {
+            used[place] = 1;
+            defaults_.push_back({id, place, item.width, item.height, {}, key, false});
+        }
+        if (data.designer_open) {
+            key = "live" + std::to_string(id);
+        } else if (!item.data.empty()) {  // 没有私有数据的就是默认的组件，和上面那一个相同
+            key += digests[i];
+        }
+        units_.push_back({id, place, item.width, item.height, record.substr(record.size() - item.data.size()), key,
+                          data.designer_open});
     }
-    return result;
+    const std::lock_guard lock(g_memory.mutex);
+    if (g_memory.session != data.session) {
+        g_memory.session = data.session;
+        g_memory.values.clear();
+        g_memory.size = 0;
+    }
+    for (const std::vector<Unit>* const list : {&defaults_, &units_}) {
+        for (const Unit& unit : *list) {
+            const auto [found, added] = found_.try_emplace(unit.key);
+            if (!added) {
+                continue;
+            }
+            if (const auto known = g_memory.values.find(unit.key); known != g_memory.values.end()) {
+                found->second = known->second;
+            } else {
+                missing_.push_back(&unit);
+            }
+        }
+    }
+}
+
+void PropertyReader::Read(int budget_ms) {
+    CheckAccess();
+    Protect("读取组件属性", [&] {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+        const void* const form = FindForm({PageType::kForm, data_.id});
+        const bool live = data_.designer_open && form && DesignerOpen(form);
+        Host host;
+        while (!done() && std::chrono::steady_clock::now() < end) {
+            const Unit& unit = *missing_[next_++];
+            const ComponentKind& kind = result_.kinds[unit.kind];
+            const LIB_DATA_TYPE_INFO* const type = FindComponentType(kind.type);
+            if (type != kind.definition) {
+                continue;  // 刚刚换了工程或者支持库
+            }
+            const std::vector<PropertyValue> values = TryRead(*type, kind.properties, [&] {
+                const HUNIT active = live && unit.live ? ActiveUnit(form, unit.id, kind.type) : 0;
+                return active ? active : host.Create(*type, unit.data, data_.id, unit.id, unit.width, unit.height);
+            });
+            if (values.size() == kind.properties.size()) {
+                found_[unit.key] = Pack(values, unit.data);
+            }
+        }
+    });
+}
+
+FormProperties PropertyReader::Take() {
+    {
+        const std::lock_guard lock(g_memory.mutex);
+        std::size_t added = 0;
+        for (const Unit* const unit : missing_) {
+            added += unit->live ? 0 : kNodeSize + unit->key.size() + found_[unit->key].size();
+        }
+        if (g_memory.session != data_.session || g_memory.size + added > kLargestMemory) {
+            g_memory.values.clear();
+            g_memory.size = 0;
+            g_memory.session = data_.session;
+        }
+        for (const Unit* const unit : missing_) {
+            const std::string& packed = found_[unit->key];
+            const std::size_t size = kNodeSize + unit->key.size() + packed.size();
+            if (!unit->live && !packed.empty() && g_memory.size + size <= kLargestMemory &&
+                g_memory.values.try_emplace(unit->key, packed).second) {
+                g_memory.size += size;
+            }
+        }
+    }
+    for (const Unit& unit : defaults_) {
+        ComponentKind& kind = result_.kinds[unit.kind];
+        kind.defaults = Unpack(found_[unit.key], unit.data);
+        kind.defaults.resize(kind.properties.size());
+    }
+    for (const Unit& unit : units_) {
+        const std::string& packed = found_[unit.key];
+        if (packed.empty() && !result_.kinds[unit.kind].properties.empty()) {
+            result_.unreadable.push_back(unit.id);
+        } else {
+            result_.components.push_back({unit.id, Unpack(packed, unit.data)});
+        }
+    }
+    return std::move(result_);
 }
 
 std::string FormatProperty(const PropertyInfo& info, const PropertyValue& value) {

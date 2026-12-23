@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <string_view>
 
+#include "arguments.h"
 #include "ide/gbk.h"
 #include "tool_support.h"
 
@@ -14,7 +15,6 @@ using commands::Argument;
 using commands::Command;
 
 constexpr int kDefaultLimit = 20;
-constexpr int kMaxLimit = 100;
 constexpr std::size_t kFullCount = 2;      // 结果不超过这么多条时给完整说明
 constexpr std::size_t kBriefExplain = 50;  // 一行里的说明和常量值最多几个字
 constexpr char kSeparator[] = "｜";
@@ -84,6 +84,7 @@ std::string Signature(const Command& command, bool full) {
             }
             return command.name + " = " + (full ? OneLine(command.value) : Brief(command.value));
         }
+        case Command::Kind::kGlobalVar: return "全局变量 " + command.return_type + " " + command.name;
         default: break;
     }
     std::vector<std::string> arguments;
@@ -171,7 +172,7 @@ json CommandResultJson(const commands::Query& query, const commands::Result& res
     for (const Command& command : result.found) {
         results.push_back(full ? Full(command) : Line(command));
     }
-    json content = {{"results", std::move(results)}};
+    json content = JsonObject({{"results", std::move(results)}});
 
     std::string hint;
     if (result.total == 0) {
@@ -193,11 +194,11 @@ json CommandResultJson(const commands::Query& query, const commands::Result& res
 }
 
 Tool MakeCommandTool(MainThread& main_thread) {
-    using namespace schema;
     return {
         "search_commands", "查命令",
-        "查当前工程能用的支持库命令、对象方法、数据类型、常量，以及所引用模块的公开子程序和类方法。"
-        "写代码时用到没有把握的命令，先查它，不要猜命令名和参数。工程自己的子程序用 search_code 查。"
+        "查当前工程能用的支持库命令、对象方法、数据类型、常量，以及所引用模块的公开子程序、类方法、数据类型、"
+        "DLL 命令、常量和全局变量（所属库写成“模块 模块名”）。"
+        "写代码时用到没有把握的命令或类型，先查它，不要猜名称、成员和参数。工程自己的声明用 search_code 查。"
         "results 每项格式为“名称 (参数类型 参数名, …) → 返回类型｜所属库｜说明”：[ ] 里的参数可以省略；"
         "“变量”表示必须传变量，命令会改写它；类型后的 [] 表示要传数组；“…”表示最后一个参数可以重复。"
         "“类型.方法”是对象方法，写代码时把类型名换成变量名；常量带开头的 #。"
@@ -221,10 +222,9 @@ Tool MakeCommandTool(MainThread& main_thread) {
             }
             return content;
         },
-        Object({{"query", Text("要找的名称或说明里的词，例如“取文本左边”“取长度”“时钟”。几个词用空格隔开，要全部命中；"
-                               "查对象方法可以写“类型.方法”")},
-                {"library", Text("只查名称或文件名里含有它的支持库，“模块”表示只查模块。默认查全部")},
-                {"limit", Integer(1, kMaxLimit, "最多返回多少条，默认 20")}},
-               {"query"}),
+        ParseJson(R"({"additionalProperties":false,"required":["query"],"type":"object","properties":{
+          "library":{"description":"只查名称或文件名里含有它的支持库；“模块”表示只查模块，写模块名只查这个模块。默认查全部","type":"string"},
+          "limit":{"description":"最多返回多少条，默认 20","maximum":100,"minimum":1,"type":"integer"},
+          "query":{"description":"要找的名称或说明里的词，例如“取文本左边”“取长度”“时钟”。几个词用空格隔开，要全部命中；查对象方法可以写“类型.方法”","type":"string"}}})"),
     };
 }

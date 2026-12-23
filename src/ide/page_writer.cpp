@@ -59,6 +59,8 @@ const auto RebuildIndexes = reinterpret_cast<int(__thiscall*)(void* sub, int off
 const auto GetUnitSize = reinterpret_cast<int(__stdcall*)(const char* unit)>(0x4EE210);
 // 内容变了以后重算布局并重画，all 为 1 时其他打开着的页也重画。
 const auto RefreshEditor = reinterpret_cast<int(__thiscall*)(void* editor, int all, int now)>(0x4CA1A0);
+// 从缓冲区里去掉一段，剩下的往前移。
+const auto RemoveBytes = reinterpret_cast<int(__thiscall*)(entries::Buffer*, int offset, int size)>(0x4922F0);
 
 struct Signature {
     std::uintptr_t address;
@@ -71,6 +73,7 @@ const Signature kSignatures[] = {
     {0x4EBE10, {"\x6A\xFF\x68\x58\x11\x5F\x00\x64\xA1\x00\x00\x00\x00\x50\x64\x89", 16}},
     {0x4EE210, {"\x56\x8B\x74\x24\x08\x8A\x06\x50\xE8\x83\xFF\xFF\xFF\x83\xC4\x04", 16}},
     {0x4CA1A0, {"\x53\x56\x57\x8B\xF9\x8B\x07\xFF\x90\xDC\x00\x00\x00\x8B\x4F\x1C", 16}},
+    {0x4922F0, {"\x53\x55\x56\x8B\x74\x24\x10\x83\xFE\xFF\x8B\xE9\x75\x21\x8B\x45", 16}},
 };
 
 // 第一个和预期不同的入口，都一致时为 0。
@@ -1140,6 +1143,10 @@ constexpr std::uint16_t kInsertVar = 306;
 constexpr std::size_t kUndoLog = 0x0C;         // 撤销对象里已经提交的记录，后面可能有能重做的步骤
 constexpr std::size_t kPendingRecords = 0x20;  // 还没提交的记录
 
+entries::Buffer& UndoLog() {
+    return Field<entries::Buffer>(entries::kUndo, kUndoLog);
+}
+
 struct Step {
     std::string_view begun;  // 开始和结束时的视图状态
     std::string_view ended;
@@ -1188,8 +1195,7 @@ bool EditedHere(void* editor) {
     const auto by_user = [&](const Step& step) {
         return !step.own && (step.new_row || (step.begun.starts_with(cell) && step.ended.starts_with(cell)));
     };
-    const auto& buffer = Field<entries::Buffer>(entries::kUndo, kUndoLog);
-    const std::string_view log(buffer.data, buffer.length);
+    const std::string_view log(UndoLog().data, UndoLog().length);
     const auto position = static_cast<std::size_t>(std::max(UndoPosition(), 0));
     std::size_t at = 0;
     while (at < position) {
@@ -1245,37 +1251,90 @@ bool Overlaps(const Slots& slots, Range range, int row) {
            row < slots[range.end - 1].row + slots[range.end - 1].rows;
 }
 
-// 撤销到 position，也就是写入之前，并去掉留下的“重做”。正常只有一步，但不能依赖这一点。
-void Revert(int position) {
-    for (int steps = 0; UndoPosition() > position && steps < 1000; ++steps) {
-        const int before = UndoPosition();
-        entries::StepUndo(kHost, 1, 1);
-        if (UndoPosition() >= before) {
-            break;
+constexpr std::uintptr_t kUndoLimit = 0x675544;  // 撤销记录的上限，字节，来自 IDE 的设置。不大于 0 表示不限制
+
+// 和 IDE 提交时做的一样（0x50C079）：超过上限就从头部丢掉整步，最近一步总是留着。
+void TrimUndoLog(int limit) {
+    entries::Buffer& log = UndoLog();
+    const int size = static_cast<int>(log.length);
+    if (limit <= 0 || size <= limit || UndoPosition() != size || ChangedEntry() != 0) {
+        return;
+    }
+    int cut = 0;
+    for (int at = 0; at < size && cut < size - limit; at += static_cast<int>(kRecordHead) + Field<int>(log.data + at, 2)) {
+        if (Field<std::uint16_t>(log.data + at, 0) == kStepBegin) {
+            cut = at;
         }
     }
-    Field<entries::Buffer>(entries::kUndo, kUndoLog).length = static_cast<std::uint32_t>(UndoPosition());
+    if (cut > 0) {
+        RemoveBytes(&log, 0, cut);
+        At<int>(kUndoPosition) = static_cast<int>(log.length);
+        Field<int>(kProject, kForceModified) = 1;  // 存盘时的位置已经对不上了
+    }
 }
 
 }  // namespace
+
+UndoPoint::UndoPoint()
+    : limit_(std::exchange(At<int>(kUndoLimit), 0)), position_(UndoPosition()), forced_(Field<int>(kProject, kForceModified)) {
+    guard::Run([this] {
+        const entries::Buffer& log = UndoLog();
+        redo_ = std::string_view(log.data, log.length).substr(static_cast<std::size_t>(position_));
+        void* const current = At<void*>(kCurrentEditor);
+        typing_ = current && IsTyping(current) ? current : nullptr;
+    });
+}
+
+UndoPoint::~UndoPoint() {
+    At<int>(kUndoLimit) = limit_;
+    guard::Run([this] {
+        if (UndoPosition() > position_) {
+            TrimUndoLog(limit_);
+        }
+        // 我们改了别处，用户没有新动作，不要因此当成他停下了。
+        if (typing_ && typing_ == At<void*>(kCurrentEditor)) {
+            g_typing.state = TypingState(typing_);
+        }
+    });
+}
+
+void UndoPoint::Return() {
+    if (At<int>(kUndoTransaction) != -1) {  // 中途出错。先提交，已经做了的才能撤销
+        entries::CommitUndo(entries::kUndo, nullptr);
+    }
+    while (UndoPosition() > position_) {
+        const int before = UndoPosition();
+        entries::StepUndo(kHost, 1, 1);
+        UndoLog().length = static_cast<std::uint32_t>(UndoPosition());
+        if (UndoPosition() >= before) {
+            break;  // IDE 不肯撤销，调用者核对内容时会发现
+        }
+    }
+    if (UndoPosition() == position_) {
+        UndoLog().length = static_cast<std::uint32_t>(position_);  // 什么都没提交时，能重做的还在里面
+        entries::AppendBuffer(&UndoLog(), redo_.data(), static_cast<int>(redo_.size()));
+        Field<int>(kProject, kForceModified) = forced_;
+    }
+}
+
+void UndoPoint::Crashed(const char* action, DWORD code, FunctionRef<bool()> same) {
+    bool restored = false;
+    guard::Run([&] {
+        Return();
+        restored = same();
+    });
+    try {
+        Fail(action, code, !restored);
+    } catch (const Error& error) {
+        throw Error(error.reason, std::string(error.what()) + (restored ? "。已经恢复原状，没有修改"
+                                                                        : "。没能恢复原来的内容，请让用户检查，必要时用备份恢复"));
+    }
+}
 
 void BeginOwnStep(entries::Buffer* view) {
     entries::BeginUndo(entries::kUndo, view);
     constexpr char kMark[kRecordHead] = {kOwnMark & 0xFF, kOwnMark >> 8};
     entries::AppendBuffer(&Field<entries::Buffer>(entries::kUndo, kPendingRecords), kMark, sizeof(kMark));
-}
-
-void UndoTo(int position) {
-    Revert(position);
-}
-
-void* TypingEditor() {
-    void* const current = At<void*>(kCurrentEditor);
-    return current && IsTyping(current) ? current : nullptr;
-}
-
-void KeepTyping(void* editor) {
-    g_typing.state = TypingState(editor);
 }
 
 std::string RowText(void* editor, int row) {
@@ -1293,6 +1352,11 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
     std::string problem;
     Reason reason = Reason::kUnsupported;
     bool touched = false;
+    UndoPoint point;
+    const auto unchanged = [&] {
+        std::string text;
+        return FormatPage(id, text) && text == expected;
+    };
     const DWORD code = guard::Run([&] {
         // 到 touched 为止都不会改动工程。
         if (!FormatPage(id, result.text)) {
@@ -1358,9 +1422,8 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
         }
 
         void* const current = At<void*>(kCurrentEditor);
-        const bool typing = TypingEditor() != nullptr;
         if (const int row = Field<int>(editor, kCaretRow);
-            typing && current == editor &&
+            point.typing() && current == editor &&
             (Overlaps(var_slots, *var_range, row) ||
              (id.type == PageType::kCode
                   ? std::ranges::any_of(steps, [&](const SubStep& step) { return Overlaps(slots, slots_of(step), row); })
@@ -1371,7 +1434,6 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
         }
 
         touched = true;
-        const int undo_position = UndoPosition();
         const PauseDrawing pause(editor);
         Position position(editor);
         {
@@ -1449,23 +1511,21 @@ WriteResult WritePage(PageId id, const std::string& expected, const PageChange& 
         FormatPage(id, result.text);
         result.matched = unchecked.empty() && code_text::SameCode(result.text, wanted);
         if (!result.matched) {
-            Revert(undo_position);
-            std::string restored;
-            if (!FormatPage(id, restored) || restored != expected) {
+            point.Return();
+            if (!unchanged()) {
                 reason = Reason::kFailed;
                 problem = "写入的结果不对，而且没能恢复原来的内容。请让用户检查这一页，必要时用备份恢复";
             } else if (!unchecked.empty()) {
                 problem = "不能屏蔽“" + GbkToUtf8(unchecked) + "”，没有修改。IDE 只能屏蔽它认得的流程语句，"
                           "这一条里可能有不存在的名称或写错的地方。可以改成普通注释：去掉开头的点，它的“否则”“结束”等行也去掉";
             }
-            return;
-        }
-        if (typing) {
-            KeepTyping(current);
         }
     });
     if (code != 0) {
-        Fail("修改页", code, touched);
+        if (touched) {
+            point.Crashed("修改页", code, unchanged);
+        }
+        Fail("修改页", code, false);
     }
     if (!problem.empty()) {
         throw Error(reason, problem);

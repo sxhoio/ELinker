@@ -25,13 +25,13 @@
 // 可能返回的错误（Result::error，中文，可以直接给调用者看）：
 //   - 没有开始编译：正在编译；IDE 正在忙、没有工程、正在调试、工程只读；output_path 不是完整路径、目录不存在、
 //     扩展名和类型不符、含有系统代码页不能表示的字符、太长；输出文件被占用；IDE 版本不对；
-//     link.ini 里的链接后动作会启动编译出的程序；暂不支持的类型。
+//     link.ini 里的链接后动作会启动编译出的程序；不是易模块的工程要编译成 .ec；易模块要静态编译。
 //   - 编译失败：第一条错误信息；或者 IDE 弹出的提示。详细内容在 output、diagnostics、prompts。
 //   - 编译成功但不能用：生成的文件无效；出现过不认识的提示框；最后替换输出文件时被占用。
 //   - IDE 内部出错：会建议保存工程并重启 IDE。
 // 不管哪一种，output_path 原有的文件都保持原样，临时文件会删掉。
 //
-// 暂不支持：编译易模块；编译成和工程自身不同的类型。
+// 编译成和工程自身不同的类型时，只影响这一次：工程设置、“已修改”、撤销记录都不变，出错也一样。
 //
 // 除特别说明外，文本都是 UTF-8。
 namespace compile {
@@ -40,8 +40,8 @@ enum class Target { kAuto, kWinExe, kWinConsoleExe, kWinDll, kEcom };
 
 struct Request {
     std::wstring output_path;         // 完整路径，目录必须已经存在。没有扩展名时按类型补上
-    Target target = Target::kAuto;    // kAuto 是工程自身的类型
-    std::optional<bool> static_link;  // 不指定时静态编译
+    Target target = Target::kAuto;    // kAuto 是工程自身的类型；kEcom 只用于易模块工程
+    std::optional<bool> static_link;  // 不指定时静态编译；易模块没有静态编译
 };
 
 // 编译期间出现的提示框，以及替用户做的选择。

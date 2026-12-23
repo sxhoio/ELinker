@@ -4,7 +4,7 @@
 #include <filesystem>
 
 #include "app_data.h"
-#include "ide.h"
+#include "arguments.h"
 #include "ide/gbk.h"
 #include "ide/modules.h"
 #include "ide/project.h"
@@ -114,6 +114,13 @@ std::wstring Wide(const std::string& gbk) {
     return FromUtf8(GbkToUtf8(gbk));
 }
 
+// 去掉路径里的 .、.. 和多余的分隔符。
+std::wstring Normal(const std::wstring& path) {
+    std::wstring full(32768, L'\0');
+    full.resize(GetFullPathNameW(path.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr));
+    return full;
+}
+
 json Prompts(const std::vector<std::string>& prompts) {
     json list = json::array();
     for (const std::string& prompt : prompts) {
@@ -134,23 +141,24 @@ std::vector<modules::Module> Modules(MainThread& main_thread) {
     return main_thread.Call(modules::ListModules);
 }
 
-json ListModules(MainThread& main_thread) {
+json ListModules(Workspace& workspace, const json&) {
+    MainThread& main_thread = workspace.main_thread();
     const Listed listed = main_thread.Call([] {
         return Listed{modules::ListModules(), modules::ProjectLibraries()};
     });
     json modules = json::array();
     for (const modules::Module& module : listed.modules) {
         std::error_code ignored;
-        modules.push_back({{"name", GbkToUtf8(module.name)},
-                           {"path", GbkToUtf8(module.path)},
-                           {"exists", fs::is_regular_file(Wide(module.path), ignored)}});
+        modules.push_back(JsonObject({{"name", GbkToUtf8(module.name)},
+                                      {"path", GbkToUtf8(module.path)},
+                                      {"exists", fs::is_regular_file(Wide(module.path), ignored)}}));
     }
     json libraries = json::array();
     for (const modules::LibraryRef& library : listed.libraries) {
-        libraries.push_back(
-            {{"file", GbkToUtf8(library.file)}, {"name", GbkToUtf8(library.name)}, {"loaded", library.loaded}});
+        libraries.push_back(JsonObject(
+            {{"file", GbkToUtf8(library.file)}, {"name", GbkToUtf8(library.name)}, {"loaded", library.loaded}}));
     }
-    return {{"modules", std::move(modules)}, {"libraries", std::move(libraries)}};
+    return JsonObject({{"modules", std::move(modules)}, {"libraries", std::move(libraries)}});
 }
 
 // 核对要导入的文件，返回给 IDE 用的 GBK 路径。
@@ -179,21 +187,25 @@ std::string ModuleFile(const fs::path& path) {
     return *gbk;
 }
 
-json AddModule(MainThread& main_thread, Workspace& workspace, const json& arguments) {
-    const fs::path path = fs::path(FromUtf8(arguments.at("file_path").get<std::string>())).lexically_normal();
+json AddModule(Workspace& workspace, const json& arguments) {
+    MainThread& main_thread = workspace.main_thread();
+    fs::path path = FromUtf8(arguments.at("file_path").get<std::string>());
+    if (path.is_absolute()) {
+        path = Normal(path.native());
+    }
     const std::string gbk = ModuleFile(path);
     const auto imported = [&](const std::vector<modules::Module>& list) {
         return std::ranges::find_if(list, [&](const modules::Module& each) {
-            return SamePath(fs::path(Wide(each.path)).lexically_normal().wstring(), path.wstring());
+            return SamePath(Normal(Wide(each.path)), path.wstring());
         });
     };
     {
         const auto list = Modules(main_thread);
         if (const auto found = imported(list); found != list.end()) {
-            return {{"name", GbkToUtf8(found->name)},
-                    {"path", GbkToUtf8(found->path)},
-                    {"added", false},
-                    {"note", "这个模块已经导入过了，没有修改"}};
+            return JsonObject({{"name", GbkToUtf8(found->name)},
+                               {"path", GbkToUtf8(found->path)},
+                               {"added", false},
+                               {"note", "这个模块已经导入过了，没有修改"}});
         }
     }
     modules::Change change;
@@ -206,7 +218,7 @@ json AddModule(MainThread& main_thread, Workspace& workspace, const json& argume
     }
     const auto list = Modules(main_thread);
     const auto found = imported(list);
-    json result = {{"added", true}, {"path", ToUtf8(path.wstring())}};
+    json result = JsonObject({{"added", true}, {"path", ToUtf8(path.wstring())}});
     result["name"] = found != list.end() ? GbkToUtf8(found->name) : ToUtf8(path.stem().wstring());
     if (!change.prompts.empty()) {
         result["prompts"] = Prompts(change.prompts);
@@ -226,10 +238,10 @@ int FindModule(const std::vector<modules::Module>& list, const json& arguments) 
     }
     std::vector<int> found;
     for (int i = 0; i < static_cast<int>(list.size()); ++i) {
-        const fs::path path = fs::path(Wide(list[i].path)).lexically_normal();
+        const fs::path path = Normal(Wide(list[i].path));
         const bool same =
             name.empty()
-                ? SamePath(path.wstring(), fs::path(FromUtf8(file_path)).lexically_normal().wstring())
+                ? SamePath(path.wstring(), Normal(FromUtf8(file_path)))
                 : SamePath(Wide(list[i].name), FromUtf8(name)) || SamePath(path.stem().wstring(), FromUtf8(name)) ||
                       SamePath(path.filename().wstring(), FromUtf8(name));
         if (same) {
@@ -262,7 +274,7 @@ json FindUses(Workspace& workspace, const std::unordered_set<std::string>& names
         const std::string text = workspace.ReadPage(page.name, 1, kWholePage).text;
         for (const SymbolUse& use : FindSymbolUses(text, names)) {
             if (++total <= kMaxUses) {
-                json each = {{"page", page.name}, {"line", use.line}, {"name", use.name}};
+                json each = JsonObject({{"page", page.name}, {"line", use.line}, {"name", use.name}});
                 if (!use.sub.empty()) {
                     each["sub"] = use.sub;
                 }
@@ -273,7 +285,8 @@ json FindUses(Workspace& workspace, const std::unordered_set<std::string>& names
     return uses;
 }
 
-json RemoveModule(MainThread& main_thread, Workspace& workspace, const json& arguments) {
+json RemoveModule(Workspace& workspace, const json& arguments) {
+    MainThread& main_thread = workspace.main_thread();
     const auto list = Modules(main_thread);
     const int index = FindModule(list, arguments);
     const modules::Module& module = list[index];
@@ -300,8 +313,10 @@ json RemoveModule(MainThread& main_thread, Workspace& workspace, const json& arg
     if (!change.done) {
         throw ToolError("IDE 没有移除这个模块。" + PromptText(change.prompts) + "请让用户检查模块列表");
     }
-    json result = {{"name", GbkToUtf8(module.name)}, {"path", GbkToUtf8(module.path)}, {"removed", true}};
-    result["used_total"] = total;
+    json result = JsonObject({{"name", GbkToUtf8(module.name)},
+                              {"path", GbkToUtf8(module.path)},
+                              {"removed", true},
+                              {"used_total", total}});
     if (total > 0) {
         result["used_at"] = std::move(uses);
         result["note"] = "这些地方还在用移除掉的模块，编译会失败。改掉它们，或者用 add_module 把模块加回来";
@@ -319,7 +334,7 @@ json RemoveModule(MainThread& main_thread, Workspace& workspace, const json& arg
 
 // 勾选支持库是用户的全局设置（注册表里，IDE 退出时按内存里的列表写回），IDE 没有提供勾选它的官方功能，
 // 所以这里只查状态，没勾选时告诉用户怎么手动勾。
-json CheckSupportLibrary(MainThread& main_thread, const json& arguments) {
+json CheckSupportLibrary(Workspace& workspace, const json& arguments) {
     std::wstring wanted = FromUtf8(arguments.at("name").get<std::string>());
     if (wanted.size() > 4 && _wcsicmp(wanted.c_str() + wanted.size() - 4, L".fne") == 0) {
         wanted.resize(wanted.size() - 4);
@@ -327,12 +342,12 @@ json CheckSupportLibrary(MainThread& main_thread, const json& arguments) {
     if (wanted.empty() || wanted.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos) {
         throw ToolError("name 是支持库的名称或文件名，例如“系统核心支持库”或 krnln");
     }
-    for (const modules::LibraryRef& library : main_thread.Call(modules::LoadedLibraries)) {
+    for (const modules::LibraryRef& library : workspace.main_thread().Call(modules::LoadedLibraries)) {
         if (SamePath(Wide(library.file), wanted) || SamePath(Wide(library.name), wanted)) {
-            return {{"name", GbkToUtf8(library.name)},
-                    {"file", GbkToUtf8(library.file)},
-                    {"available", true},
-                    {"note", "这个支持库已经勾选，可以直接用"}};
+            return JsonObject({{"name", GbkToUtf8(library.name)},
+                               {"file", GbkToUtf8(library.file)},
+                               {"available", true},
+                               {"note", "这个支持库已经勾选，可以直接用"}});
         }
     }
     std::error_code ignored;
@@ -347,6 +362,36 @@ json CheckSupportLibrary(MainThread& main_thread, const json& arguments) {
                     ".fne，已加载的支持库里也没有叫这个名字的。没有勾选的支持库只能用文件名（不带 .fne）查；"
                     "确实没有安装的话，要让用户先安装");
 }
+
+constexpr WorkspaceTool kTools[] = {
+    {"list_modules", "列出模块和支持库",
+     "列出当前工程导入的易模块（名称、完整路径、文件是否还在）和引用的支持库（loaded 为 false 表示没勾选或没安装，用到它的代码编译不过）。"
+     "模块里有哪些子程序、参数怎么写，用 search_commands 查（library 填“模块”）。",
+     R"({"additionalProperties":false,"type":"object","properties":{}})",
+     ListModules},
+    {"add_module", "导入模块",
+     "给当前工程导入一个易模块（.ec），和用户在菜单里添加模块一样。已经导入过的不会重复导入。"
+     "导入后用 search_commands 查它提供的子程序。IDE 弹出要做选择的提示时一律不同意并撤掉，报告失败。"
+     "同一个模块换个位置的另一份 IDE 也照样导入，导入前先用 list_modules 看有没有同名的。"
+     "不保存工程文件，用户可以撤销。",
+     R"({"additionalProperties":false,"required":["file_path"],"type":"object","properties":{
+       "file_path":{"description":"模块文件的完整路径","type":"string"}}})",
+     AddModule, kChanges | kNeedsNoDialog},
+    {"remove_module", "移除模块",
+     "从当前工程移除一个易模块（模块文件本身不动）。name 和 file_path 给一个。"
+     "结果里 used_at 列出代码里还在用它的地方（按名称找的，可能有同名的误报，最多列 50 处，总数看 used_total）。"
+     "移除不改代码，那些语句看上去和原来一样，但编译会报“名称未找到”之类的错误；"
+     "把模块用 add_module 加回来就又能编译。不保存工程文件，用户可以撤销。",
+     R"({"additionalProperties":false,"type":"object","properties":{
+       "file_path":{"description":"模块的完整路径","type":"string"},
+       "name":{"description":"模块名称或文件名，和 list_modules 返回的一致","type":"string"}}})",
+     RemoveModule, kChanges | kNeedsNoDialog | kDestructive},
+    {"check_support_library", "查支持库是否可用",
+     "查这个支持库是否已安装、已勾选、可用；没勾选时返回手动勾选的步骤，请转告用户。",
+     R"({"additionalProperties":false,"required":["name"],"type":"object","properties":{
+       "name":{"description":"支持库名称（例如“数据操作支持一”）或文件名（例如 dp1）","type":"string"}}})",
+     CheckSupportLibrary},
+};
 
 }  // namespace
 
@@ -395,54 +440,7 @@ std::string CheckModuleHeader(std::string_view head) {
 }
 
 std::vector<Tool> MakeModuleTools(MainThread& main_thread, std::shared_ptr<Workspace> workspace) {
-    using namespace schema;
-    const HWND ide_window = ide::MainWindow();
-    const auto wrap = [&main_thread, ide_window](std::function<json(const json&)> work, bool writes) {
-        return [&main_thread, ide_window, work = std::move(work), writes](int, const json& arguments) {
-            RequireNotCompiling();
-            if (writes) {
-                RequireNoDialog(ide_window);
-            }
-            RequireSupportedIde();
-            return Explain([&] {
-                // 路径要先取，写入成功以后再去取，万一失败就会把成功报告成失败。
-                const json project_path = ProjectPathOf(main_thread);
-                json result = work(arguments);
-                result["project_path"] = project_path;
-                return result;
-            });
-        };
-    };
-    std::vector<Tool> tools = {
-        {"list_modules", "列出模块和支持库",
-         "列出当前工程导入的易模块（名称、完整路径、文件是否还在）和引用的支持库（loaded 为 false 表示没勾选或没安装，用到它的代码编译不过）。"
-         "模块里有哪些子程序、参数怎么写，用 search_commands 查（library 填“模块”）。",
-         wrap([&main_thread](const json&) { return ListModules(main_thread); }, false)},
-        {"add_module", "导入模块",
-         "给当前工程导入一个易模块（.ec），和用户在菜单里添加模块一样。已经导入过的不会重复导入。"
-         "导入后用 search_commands 查它提供的子程序。IDE 弹出要做选择的提示时一律不同意并撤掉，报告失败。"
-         "同一个模块换个位置的另一份 IDE 也照样导入，导入前先用 list_modules 看有没有同名的。"
-         "不保存工程文件，用户可以撤销。",
-         wrap([&main_thread, workspace](const json& arguments) {
-             return AddModule(main_thread, *workspace, arguments);
-         }, true),
-         Object({{"file_path", Text("模块文件的完整路径")}}, {"file_path"}),
-         false},
-        {"remove_module", "移除模块",
-         "从当前工程移除一个易模块（模块文件本身不动）。name 和 file_path 给一个。"
-         "结果里 used_at 列出代码里还在用它的地方（按名称找的，可能有同名的误报，最多列 50 处，总数看 used_total）。"
-         "移除不改代码，那些语句看上去和原来一样，但编译会报“名称未找到”之类的错误；"
-         "把模块用 add_module 加回来就又能编译。不保存工程文件，用户可以撤销。",
-         wrap([&main_thread, workspace](const json& arguments) {
-             return RemoveModule(main_thread, *workspace, arguments);
-         }, true),
-         Object({{"name", Text("模块名称或文件名，和 list_modules 返回的一致")},
-                 {"file_path", Text("模块的完整路径")}}),
-         false, true},
-        {"check_support_library", "查支持库是否可用",
-         "查这个支持库是否已安装、已勾选、可用；没勾选时返回手动勾选的步骤，请转告用户。",
-         wrap([&main_thread](const json& arguments) { return CheckSupportLibrary(main_thread, arguments); }, false),
-         Object({{"name", Text("支持库名称（例如“数据操作支持一”）或文件名（例如 dp1）")}}, {"name"})},
-    };
+    std::vector<Tool> tools;
+    AddWorkspaceTools(tools, kTools, main_thread, workspace);
     return tools;
 }

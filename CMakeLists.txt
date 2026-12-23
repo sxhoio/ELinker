@@ -49,6 +49,8 @@ add_library(core STATIC
     src/compile/output_file.cpp
     src/compile/prompts.cpp
     src/compile_tool.cpp
+    src/external_code.cpp
+    src/external_tool.cpp
     src/form_tool.cpp
     src/form_tool_edit.cpp
     src/form_tool_text.cpp
@@ -81,6 +83,7 @@ add_library(core STATIC
     src/ide/workspace_rename.cpp
     src/ide_info.cpp
     src/ide_title.cpp
+    src/line_regex.cpp
     src/main_thread.cpp
     src/mcp.cpp
     src/mcp_service.cpp
@@ -101,7 +104,12 @@ add_library(ELinker MODULE
     src/lib_info.cpp
     src/plugin.cpp)
 set_target_properties(ELinker PROPERTIES SUFFIX ".fne")
-target_link_libraries(ELinker PRIVATE core)
+# memcmp 用系统 ntdll.dll 的，省约 7 KB。导入库只列这一个函数：直接链接 ntdll.lib 的话，
+# 其他同名的 C 函数也会换成它的版本。要排在默认库前面才会生效。
+set(memcmp_lib "${CMAKE_CURRENT_BINARY_DIR}/ntdll_memcmp.lib")
+execute_process(COMMAND "${CMAKE_AR}" /nologo /machine:x86 "/def:${CMAKE_CURRENT_SOURCE_DIR}/src/ntdll_memcmp.def"
+                        "/out:${memcmp_lib}" COMMAND_ERROR_IS_FATAL ANY OUTPUT_QUIET)
+target_link_libraries(ELinker PRIVATE core "$<$<CONFIG:Release>:${memcmp_lib}>")
 
 enable_testing()
 
@@ -112,11 +120,16 @@ add_executable(core_test
 target_link_libraries(core_test PRIVATE core detours)
 add_test(NAME core COMMAND core_test)
 
-foreach(name code_text command_tool form_tool module_tool page_tool record_tool)
+foreach(name code_text command_tool form_tool line_regex module_tool page_tool record_tool)
     add_executable(${name}_test tests/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE core)
     add_test(NAME ${name} COMMAND ${name}_test)
 endforeach()
+
+# 假的 e-packager 也是它自己，不需要装真的。
+add_executable(external_tool_test tests/external_tool_test.cpp)
+target_link_libraries(external_tool_test PRIVATE core)
+add_test(NAME external_tool COMMAND external_tool_test)
 
 # 工具清单、参数和 AI 用法说明要和文档一致。
 add_executable(tools_list_test tests/tools_list_test.cpp)

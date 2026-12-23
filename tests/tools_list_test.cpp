@@ -24,7 +24,7 @@ constexpr Expected kTools[] = {
     {"get_current_eide_info", "", 'r'},
     {"get_current_page_info", "", 'r'},
     {"list_pages", "filter", 'r'},
-    {"search_code", "case_insensitive context limit offset page patterns*", 'r'},
+    {"search_code", "case_insensitive context limit offset page patterns* regex", 'r'},
     {"read_page", "line_count page* start_line", 'r'},
     {"read_code_item", "items*[name* occurrence page*]", 'r'},
     {"edit_code_item", "dry_run item_hash* lines[end* start* text*] name* occurrence page* text", 'w'},
@@ -50,6 +50,7 @@ constexpr Expected kTools[] = {
     {"delete_form", "form* form_hash*", 'd'},
     {"compile", "output_path* static target", 'w'},
     {"search_commands", "library limit query*", 'r'},
+    {"open_external_code", "file_path*", 'r'},
 };
 
 std::string Describe(const json& schema) {

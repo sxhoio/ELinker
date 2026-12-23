@@ -20,23 +20,24 @@ constexpr std::array kLegacyVersions = {"2025-11-25", "2025-06-18"};
 constexpr char kInstructions[] = R"(ELinker 直接读写运行中的易语言 IDE，含未保存的修改。
 
 【工具用法】
-1. 先调 get_current_eide_info 核对 project_path。多开时端口不固定，路径变了就停下。
+1. 先调 get_current_eide_info 核对 project_path；多开端口不固定，路径变了就停。
 2. 定位 search_code，读函数 read_code_item（可多个），浏览 list_pages、read_page。
-3. 改一个函数：edit_code_item（带 item_hash）。零散替换、插入新函数：edit_page。整页重写才用 write_page。增删程序集和类：add_page、delete_page。
-4. 被拒绝时页面没改：在返回的最新内容上改或重读，别用旧内容重试。“用户正在编辑”则 5 秒后再试。“被屏蔽的程序块”在代码里看不出来，因它被拒就别硬改。
+3. 改函数：edit_code_item（带 item_hash）。零散替换、插新函数：edit_page。整页重写用 write_page。增删页：add_page、delete_page。
+4. 被拒时页面没改：按返回的最新内容改或重读，别用旧内容重试。“用户正在编辑”5 秒后再试。因“被屏蔽的程序块”（代码里看不出）被拒就别硬改。
 5. 写入成功不代表语法对，用 compile 检查（不运行）。
-6. edit_code_item 改声明名称即改名，引用自动更新；只改名（含常量）用 rename_item。edit_page、write_page 不算。
-7. 修改不保存工程。常量用 write_constants，图片声音用 add_resource；“.程序集”行和支持库不能改。
-8. 命令和参数别编，库和模块的用 search_commands 查。
+6. edit_code_item 改声明名即改名，引用自动更新；只改名（含常量）用 rename_item。edit_page、write_page 不算。
+7. 修改不保存工程。常量用 write_constants，图声用 add_resource；“.程序集”行和支持库不能改。
+8. 命令和类型别编，库和模块的用 search_commands 查。
 9. 窗口用 read_form、edit_form（事件先 bind 再写代码）、add_form、delete_form。
+10. 看别的 .e/.ec：open_external_code。
 
-【写法】照读到的原文格式写。
+【写法】照读到的原文写。
 声明行（逗号位置固定，尾空项可省）：
 .子程序 名, 返回类型, 公开, 备注
 .参数 名, 类型, 参考 数组, 备注（属性也可为 可空）
 .局部变量 名, 类型, 静态, "数组维数", 备注
 .程序集变量 名, 类型, , "0", 备注
-无返回值且不公开的备注：.子程序 处理, , , 备注
+无返回值不公开：.子程序 处理, , , 备注
 顺序：.子程序、.参数、.局部变量、空行、语句。子程序间空一行。
 
 流程语句成对，缩进 4 空格，不用制表符：
@@ -55,7 +56,7 @@ constexpr char kInstructions[] = R"(ELinker 直接读写运行中的易语言 ID
 文本用中文引号：名称 ＝ “张三”
 换行无 \n 转义：内容 ＝ “第一行” ＋ #换行符 ＋ “第二行”
 注释用半角单引号：' 说明
-“.' ”开头的语句被屏蔽，按行算：只屏蔽“判断开始”，其余分支和“.默认”仍会编译；停用整段要每行屏蔽。
+“.' ”开头的语句被屏蔽，按行算：只屏蔽“判断开始”，其余分支和“.默认”仍编译；停用整段要逐行屏蔽。
 取反写 完成 ＝ 假，不写 !
 数组下标从 1 起：首项 ＝ 数组 [1]
 动态数组维数 "0"：.局部变量 列表, 整数型, , "0"
@@ -64,7 +65,7 @@ constexpr char kInstructions[] = R"(ELinker 直接读写运行中的易语言 ID
 调用总带括号，括号前留空格：对象.方法1 ()
 省略参数留逗号：标准输出 (, “内容”)
 常量前加 #：值 ＝ #常量2
-只能用 GBK 字符，不用 emoji。)";
+只能用 GBK 字符。)";
 
 // JSON-RPC 错误码；-32020 起的几个由 MCP 规范定义。
 constexpr int kParseError = -32700;
@@ -97,11 +98,11 @@ json SupportedVersions() {
 }
 
 json ServerInfo() {
-    return {{"name", "ELinker"}, {"version", kVersion}};
+    return JsonObject({{"name", "ELinker"}, {"version", kVersion}});
 }
 
 json Capabilities() {
-    return {{"tools", json::object()}};
+    return JsonObject({{"tools", json::object()}});
 }
 
 // 取对象里的字符串成员；没有或类型不对时返回空。
@@ -117,7 +118,7 @@ const json& Member(const json& object, const char* key) {
 }
 
 json TextContent(const std::string& text) {
-    return json::array({{{"type", "text"}, {"text", text}}});
+    return json::array({JsonObject({{"type", "text"}, {"text", text}})});
 }
 
 // 解析之前先数一遍括号和逗号，不管内容是否合法，也不分配内存。
@@ -222,9 +223,9 @@ HttpResponse McpHandler::Handle(const HttpRequest& request) {
             return HandleLegacy(request, message);
         }
         throw RpcError{400, kUnsupportedVersion, "不支持这个协议版本",
-                       {{"supported", SupportedVersions()}, {"requested", *header_version}}};
+                       JsonObject({{"supported", SupportedVersions()}, {"requested", *header_version}})};
     } catch (const RpcError& error) {
-        json body = {{"jsonrpc", "2.0"}, {"error", {{"code", error.code}, {"message", error.message}}}};
+        json body = JsonObject({{"jsonrpc", "2.0"}, {"error", JsonObject({{"code", error.code}, {"message", error.message}})}});
         if (!id.is_null()) {
             body["id"] = id;
         }
@@ -239,7 +240,7 @@ McpHandler::Message McpHandler::Parse(const std::string& body) const {
     if (IsTooComplex(body)) {
         throw RpcError{400, kInvalidRequest, "JSON 太复杂：最多嵌套 64 层，最多 10 万个成员"};
     }
-    json root = json::parse(body, nullptr, false);
+    json root = ParseJson(body);
     if (root.is_discarded()) {
         throw RpcError{400, kParseError, "不是合法的 JSON"};
     }
@@ -290,9 +291,9 @@ HttpResponse McpHandler::HandleModern(const HttpRequest& request, const Message&
 
     json result;
     if (message.method == "server/discover") {
-        result = {{"supportedVersions", SupportedVersions()},
+        result = JsonObject({{"supportedVersions", SupportedVersions()},
                   {"capabilities", Capabilities()},
-                  {"instructions", kInstructions}};
+                  {"instructions", kInstructions}});
     } else if (message.method == "tools/list") {
         result = ListTools();
     } else if (message.method == "tools/call") {
@@ -305,8 +306,8 @@ HttpResponse McpHandler::HandleModern(const HttpRequest& request, const Message&
         result["cacheScope"] = "private";
     }
     result["resultType"] = "complete";
-    result["_meta"] = {{"io.modelcontextprotocol/serverInfo", ServerInfo()}};
-    return {200, json{{"jsonrpc", "2.0"}, {"id", message.id}, {"result", result}}.dump()};
+    result["_meta"] = JsonObject({{"io.modelcontextprotocol/serverInfo", ServerInfo()}});
+    return {200, JsonObject({{"jsonrpc", "2.0"}, {"id", message.id}, {"result", result}}).dump()};
 }
 
 HttpResponse McpHandler::HandleLegacy(const HttpRequest& request, const Message& message) {
@@ -319,11 +320,11 @@ HttpResponse McpHandler::HandleLegacy(const HttpRequest& request, const Message&
             on_client_(message.client_name, message.client_version);
         }
         // 客户端要的版本不支持时，按规范返回我们支持的最新版本，由客户端决定是否继续。
-        result = {{"protocolVersion",
+        result = JsonObject({{"protocolVersion",
                    IsLegacyVersion(*message.initialize_version) ? *message.initialize_version : kLegacyVersions[0]},
                   {"capabilities", Capabilities()},
                   {"serverInfo", ServerInfo()},
-                  {"instructions", kInstructions}};
+                  {"instructions", kInstructions}});
     } else if (message.method == "ping") {
         result = json::object();
     } else if (message.method == "tools/list") {
@@ -334,23 +335,23 @@ HttpResponse McpHandler::HandleLegacy(const HttpRequest& request, const Message&
         // 旧版里 HTTP 404 表示会话失效，所以这里用 200。
         throw RpcError{200, kMethodNotFound, "没有这个方法：" + message.method};
     }
-    return {200, json{{"jsonrpc", "2.0"}, {"id", message.id}, {"result", result}}.dump()};
+    return {200, JsonObject({{"jsonrpc", "2.0"}, {"id", message.id}, {"result", result}}).dump()};
 }
 
 json McpHandler::ListTools() const {
     json tools = json::array();
     for (const Tool& tool : tools_) {
-        json annotations = {{"readOnlyHint", tool.read_only}, {"openWorldHint", false}};
+        json annotations = JsonObject({{"readOnlyHint", tool.read_only}, {"openWorldHint", false}});
         if (tool.destructive) {
             annotations["destructiveHint"] = true;
         }
-        tools.push_back({{"name", tool.name},
+        tools.push_back(JsonObject({{"name", tool.name},
                          {"title", tool.title},
                          {"description", tool.description},
                          {"inputSchema", tool.input_schema},
-                         {"annotations", std::move(annotations)}});
+                         {"annotations", std::move(annotations)}}));
     }
-    return {{"tools", tools}};
+    return JsonObject({{"tools", tools}});
 }
 
 json McpHandler::CallTool(const Message& message, int port) const {
@@ -370,19 +371,19 @@ json McpHandler::CallTool(const Message& message, int port) const {
         }
         const json content = tool->call(port, arguments);
         // 结构化内容之外再给一份文本，照顾只看文本的客户端。
-        return {{"content", TextContent(content.dump())},
+        return JsonObject({{"content", TextContent(content.dump())},
                 {"structuredContent", content},
-                {"isError", false}};
+                {"isError", false}});
     } catch (const ToolError& failure) {
         if (!failure.content.is_null()) {
-            return {{"content", TextContent(failure.content.dump())},
+            return JsonObject({{"content", TextContent(failure.content.dump())},
                     {"structuredContent", failure.content},
-                    {"isError", true}};
+                    {"isError", true}});
         }
         error = failure.what();
     } catch (const std::exception& failure) {
         Log(L"工具 " + FromUtf8(message.tool_name) + L" 出错：" + FromUtf8(failure.what()));
         error = "ELinker 内部出错，重试多半没有用。请让用户查看日志 %LOCALAPPDATA%\\ELinker\\logs\\ELinker.log。";
     }
-    return {{"content", TextContent(error)}, {"isError", true}};
+    return JsonObject({{"content", TextContent(error)}, {"isError", true}});
 }

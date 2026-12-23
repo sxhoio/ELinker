@@ -10,8 +10,10 @@
 #include <string_view>
 #include <utility>
 
+#include "function_ref.h"
 #include "ide.h"
 #include "ide/access.h"
+#include "ide/page_writer.h"
 #include "ide/project.h"
 #include "text.h"
 
@@ -34,6 +36,7 @@ constexpr std::size_t kBufferData = 0x08;
 constexpr std::size_t kBufferLength = 0x10;
 constexpr std::uint32_t kNumberMask = 0x00FFFFFF;  // 编号的高 8 位是类别
 constexpr std::uint32_t kMaxModules = 1000;
+constexpr std::uint32_t kMaxRanges = 1000;  // 一个模块的编号段
 
 constexpr std::uintptr_t kLoadedLibraries = 0x675B68;  // LIB_INFO* 数组
 constexpr std::uintptr_t kLoadedLibrariesBytes = 0x675B88;
@@ -47,6 +50,19 @@ std::uint32_t ModuleCount() {
 
 const void* ModuleRecord(std::uint32_t index) {
     return Field<const void* const*>(kProject, kModules)[index];
+}
+
+// 把一个模块占用的编号段接到 ranges 后面。
+void AddRanges(const void* record, int module, std::vector<Owners::Range>& ranges) {
+    const auto array = [record](std::size_t offset) {
+        return std::pair(Field<const std::uint32_t*>(record, offset + kBufferData),
+                         Field<std::uint32_t>(record, offset + kBufferLength) / 4);
+    };
+    const auto [starts, start_count] = array(kStarts);
+    const auto [counts, count_count] = array(kCounts);
+    for (std::uint32_t i = 0; i < std::min({start_count, count_count, kMaxRanges}); ++i) {
+        ranges.push_back({starts[i] & kNumberMask, counts[i], module});
+    }
 }
 
 // 官方功能给出的是完整路径；记录里的可能是相对易语言模块目录的写法。
@@ -227,22 +243,9 @@ std::vector<std::string> ModuleSymbols(int index) {
         if (index < 0 || static_cast<std::uint32_t>(index) >= ModuleCount()) {
             return;
         }
-        const void* record = ModuleRecord(static_cast<std::uint32_t>(index));
-        const auto array = [record](std::size_t offset) {
-            return std::pair(Field<const std::uint32_t*>(record, offset + kBufferData),
-                             Field<std::uint32_t>(record, offset + kBufferLength) / 4);
-        };
-        const auto [starts, start_count] = array(kStarts);
-        const auto [counts, count_count] = array(kCounts);
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;  // 起始，个数
-        for (std::uint32_t i = 0; i < std::min(start_count, count_count); ++i) {
-            ranges.emplace_back(starts[i] & kNumberMask, counts[i]);
-        }
-        const auto mine = [&ranges](std::uint32_t id) {
-            return std::ranges::any_of(ranges, [number = id & kNumberMask](const auto& range) {
-                return number >= range.first && number - range.first < range.second;
-            });
-        };
+        Owners owners;
+        AddRanges(ModuleRecord(static_cast<std::uint32_t>(index)), 0, owners.ranges);
+        const auto mine = [&owners](std::uint32_t id) { return owners.Find(id) == 0; };
         const auto add = [&names](std::string_view name, const char* prefix = "") {
             if (!name.empty() && !name.starts_with('_') && name != kPlainSubsHolder) {
                 names.push_back(prefix + std::string(name));
@@ -291,6 +294,31 @@ std::vector<std::string> ModuleSymbols(int index) {
     return names;
 }
 
+int Owners::Find(std::uint32_t id) const {
+    const std::uint32_t number = id & kNumberMask;
+    for (const Range& range : ranges) {
+        if (number >= range.first && number - range.first < range.count) {
+            return range.module;
+        }
+    }
+    return -1;
+}
+
+Owners ReadOwners() {
+    Owners owners;
+    const std::uint32_t count = ModuleCount();
+    for (std::uint32_t i = 0; i < count; ++i) {
+        owners.names.emplace_back();
+        // 一个模块的记录读不出来时只放弃这一个。
+        guard::Run([&] {
+            const void* record = ModuleRecord(i);
+            owners.names.back() = Text(record, 4);
+            AddRanges(record, static_cast<int>(i), owners.ranges);
+        });
+    }
+    return owners;
+}
+
 std::vector<LibraryRef> ProjectLibraries() {
     CheckAccess();
     std::vector<LibraryRef> libraries;
@@ -331,51 +359,49 @@ std::vector<LibraryRef> LoadedLibraries() {
 
 namespace {
 
-// 在接管提示框的情况下执行 work，记下提示。返回是否出现过要做选择的提示。
-template <class Work>
-bool Quietly(const char* action, std::vector<std::string>& prompts, Work work) {
+// 接管提示框，执行 work，它返回 IDE 说有没有成功。模块个数要正好变化 delta，中间也没有出现过要做选择的提示，才算做成；
+// 否则全部撤掉，工程和原来一样。
+Change ChangeModules(const char* action, int delta, FunctionRef<bool()> work) {
+    project::CheckWritable();
+    Change change;
+    const int before = RequireCount();
+    project::UndoPoint point;
     Silencer silencer;
-    Protect(action, std::move(work));
-    std::ranges::move(silencer.prompts, std::back_inserter(prompts));
-    return silencer.refused;
+    const auto unchanged = [&] { return OfficialCount() == before; };
+    if (const DWORD code = guard::Run([&] { change.done = work() && OfficialCount() == before + delta; })) {
+        point.Crashed(action, code, unchanged);
+    }
+    change.done = change.done && !silencer.refused;
+    if (!change.done) {
+        bool restored = false;
+        guard::Run([&] {
+            point.Return();
+            restored = unchanged();
+        });
+        if (!restored) {
+            throw project::Error(project::Error::Reason::kFailed,
+                                 std::string(action) + "没有成功，但模块列表和原来不同了。请让用户检查，或撤销");
+        }
+    }
+    change.prompts = std::move(silencer.prompts);
+    return change;
 }
 
 }  // namespace
 
 Change AddModule(const std::string& path) {
-    project::CheckWritable();
-    Change change;
-    const int before = RequireCount();
-    BOOL added = FALSE;
-    const bool refused = Quietly("导入模块", change.prompts, [&] {
+    return ChangeModules("导入模块", 1, [&] {
+        BOOL added = FALSE;
         ide::RunFunction(FN_ADD_NEW_ECOM2, const_cast<char*>(path.c_str()), &added);
+        return added != FALSE;
     });
-    const int after = RequireCount();
-    change.done = added && !refused && after == before + 1;
-    if (!change.done && after != before) {
-        // IDE 说没成功或者中间问过问题，模块却加进来了：删掉，恢复原样。
-        Quietly("撤掉导入的模块", change.prompts, [&] {
-            for (int i = after - 1; i >= before; --i) {
-                ide::RunFunction(FN_REMOVE_SPEC_ECOM, reinterpret_cast<void*>(i), nullptr);
-            }
-        });
-        if (RequireCount() != before) {
-            throw project::Error(project::Error::Reason::kFailed,
-                                 "导入模块没有成功，但模块列表和原来不同了。请让用户检查，或撤销");
-        }
-    }
-    return change;
 }
 
 Change RemoveModule(int index) {
-    project::CheckWritable();
-    Change change;
-    const int before = RequireCount();
-    const bool refused = Quietly("移除模块", change.prompts, [&] {
+    return ChangeModules("移除模块", -1, [&] {
         ide::RunFunction(FN_REMOVE_SPEC_ECOM, reinterpret_cast<void*>(index), nullptr);
+        return true;
     });
-    change.done = !refused && RequireCount() == before - 1;
-    return change;
 }
 
 }  // namespace modules

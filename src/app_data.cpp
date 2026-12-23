@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
+#include "arguments.h"
 #include "text.h"
 
 namespace {
@@ -85,7 +86,7 @@ bool WriteFileBytes(const std::wstring& path, std::string_view data, bool append
 Config LoadConfig() {
     Config config;
     // 设置只有几十个字节。
-    const auto json = nlohmann::json::parse(ReadFileBytes(ConfigPath(), 4096), nullptr, false);
+    const auto json = ParseJson(ReadFileBytes(ConfigPath(), 4096));
     const auto allow = json.is_object() ? json.find("allow_connections") : json.end();
     if (allow != json.end() && allow->is_boolean()) {
         config.allow_connections = allow->get<bool>();
@@ -94,7 +95,7 @@ Config LoadConfig() {
 }
 
 void SaveConfig(const Config& config) {
-    const nlohmann::json json = {{"allow_connections", config.allow_connections}};
+    const nlohmann::json json = JsonObject({{"allow_connections", config.allow_connections}});
     if (!WriteFileBytes(ConfigPath(), json.dump())) {
         Log(L"保存设置失败");
     }

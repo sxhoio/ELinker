@@ -26,7 +26,10 @@ std::vector<PropertyInfo> Describe(const LIB_DATA_TYPE_INFO& type);
 // 和 properties 一一对应。
 std::vector<PropertyValue> ReadValues(const LIB_DATA_TYPE_INFO& type, const std::vector<PropertyInfo>& properties, HUNIT unit);
 
-// 用来临时创建组件的看不见的窗口，第一次用到时才建。组件都是它的子窗口，随它一起销毁。
+// 用来临时创建组件的看不见的窗口，第一次用到时才建。组件都是它的子窗口。
+//
+// 销毁时要按创建的相反顺序逐个销毁组件，最后才是父窗口。直接销毁父窗口，或者按创建的顺序销毁，扩展界面支持库
+// 会读写已经释放的内存，组件多时会崩溃，而且是在窗口过程里崩溃，guard::Run 拦不住。
 class Host {
 public:
     Host() = default;
@@ -40,6 +43,7 @@ public:
 
 private:
     HWND window_ = nullptr;
+    std::vector<HWND> made_;
     UINT next_id_ = 1000;
 };
 

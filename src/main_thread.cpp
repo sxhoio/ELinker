@@ -34,6 +34,7 @@ MainThread::MainThread(HWND ide_window, std::chrono::milliseconds timeout)
 
 MainThread::~MainThread() {
     Stop();
+    CloseHandle(stop_event_);
     DestroyWindow(window_);
     UnregisterClassW(kWindowClass, ThisModule());
 }
@@ -41,6 +42,7 @@ MainThread::~MainThread() {
 void MainThread::Stop() {
     const std::lock_guard lock(mutex_);
     stopped_ = true;
+    SetEvent(stop_event_);
     for (const auto& job : jobs_) {
         job->state = Job::State::kCancelled;
     }
@@ -54,10 +56,13 @@ void MainThread::Wake() {
     awake_ = awake_ || PostMessageW(window_, kRunJobs, 0, 0);
 }
 
-void MainThread::Run(std::function<void()> work) {
+void MainThread::Run(FunctionRef<void()> work) {
     const auto deadline = std::chrono::steady_clock::now() + timeout_;
     const auto job = std::make_shared<Job>();
-    job->work = std::move(work);
+    job->work = work;
+    if (RequestScope* const request = RequestScope::current_; request && std::exchange(request->confirm_, false)) {
+        job->request = request;
+    }
 
     std::unique_lock lock(mutex_);
     if (stopped_) {
@@ -101,6 +106,9 @@ void MainThread::RunJobs(void* const* frame) {
         job->state = Job::State::kRunning;
         lock.unlock();
         try {
+            if (job->request && !job->request->wanted()) {
+                throw MainThreadBusy();
+            }
             job->work();
         } catch (...) {
             job->error = std::current_exception();

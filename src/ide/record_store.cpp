@@ -8,6 +8,7 @@
 
 #include "ide/access.h"
 #include "ide/entries.h"
+#include "ide/page_writer.h"
 
 namespace project {
 
@@ -292,6 +293,13 @@ void ChangeRecords(PageType type, const std::vector<RecordChange>& changes) {
     std::string problem;
     Reason reason = Reason::kUnsupported;
     bool touched = false;
+    UndoPoint point;
+    const std::vector<std::uint32_t> before = AllIds();
+    const auto unchanged = [&] {
+        return AllIds() == before && std::ranges::all_of(changes, [](const RecordChange& change) {
+                   return change.id == 0 || ContentAt(IndexOf(change.id)) == change.expected;
+               });
+    };
     const DWORD code = guard::Run([&] {
         for (const RecordChange& change : changes) {
             if (change.id == 0) {
@@ -315,12 +323,11 @@ void ChangeRecords(PageType type, const std::vector<RecordChange>& changes) {
         }
 
         touched = true;
-        const std::vector<std::uint32_t> before = AllIds();
         std::vector<std::uint32_t> wanted = before;
         std::vector<std::pair<std::uint32_t, const std::string*>> written;
         Carets carets(type);
         bool ok = true;
-        entries::BeginUndo(entries::kUndo, nullptr);
+        BeginOwnStep(nullptr);
         for (const RecordChange& change : changes) {
             if (change.id == 0) {
                 const std::uint32_t id = NewId(type);
@@ -346,8 +353,6 @@ void ChangeRecords(PageType type, const std::vector<RecordChange>& changes) {
         }
         RefreshEditors(kHost, 0, nullptr, 0, 0);
         carets.Restore();
-        // 事务里没有内容时提交等于放弃，这时不能撤销，否则撤掉的是用户自己的上一步。
-        const bool recorded = Field<int>(entries::kUndo, 0x30) != At<int>(kUndoTransaction);
         entries::CommitUndo(entries::kUndo, nullptr);
 
         ok = ok && AllIds() == wanted;
@@ -357,21 +362,16 @@ void ChangeRecords(PageType type, const std::vector<RecordChange>& changes) {
         if (ok) {
             return;
         }
-        // 刚才的全部改动是一步撤销。撤销后再去掉留下的“重做”。
-        if (recorded) {
-            entries::StepUndo(kHost, 1, 1);
-            Field<entries::Buffer>(entries::kUndo, 0x0C).length = static_cast<std::uint32_t>(At<int>(kUndoPosition));
-        }
-        ok = AllIds() == before;
-        for (const RecordChange& change : changes) {
-            ok = ok && (change.id == 0 || ContentAt(IndexOf(change.id)) == change.expected);
-        }
+        point.Return();
         reason = Reason::kFailed;
-        problem = ok ? "IDE 没能完成修改，已经恢复原状"
+        problem = unchanged() ? "IDE 没能完成修改，已经恢复原状"
                      : "修改的结果不对，而且没能恢复。请让用户检查常量、图片和声音，必要时用备份恢复";
     });
     if (code != 0) {
-        Fail("修改常量和资源", code, touched);
+        if (touched) {
+            point.Crashed("修改常量和资源", code, unchanged);
+        }
+        Fail("修改常量和资源", code, false);
     }
     if (!problem.empty()) {
         throw Error(reason, problem);

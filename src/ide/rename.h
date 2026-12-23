@@ -76,8 +76,9 @@ struct RenameOutcome {
 // 所以抛 kChanged、kBusy、kUnsupported、kNotFound 时工程没有任何改动。kFailed、kDisabled 的含义同 WritePage。
 RenameOutcome Rename(const RenameRequest& request);
 
-// 撤销 state 之后 ELinker 写入的内容，不留下“重做”。
-void UndoSince(const EditState& state);
+class UndoPoint;
+// 改名以后接着写入失败时用：退回到 point，并核对 pages 都和原来一样，不一样就抛 kFailed。
+void UndoRename(UndoPoint& point, const std::vector<RenamePage>& pages);
 // 把最近两步撤销合成一步。两步都必须是 ELinker 写入的，否则不动并返回 false。
 bool JoinLastSteps();
 

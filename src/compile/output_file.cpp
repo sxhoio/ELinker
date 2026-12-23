@@ -114,7 +114,7 @@ std::string CheckPe(File& file, Target target) {
     return {};
 }
 
-// 易模块和源程序是同一种格式。设了密码的只有开头的标记能核对。
+// 易模块和源程序是同一种格式，靠第一段里的文件类型和工程类型区分。设了密码的只有开头的标记能核对。
 std::string CheckEcom(File& file) {
     const auto size = static_cast<DWORD>(file.size());
     constexpr std::string_view kEncrypted = "WTLE";
@@ -132,10 +132,17 @@ std::string CheckEcom(File& file) {
     }
     try {
         const project::Image image(memory);  // 接管 memory
-        return {};
+        std::uint32_t kind[3];                // 文件类型（3 是易模块）、保留、工程类型（1000 是易模块）
+        constexpr std::size_t kKind = 8 + 8 + 0x5C + 0x10;
+        if (image.bytes().size() > kKind + sizeof(kind)) {
+            std::memcpy(kind, image.bytes().data() + kKind, sizeof(kind));
+            if (kind[0] == 3 && kind[2] == 1000) {
+                return {};
+            }
+        }
     } catch (const project::Error&) {
-        return "不是完整的易模块";
     }
+    return "不是完整的易模块";
 }
 
 }  // namespace

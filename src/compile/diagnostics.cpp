@@ -24,10 +24,12 @@ bool IsIdeError(std::string_view line) {
     return line.starts_with("错误(");
 }
 
-// 链接器（link.exe）和链接插件（link.dll）的错误，没有对应的源码位置。
-bool IsLinkError(std::string_view line) {
+// 没有对应的源码位置的错误：链接器（link.exe）和链接插件（link.dll）的，还有编译易模块时没有设置模块名称、
+// 自动签名失败，它们写作“错误：…”或“错误: …”。
+bool IsOtherError(std::string_view line) {
     return line.find("error LNK") != std::string_view::npos || line.starts_with("找不到静态库") ||
-           line.starts_with("找不到静态依赖文件") || line.starts_with("支持库错误：");
+           line.starts_with("找不到静态依赖文件") || line.starts_with("支持库错误：") || line.starts_with("错误：") ||
+           line.starts_with("错误: ");
 }
 
 }  // namespace
@@ -35,7 +37,7 @@ bool IsLinkError(std::string_view line) {
 std::vector<Diagnostic> ParseDiagnostics(std::string_view output, const std::optional<Host::Line>& jump) {
     std::vector<Diagnostic> diagnostics;
     for (const std::string_view line : Lines(output)) {
-        if (IsIdeError(line) || IsLinkError(line)) {
+        if (IsIdeError(line) || IsOtherError(line)) {
             diagnostics.push_back({.message = std::string(line)});
         }
     }

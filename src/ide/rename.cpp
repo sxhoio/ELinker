@@ -1228,6 +1228,13 @@ void Renamer::AddNotes(RenameOutcome& outcome) const {
     }
 }
 
+bool SamePages(const std::vector<RenamePage>& pages) {
+    return std::ranges::all_of(pages, [](const RenamePage& page) {
+        std::string text;
+        return FormatPage(page.id, text) && text == page.text;
+    });
+}
+
 }  // namespace
 
 EditState GetEditState() {
@@ -1249,17 +1256,19 @@ RenameOutcome Rename(const RenameRequest& request) {
     } else {
         CheckWritable();
     }
-    const EditState state = GetEditState();
-    if (state != request.state) {
+    if (GetEditState() != request.state) {
         throw Error(Reason::kChanged, "工程刚刚被改过，没有修改");
     }
     RenameOutcome outcome;
     Problem problem{Reason::kUnsupported, {}};
     bool touched = false;
+    bool written = false;
+    UndoPoint point;
+    const auto unchanged = [&] { return SamePages(request.pages); };
     const DWORD code = guard::Run([&] {
         try {
             Renamer renamer(request);
-            void* const editor = request.dry_run ? nullptr : TypingEditor();
+            void* const editor = request.dry_run ? nullptr : point.typing();
             constexpr std::size_t kCaretRow = 0x74;
             if (editor && renamer.Touches(RowText(editor, Field<int>(editor, kCaretRow)))) {
                 throw Problem{Reason::kBusy, "用户正在编辑的这一行用到了要改的名称，没有修改。他停下 5 秒后就能改，请过几秒再试"};
@@ -1285,8 +1294,7 @@ RenameOutcome Rename(const RenameRequest& request) {
                 return;
             }
 
-            touched = true;
-            const int position = state.position;
+            written = true;
             BeginOwnStep(nullptr);
             renamer.Write();
             if (renamer.InTree()) {
@@ -1297,24 +1305,20 @@ RenameOutcome Rename(const RenameRequest& request) {
 
             const bool matched = renamer.Verify(outcome);
             if (!matched) {
-                UndoTo(position);
-                bool restored = true;
-                for (const RenamePage& page : request.pages) {
-                    std::string text;
-                    restored = restored && FormatPage(page.id, text) && text == page.text;
-                }
+                point.Return();
+                const bool restored = unchanged();
                 throw Problem{restored ? Reason::kUnsupported : Reason::kFailed,
                               restored ? "改名的结果和预期不同，已经恢复原状"
                                        : "改名的结果不对，而且没能恢复。请让用户检查工程，必要时用备份恢复"};
-            }
-            if (editor) {
-                KeepTyping(editor);
             }
         } catch (const Problem& thrown) {
             problem = thrown;
         }
     });
     if (code != 0) {
+        if (written) {
+            point.Crashed("改名", code, unchanged);
+        }
         Fail("改名", code, touched);
     }
     if (!problem.text.empty()) {
@@ -1323,8 +1327,15 @@ RenameOutcome Rename(const RenameRequest& request) {
     return outcome;
 }
 
-void UndoSince(const EditState& state) {
-    Protect("撤销改名", [&] { UndoTo(state.position); }, true);
+void UndoRename(UndoPoint& point, const std::vector<RenamePage>& pages) {
+    bool restored = false;
+    Protect("撤销改名", [&] {
+        point.Return();
+        restored = SamePages(pages);
+    }, true);
+    if (!restored) {
+        throw Error(Reason::kFailed, "名称改好以后，其余的内容没能写入，而且没能全部恢复。请让用户检查工程，必要时用备份恢复");
+    }
 }
 
 bool JoinLastSteps() {

@@ -434,6 +434,7 @@ bool Workspace::WriteRenamed(const Target& page, const std::string& old_raw, con
     project::RenameOutcome outcome;
     try {
         outcome = main_thread_.Call([&] {
+            project::UndoPoint point;  // 改名和写入各提交一次，后一次失败时要一起退回
             project::RenameOutcome renamed = project::Rename(prepared.request);
             if (dry_run) {
                 return renamed;
@@ -457,12 +458,12 @@ bool Workspace::WriteRenamed(const Target& page, const std::string& old_raw, con
                         problem = "IDE 没有按原样接受这次修改，已经恢复成原来的内容。不一致的是整页的第 " + std::to_string(line) + " 行";
                     }
                 }
-            } catch (const project::Error&) {
-                project::UndoSince(prepared.request.state);
+            } catch (...) {
+                project::UndoRename(point, prepared.request.pages);
                 throw;
             }
             if (!problem.empty()) {
-                project::UndoSince(prepared.request.state);
+                project::UndoRename(point, prepared.request.pages);
                 throw Problem(problem + "。没有修改");
             }
             return renamed;

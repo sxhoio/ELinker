@@ -1,5 +1,10 @@
 #include "compile/prompts.h"
 
+#include <tlhelp32.h>
+
+#include <algorithm>
+#include <vector>
+
 #include "text.h"
 
 namespace compile {
@@ -7,6 +12,9 @@ namespace {
 
 // 链接器没有输出时，IDE 每隔 13 秒问一次要不要终止。链接大工程本来就慢，所以先等，总共超过这么久才放弃。
 constexpr ULONGLONG kLinkLimit = 10 * 60 * 1000;
+// 它开着对话框时，没有人点就永远不会结束。留一点时间给坐在电脑前的用户，然后终止它。
+// 例如 link.ini 里的 echo.exe 找不到核心支持库时会弹错误框，这时程序其实早就链接好了。
+constexpr ULONGLONG kDialogLimit = 45 * 1000;
 
 bool Contains(std::string_view text, std::wstring_view part) {
     return text.find(ToGbk(part)) != std::string_view::npos;
@@ -14,12 +22,12 @@ bool Contains(std::string_view text, std::wstring_view part) {
 
 }  // namespace
 
-Answer Decide(std::string_view text, UINT type, ULONGLONG elapsed_ms) {
+Answer Decide(std::string_view text, UINT type, ULONGLONG elapsed_ms, ULONGLONG dialog_ms) {
     constexpr Answer kYes{IDYES, "是", true};
     constexpr Answer kNo{IDNO, "否", true};
     // tools\link.dll：链接器，或者用户在 link.ini 里设的链接后动作，长时间没有响应。
     if (Contains(text, L"长时间无响应")) {
-        return elapsed_ms < kLinkLimit ? kNo : kYes;
+        return elapsed_ms < kLinkLimit && dialog_ms < kDialogLimit ? kNo : kYes;
     }
     // tools\link.dll：链接错误超过 30 条，问要不要中止。继续也不会成功。
     if (Contains(text, L"是否中止链接")) {
@@ -44,6 +52,35 @@ Answer Decide(std::string_view text, UINT type, ULONGLONG elapsed_ms) {
         default:
             return {IDCANCEL, "取消", false};
     }
+}
+
+bool ChildShowsDialog() {
+    std::vector<PROCESSENTRY32W> all;
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        all.push_back(entry);
+    }
+    CloseHandle(snapshot);
+    // 第一个是本进程，后面是它启动的程序，以及那些程序再启动的（链接后动作常用 cmd.exe /c）。
+    std::vector<DWORD> family{GetCurrentProcessId()};
+    for (std::size_t i = 0; i < family.size(); ++i) {
+        for (const PROCESSENTRY32W& each : all) {
+            if (each.th32ParentProcessID == family[i] && std::ranges::find(family, each.th32ProcessID) == family.end()) {
+                family.push_back(each.th32ProcessID);
+            }
+        }
+    }
+    // 对话框的窗口类是 #32770，消息框也是。
+    for (HWND window = nullptr; (window = FindWindowExW(nullptr, window, L"#32770", nullptr)) != nullptr;) {
+        DWORD process = 0;
+        GetWindowThreadProcessId(window, &process);
+        if (IsWindowVisible(window) && std::find(family.begin() + 1, family.end(), process) != family.end()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace compile

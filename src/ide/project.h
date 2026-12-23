@@ -4,7 +4,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -99,13 +98,12 @@ State GetState();
 // 而且要放在同一次主线程调用里，中间不能处理消息。
 void CheckWritable();
 
-// 用来判断是不是还在同一次打开的工程里。IDE 不通知工程的打开和关闭，所以比较路径、
-// 各程序集对象的地址和撤销记录的长度。偶尔会把同一次误认成新的一次，反过来几乎不可能。
+// 用来判断是不是还在同一次打开的工程里。IDE 不通知工程的打开和关闭，所以在工程的标志里放一个我们自己的编号：
+// 新建、打开和关闭工程时 IDE 把标志整个清零，编辑、撤销、保存、另存和编译都不动它。第一次取的时候才放进去。
+// 不能看撤销位置：用户撤销、撤销记录满了丢掉开头、“重新关联程序名称”，都会让它变小。
 struct Identity {
-    std::string path;
-    std::map<std::uint32_t, std::uintptr_t> objects;
-    int undo_position;
-    bool SameSession(const Identity& later) const;
+    std::uint32_t number;
+    bool operator==(const Identity&) const = default;
 };
 Identity GetIdentity();
 

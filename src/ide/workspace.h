@@ -64,6 +64,8 @@ public:
     // ide_window 是 IDE 主窗口，开着模态框时它会被禁用。备份写到 backup_folder，不存在时创建。
     Workspace(MainThread& main_thread, HWND ide_window, std::filesystem::path backup_folder)
         : main_thread_(main_thread), ide_window_(ide_window), backup_folder_(std::move(backup_folder)) {}
+    // 构造时给的那个，工具要直接派工作到主线程时用。
+    MainThread& main_thread() const { return main_thread_; }
 
     struct PageInfo {
         std::string name;  // 固定表是“全局变量”“数据类型”“DLL命令”“常量”“图片”“声音”
@@ -85,6 +87,7 @@ public:
         int context = 0;
         int offset = 0;
         int limit = 100;
+        bool regex = false;  // patterns 是正则表达式，按行匹配
     };
     struct Match {
         std::string page;
@@ -248,11 +251,10 @@ private:
         std::string text;    // 新的内容
         std::vector<project::NameChange> changes;
     };
-    template <class Change>
-    WriteResult Write(const std::string& page, bool dry_run, Change change, std::string* written = nullptr,
+    WriteResult Write(const std::string& page, bool dry_run,
+                      FunctionRef<std::string(const Target&, const std::string&)> change, std::string* written = nullptr,
                       const ItemEdit* item = nullptr);
-    template <class Change>
-    WriteResult WriteItem(const ItemRef& item, bool dry_run, Change change);
+    WriteResult WriteItem(const ItemRef& item, bool dry_run, FunctionRef<std::string(const std::string&)> change);
     // 以下几个在 workspace_rename.cpp。
     // 找出一个声明改了哪些名称。只有它自己用的（参数和局部变量）直接在 edit.text 里改好，其余的放进 edit.changes。
     void FindRenames(const Target& page, const std::string& page_text, ItemEdit& edit);

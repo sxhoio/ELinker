@@ -121,22 +121,6 @@ bool SameName(std::string_view a, std::string_view b) {
     return code_text::AsciiLower(a) == code_text::AsciiLower(b);
 }
 
-int UndoPosition() {
-    return At<int>(kUndoPosition);
-}
-
-// 撤销到 position，并去掉留下的“重做”。
-void Revert(int position) {
-    for (int steps = 0; UndoPosition() > position && steps < 100; ++steps) {
-        const int before = UndoPosition();
-        entries::StepUndo(kHost, 1, 1);
-        if (UndoPosition() >= before) {
-            break;
-        }
-    }
-    Field<entries::Buffer>(entries::kUndo, 0x0C).length = static_cast<std::uint32_t>(UndoPosition());
-}
-
 int IndexOf(const Table& table, std::uint32_t id) {
     for (std::uint32_t i = 0; i < table.count; ++i) {
         if (table.ids[i] == id) {
@@ -155,9 +139,12 @@ AddResult AddPage(const NewPage& page) {
     std::string problem;
     Reason reason = Reason::kUnsupported;
     bool touched = false;
+    UndoPoint point;
+    const auto old_count = Table(Part(kAssemblies)).count;
+    const auto old_subs = Table(Part(kSubs)).count;
+    const auto unchanged = [&] { return Table(Part(kAssemblies)).count == old_count && Table(Part(kSubs)).count == old_subs; };
     const DWORD code = guard::Run([&] {
         const Table before(Part(kAssemblies));
-        const auto old_count = before.count;
         for (std::uint32_t i = 0; i < before.count; ++i) {
             if (SameName(Text(before.object(i), 0), page.name)) {  // 包括模块里的类
                 problem = "已经有同名的程序集或类，请换一个名称";
@@ -179,8 +166,7 @@ AddResult AddPage(const NewPage& page) {
         RestoreBlankLines(*package.get(), page.source);
 
         touched = true;
-        const int undo_position = UndoPosition();
-        entries::BeginUndo(entries::kUndo, nullptr);
+        BeginOwnStep(nullptr);
         MarkTreeChanged(kHost);
         MergePackage(kHost, kProject, package.get(), nullptr, 0, 1);
         RefreshEditors(kHost, 0, nullptr, 0, 0);
@@ -194,15 +180,18 @@ AddResult AddPage(const NewPage& page) {
                              code_text::SameCode(result.text, page.source);
         }
         if (!result.matched) {
-            Revert(undo_position);
-            if (Table(Part(kAssemblies)).count != old_count) {
+            point.Return();
+            if (!unchanged()) {
                 reason = Reason::kFailed;
                 problem = "新建的结果不对，而且没能撤销。请让用户检查程序树，必要时用备份恢复";
             }
         }
     });
     if (code != 0) {
-        Fail("新建页面", code, touched);
+        if (touched) {
+            point.Crashed("新建页面", code, unchanged);
+        }
+        Fail("新建页面", code, false);
     }
     if (!problem.empty()) {
         throw Error(reason, problem);
@@ -216,6 +205,11 @@ void DeletePage(PageId id, const std::string& expected) {
     std::string problem;
     Reason reason = Reason::kUnsupported;
     bool touched = false;
+    UndoPoint point;
+    const auto unchanged = [&] {
+        std::string text;
+        return FormatPage(id, text) && text == expected;
+    };
     const DWORD code = guard::Run([&] {
         const Table table(Part(kAssemblies));
         const int index = id.type == PageType::kCode ? IndexOf(table, id.object) : -1;
@@ -235,18 +229,20 @@ void DeletePage(PageId id, const std::string& expected) {
             problem = "这是模块里的内容，不能删除";
             return;
         }
-        std::string text;
-        FormatPage(id, text);
-        if (text != expected) {
+        if (!unchanged()) {
             reason = Reason::kChanged;
             problem = "这一页的内容已经变了，没有删除。请重新读取并确认后再删除";
             return;
         }
+        if (point.typing() && Field<entries::PageView>(point.typing(), 0).assembly == assembly) {
+            reason = Reason::kBusy;
+            problem = "用户正在编辑这一页，没有删除。请过几秒再试";
+            return;
+        }
 
         touched = true;
-        const int undo_position = UndoPosition();
         const auto old_count = table.count;
-        entries::BeginUndo(entries::kUndo, nullptr);
+        BeginOwnStep(nullptr);
         void** const editors = At<void**>(0x675B34);
         for (int i = 0; i < At<int>(0x675B38); ++i) {
             const auto& view = Field<entries::PageView>(editors[i], 0);
@@ -269,16 +265,17 @@ void DeletePage(PageId id, const std::string& expected) {
 
         const Table after(Part(kAssemblies));
         if (after.count != old_count - 1 || IndexOf(after, id.object) >= 0) {
-            Revert(undo_position);
-            std::string restored;
+            point.Return();
             reason = Reason::kFailed;
-            problem = FormatPage(id, restored) && restored == expected
-                          ? "IDE 没能删除这一页，已经恢复原状"
-                          : "删除的结果不对，而且没能恢复。请让用户检查程序树，必要时用备份恢复";
+            problem = unchanged() ? "IDE 没能删除这一页，已经恢复原状"
+                                  : "删除的结果不对，而且没能恢复。请让用户检查程序树，必要时用备份恢复";
         }
     });
     if (code != 0) {
-        Fail("删除页面", code, touched);
+        if (touched) {
+            point.Crashed("删除页面", code, unchanged);
+        }
+        Fail("删除页面", code, false);
     }
     if (!problem.empty()) {
         throw Error(reason, problem);

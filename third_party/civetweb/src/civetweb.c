@@ -4510,7 +4510,7 @@ mg_send_http_error_impl(struct mg_connection *conn,
 	va_list ap;
 	int has_body;
 
-#if !defined(NO_FILESYSTEMS)
+#if !defined(NO_FILESYSTEMS) && !defined(ELINKER_CALLBACK_ONLY)
 	char path_buf[UTF8_PATH_MAX];
 	int len, i, page_handler_found, scope, truncated;
 	const char *error_handler = NULL;
@@ -4560,7 +4560,7 @@ mg_send_http_error_impl(struct mg_connection *conn,
 			DEBUG_TRACE(
 			    "Recursion when handling error %u - fall back to default",
 			    status);
-#if !defined(NO_FILESYSTEMS)
+#if !defined(NO_FILESYSTEMS) && !defined(ELINKER_CALLBACK_ONLY)
 		} else {
 			/* Send user defined error pages, if defined */
 			error_handler = conn->dom_ctx->config[ERROR_PAGES];
@@ -15167,6 +15167,13 @@ handle_request(struct mg_connection *conn)
 		}
 	}
 
+	/* ELinker: see elinker.patch. Our begin_request handles every request.
+	 * Leaving here keeps the authorization, file, SSI and redirect code out
+	 * of the binary. */
+#if defined(ELINKER_CALLBACK_ONLY)
+	return;
+#endif
+
 	/* request not yet handled by a handler or redirect, so the request
 	 * is processed here */
 
@@ -16502,6 +16509,13 @@ header_val(const struct mg_connection *conn, const char *header)
 
 #if defined(MG_EXTERNAL_FUNCTION_log_access)
 #include "external_log_access.inl"
+#elif defined(ELINKER_CALLBACK_ONLY)
+/* ELinker: see elinker.patch. We never configure an access log. */
+static void
+log_access(const struct mg_connection *conn)
+{
+	(void)conn;
+}
 #elif !defined(NO_FILESYSTEMS)
 
 static void

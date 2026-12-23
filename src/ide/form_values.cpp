@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -93,6 +94,31 @@ ComponentClass::Event DescribeEvent(const void* events, int index) {
     return result;
 }
 
+// 能放到窗口上的组件，还有菜单。
+bool IsUsable(std::uint32_t id, DWORD state) {
+    return id == form_format::kMenuType || ((state & LDT_WIN_UNIT) && !(state & (LDT_IS_HIDED | LDT_IS_ERROR)));
+}
+
+void AddOwnEvents(const LIB_DATA_TYPE_INFO& type, std::vector<ComponentClass::Event>& events) {
+    for (int event = 0; type.m_pEventBegin && event < std::min(type.m_nEventCount, 500); ++event) {
+        events.push_back(DescribeEvent(type.m_pEventBegin, event));
+    }
+}
+
+void AddCommonEvents(std::vector<ComponentClass::Event>& events) {
+    for (int i = 0; i < At<int>(kCommonEventCount); ++i) {
+        events.push_back(DescribeEvent(reinterpret_cast<const void*>(kCommonEvents), i));
+    }
+}
+
+void AddHotKeys(std::vector<std::string>& keys) {
+    if (const auto list = At<const char* const*(__cdecl*)()>(kListHotKeys)) {
+        for (const char* const* name = list(); *name && keys.size() < 1000; ++name) {
+            keys.push_back(LibraryText(*name));
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 在看不见的窗口里改属性
 
 const LIB_DATA_TYPE_INFO& RequireType(const UnitData& unit) {
@@ -142,13 +168,7 @@ std::optional<double> Number(const forms::Value& value) {
         return std::isfinite(*number) ? std::optional(*number) : std::nullopt;
     }
     if (const auto* text = std::get_if<std::string>(&value)) {
-        // 不用 from_chars：小数的那一版会让程序大十几 KB。
-        const std::string digits(Trim(*text));
-        char* end = nullptr;
-        const double number = std::strtod(digits.c_str(), &end);
-        if (!digits.empty() && *end == '\0' && std::isfinite(number) && digits.find_first_of("xXpP") == std::string::npos) {
-            return number;
-        }
+        return ParseNumber(std::string(Trim(*text)));
     }
     return std::nullopt;
 }
@@ -273,15 +293,14 @@ ComponentClasses ListComponentClasses() {
     CheckAccess();
     ComponentClasses result;
     Protect("列出组件类型", [&] {
-        constexpr std::size_t kProjectLibraries = 0xAC;
-        constexpr std::size_t kProjectLibraryCount = 0xB0;
-        for (int i = 0; i < Field<int>(kProject, kProjectLibraryCount); ++i) {
-            const LIB_INFO* const library = Field<const LIB_INFO* const*>(kProject, kProjectLibraries)[i];
+        const Libraries libraries;
+        for (int i = 0; i < libraries.count; ++i) {
+            const LIB_INFO* const library = libraries.list[i];
             for (int k = 0; library && library->m_pDataType && k < library->m_nDataTypeCount; ++k) {
                 const LIB_DATA_TYPE_INFO& type = library->m_pDataType[k];
                 const DWORD state = type.m_dwState;
                 const auto id = static_cast<std::uint32_t>(MAKELONG(k + 1, i + 1));
-                if (id != form_format::kMenuType && (!(state & LDT_WIN_UNIT) || state & (LDT_IS_HIDED | LDT_IS_ERROR))) {
+                if (!IsUsable(id, state)) {
                     continue;
                 }
                 ComponentClass each{id,
@@ -294,22 +313,35 @@ ComponentClasses ListComponentClasses() {
                                     g_window_owners.contains(LibraryText(type.m_szName)),
                                     units::Describe(type),
                                     {}};
-                for (int event = 0; type.m_pEventBegin && event < std::min(type.m_nEventCount, 500); ++event) {
-                    each.events.push_back(DescribeEvent(type.m_pEventBegin, event));
-                }
+                AddOwnEvents(type, each.events);
                 result.classes.push_back(std::move(each));
             }
         }
-        for (int i = 0; i < At<int>(kCommonEventCount); ++i) {
-            result.common_events.push_back(DescribeEvent(reinterpret_cast<const void*>(kCommonEvents), i));
-        }
-        if (const auto list = At<const char* const*(__cdecl*)()>(kListHotKeys)) {
-            for (const char* const* name = list(); *name && result.hot_keys.size() < 1000; ++name) {
-                result.hot_keys.push_back(LibraryText(*name));
+        AddCommonEvents(result.common_events);
+        AddHotKeys(result.hot_keys);
+    });
+    return result;
+}
+
+std::vector<ComponentClass::Event> ListEvents(std::uint32_t type) {
+    CheckAccess();
+    std::vector<ComponentClass::Event> events;
+    Protect("列出事件", [&] {
+        if (const LIB_DATA_TYPE_INFO* const info = FindComponentType(type); info && IsUsable(type, info->m_dwState)) {
+            AddOwnEvents(*info, events);
+            if (!(info->m_dwState & LDT_IS_FUNCTION_PROVIDER) && type != form_format::kMenuType) {
+                AddCommonEvents(events);
             }
         }
     });
-    return result;
+    return events;
+}
+
+std::vector<std::string> ListHotKeys() {
+    CheckAccess();
+    std::vector<std::string> keys;
+    Protect("列出快捷键", [&] { AddHotKeys(keys); });
+    return keys;
 }
 
 void MarkWindowOwner(std::uint32_t type) {
@@ -452,6 +484,18 @@ bool SameValue(short type, const PropertyValue& a, const PropertyValue& b) {
                std::strncmp(a.bytes.data() + kFaceName, b.bytes.data() + kFaceName, LF_FACESIZE) == 0;
     }
     return a.number == b.number && a.real == b.real && a.bytes == b.bytes;
+}
+
+std::optional<double> ParseNumber(const std::string& text) {
+    // 不用 from_chars：小数的那一版会让程序大十几 KB。strtod 多认的写法（空白、十六进制、无穷大）这里排除掉。
+    // 指定区域设置：运行库是整个进程共用的，别的支持库可能改过小数点。
+    static const _locale_t locale = _create_locale(LC_NUMERIC, "C");
+    if (text.empty() || text.find_first_not_of("0123456789+-.eE") != std::string::npos) {
+        return std::nullopt;
+    }
+    char* end = nullptr;
+    const double number = _strtod_l(text.c_str(), &end, locale);
+    return *end == '\0' && std::isfinite(number) ? std::optional(number) : std::nullopt;
 }
 
 std::string BuildTextList(const std::vector<std::string>& gbk) {

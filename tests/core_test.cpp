@@ -158,6 +158,47 @@ void TestMainThread(HWND window) {
               pump(outcome);
           }) == "2");
 
+    // 请求方断开，或者从收到请求起拖得太久，动手前就作废；没有标明要动手的那些次不受影响。
+    {
+        std::atomic<bool> connected = true;
+        const auto request = [&](std::chrono::milliseconds limit, bool confirm, auto while_waiting) {
+            std::atomic<bool> finished = false;
+            std::string text;
+            std::thread worker([&] {
+                const auto is_connected = [&] { return connected.load(); };
+                const RequestScope scope(is_connected, limit);
+                const auto call = [&] {
+                    try {
+                        main_thread.Call([&] { return ++executed; });
+                        text += "done ";
+                    } catch (const MainThreadBusy&) {
+                        text += "busy ";
+                    }
+                };
+                if (confirm) RequestScope::ConfirmNextCall();
+                call();
+                call();  // 确认只管一次
+                finished = true;
+            });
+            while_waiting();
+            CHECK(Pump([&] { return finished.load(); }));
+            worker.join();
+            return text;
+        };
+        const int before = executed;
+        CHECK(request(10s, true, [] {}) == "done done ");
+        CHECK(executed == before + 2);
+        // 排队期间才断开，轮到它时也要发现。
+        CHECK(request(10s, true, [&] { Sleep(100); connected = false; }) == "busy done ");
+        CHECK(executed == before + 3);
+        CHECK(request(10s, false, [] {}) == "done done ");
+        connected = true;
+        CHECK(request(50ms, true, [] { Sleep(100); }) == "busy done ");
+        CHECK(executed == before + 6);
+        RequestScope::ConfirmNextCall();  // 不是在处理请求，什么都不做
+        executed = before;
+    }
+
     // 任务里处理消息时，不能插入另一个任务。
     std::atomic<bool> nested = false, overlapped = false, second_done = false;
     std::thread first([&] {

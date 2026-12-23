@@ -1,3 +1,4 @@
+#include "function_ref.h"
 #include "ide/commands.h"
 
 #include <epl_sdk.h>
@@ -13,7 +14,9 @@
 #include "ide/access.h"
 #include "ide/gbk.h"
 #include "ide/guard.h"
+#include "ide/modules.h"
 #include "ide/project.h"
+#include "ide/record_format.h"
 #include "ide/workspace.h"
 
 namespace commands {
@@ -28,6 +31,8 @@ constexpr std::size_t kProjectLibraries = 0xAC;             // 工程按自己�
 constexpr std::size_t kProjectLibraryCount = 0xB0;
 constexpr std::string_view kPlainSubsHolder = "__HIDDEN_TEMP_MOD__";  // 装着一个模块的普通子程序的隐藏程序集
 constexpr char kModule[] = "模块";
+constexpr std::size_t kMaxText = 50;   // 模块的文本常量超过这么多字时，只给长度和开头
+constexpr std::size_t kTextHead = 30;
 
 // 个数超过这些说明支持库的信息不可信。
 constexpr int kMaxItems = 20000;
@@ -84,7 +89,8 @@ bool StartsWith(std::string_view text, std::string_view word) {
 
 bool Contains(std::string_view text, std::string_view word) {
     for (std::size_t i = 0; i + word.size() <= text.size(); i += Width(text, i)) {
-        if (StartsWith(text.substr(i), word)) {
+        // 先比第一个字节：大工程里有上万条说明要找，绝大多数位置到这里就排除了。
+        if ((word.empty() || Lower(text[i]) == word[0]) && StartsWith(text.substr(i), word)) {
             return true;
         }
     }
@@ -148,6 +154,30 @@ Rank MatchMethod(const Needle& needle, std::string_view type, std::string_view n
 // 排序依据：匹配程度，名称长短，原来的先后。
 using Order = std::tuple<int, std::size_t, int>;
 
+// count 项里匹配程度和长度排在最前的 limit 个下标，相同的保持原来的先后。第三项不参与比较。
+// 只要前面几十个，逐个插进有序的小表就够了：绝大多数项和末尾比一次就淘汰。三处共用，不用 std::stable_sort。
+std::vector<std::size_t> Best(std::size_t count, std::size_t limit, FunctionRef<const Order&(std::size_t)> order) {
+    std::vector<std::size_t> best;
+    for (std::size_t i = 0; i < count; ++i) {
+        const Order& added = order(i);
+        std::size_t at = best.size();
+        for (; at > 0; --at) {
+            const Order& other = order(best[at - 1]);
+            if (std::get<0>(added) > std::get<0>(other) ||
+                (std::get<0>(added) == std::get<0>(other) && std::get<1>(added) >= std::get<1>(other))) {
+                break;
+            }
+        }
+        if (at < limit) {
+            if (best.size() == limit) {
+                best.pop_back();
+            }
+            best.insert(best.begin() + at, i);
+        }
+    }
+    return best;
+}
+
 // ---------------------------------------------------------------- 类型名称
 
 const char* SystemTypeName(DATA_TYPE type) {
@@ -198,7 +228,8 @@ std::string ProjectTypeName(DATA_TYPE type) {
     const DWORD kind = type >> 24;
     if (kind == 0x41 || kind == 0x49) {  // 自定义数据类型、类
         const void* object = Table(Part(kind == 0x41 ? kDataTypes : kAssemblies)).find(type);
-        return object ? Utf8(Text(object, 0)) : "（未知类型）";
+        // 模块只带进公开的类型，公开声明里用到的私有类型在工程里查不到。
+        return object ? Utf8(Text(object, 0)) : "（未公开类型）";
     }
     const int library = HIWORD(type);
     return LibraryTypeName(library >= 1 && library <= Field<int>(kProject, kProjectLibraryCount)
@@ -274,9 +305,9 @@ void FindInLibrary(const Library& library, const Needle& needle, std::vector<Hit
 }
 
 // 换行、制表符这类看不见的字符写出名字，例如“（回车）（换行）”。
-std::string Quoted(const char* text) {
+std::string Quoted(std::string_view text) {
     std::string shown = "“";
-    for (const char c : Utf8(Str(text, 500))) {
+    for (const char c : Utf8(text)) {
         const auto code = static_cast<unsigned char>(c);
         if (code >= 0x20 && code != 0x7F) {
             shown += c;
@@ -299,7 +330,7 @@ std::string DefaultValue(const ARG_INFO& argument) {
     }
     switch (argument.m_dtType) {
         case SDT_BOOL: return argument.m_nDefault ? "真" : "假";
-        case SDT_TEXT: return Quoted(reinterpret_cast<const char*>(argument.m_nDefault));
+        case SDT_TEXT: return Quoted(Str(reinterpret_cast<const char*>(argument.m_nDefault), 500));
         default: return std::to_string(argument.m_nDefault);
     }
 }
@@ -363,7 +394,7 @@ void Describe(const LIB_CONST_INFO& info, Command& command) {
             command.value = number;
             break;
         case CT_BOOL: command.value = info.m_dbValue != 0 ? "真" : "假"; break;
-        case CT_TEXT: command.value = Quoted(info.m_szText); break;
+        case CT_TEXT: command.value = Quoted(Str(info.m_szText, 500)); break;
         default: break;
     }
 }
@@ -388,10 +419,13 @@ Command Describe(const Hit& hit, const LIB_INFO* core) {
 
 // ---------------------------------------------------------------- 主线程部分
 
+// 模块里的一项。子程序、数据类型、DLL 命令是对象；全局变量和常量是记录集合里的一条。
 struct ModuleHit {
     Order order;
-    const void* sub;
-    const void* owner;  // 所属的类，普通子程序为空
+    Command::Kind kind;
+    std::uint32_t id;
+    const void* object;
+    std::string_view record;
 };
 
 struct FromMain {
@@ -399,6 +433,22 @@ struct FromMain {
     std::vector<std::pair<Order, Command>> modules;
     int module_total = 0;
 };
+
+// 支持库名称和文件名去掉空格，和同样去掉空格的 library 参数比较。
+std::string Squash(std::string_view text) {
+    std::string squashed;
+    for (std::size_t i = 0; i < text.size(); i += Width(text, i)) {
+        const std::string_view c = text.substr(i, Width(text, i));
+        if (c != " " && c != "\t" && c != "\xA1\xA1" && c != "#") {
+            squashed += c;
+        }
+    }
+    return squashed;
+}
+
+bool Wanted(const Needle& filter, std::string_view name) {
+    return filter.words.empty() || Contains(Squash(name), filter.joined);
+}
 
 // 取支持库列表，并防止它们在查找期间被用户卸载。
 void PinLibraries(std::vector<Library>& libraries) {
@@ -414,65 +464,277 @@ void PinLibraries(std::vector<Library>& libraries) {
     }
 }
 
-// 模块的子程序都带隐藏标志。用户自己的子程序不在这里找，用 search_code。
-void FindInModules(const Needle& needle, int limit, FromMain& result) {
-    constexpr std::uint32_t kHidden = 0x80;
+// 记录集合里第 i 条的内容，位置或长度超出数据时是空的。
+std::string_view RecordContent(const void* records, int i) {
+    const int count = RecordCount(records);
+    const std::size_t bytes = Field<std::uint32_t>(records, 0x18);
+    const char* data = Field<const char*>(records, 0x10);
+    const std::size_t head = static_cast<std::size_t>(count) * 8;
+    if (i < 0 || i >= count || head > bytes) {
+        return {};
+    }
+    const std::size_t start = head + Field<std::uint32_t>(data, (static_cast<std::size_t>(count) + i) * 4);
+    if (start > bytes - 4 || Field<std::uint32_t>(data, start) > bytes - start - 4) {
+        return {};
+    }
+    return {data + start + 4, Field<std::uint32_t>(data, start)};
+}
+
+// 取出开头到 0 为止的一段。
+std::string_view TakeText(std::string_view& rest) {
+    const std::size_t end = std::min(rest.find('\0'), rest.size());
+    const std::string_view text = rest.substr(0, end);
+    rest.remove_prefix(std::min(end + 1, rest.size()));
+    return text;
+}
+
+// 参数、数据类型成员、全局变量的记录：类型 4 字节，标志 2 字节，数组维数 1 字节和各维大小，名称，备注。
+struct Variable {
+    DATA_TYPE type = 0;
+    std::uint16_t flags = 0;
+    std::string dimensions;  // 例如“[10,2]”，不定长的是“[]”，不是数组为空
+    std::string_view name;
+    std::string_view comment;
+};
+
+Variable ParseVariable(std::string_view content) {
+    Variable variable;
+    if (content.size() < 7) {
+        return variable;
+    }
+    const std::size_t count = static_cast<unsigned char>(content[6]);
+    if (content.size() < 7 + count * 4) {
+        return variable;
+    }
+    std::memcpy(&variable.type, content.data(), 4);
+    std::memcpy(&variable.flags, content.data() + 4, 2);
+    for (std::size_t i = 0; i < count; ++i) {
+        std::uint32_t size;
+        std::memcpy(&size, content.data() + 7 + i * 4, 4);
+        variable.dimensions += (i ? "," : "[") + (size ? std::to_string(size) : std::string());
+    }
+    if (count) {
+        variable.dimensions += "]";
+    }
+    std::string_view rest = content.substr(7 + count * 4);
+    variable.name = TakeText(rest);
+    variable.comment = TakeText(rest);
+    return variable;
+}
+
+void DescribeArguments(const void* records, Command& command) {
+    for (int i = 0; i < std::min(RecordCount(records), kMaxArguments); ++i) {
+        const Variable argument = ParseVariable(RecordContent(records, i));
+        command.arguments.push_back({Utf8(argument.name), ProjectTypeName(argument.type), Utf8(argument.comment), {},
+                                     (argument.flags & 4) != 0, (argument.flags & 2) != 0, (argument.flags & 8) != 0});
+    }
+}
+
+// 常量、图片和声音的记录见 record_format.h。长文本和文件可能很大，只取要给出的部分。
+void DescribeConstant(std::uint32_t id, std::string_view content, Command& command) {
+    record_format::Record record;
+    std::memcpy(&record.flags, content.data(), 2);
+    std::string_view rest = content.substr(2);
+    command.name = "#" + Utf8(TakeText(rest));
+    command.explain = Utf8(TakeText(rest));
+    constexpr std::uint32_t kPicture = 0x28, kSound = 0x38;  // 编号的高 8 位
+    if (id >> 24 == kPicture || id >> 24 == kSound) {
+        if (rest.size() >= 4) {
+            std::uint32_t size;
+            std::memcpy(&size, rest.data(), 4);
+            command.value = std::string(id >> 24 == kPicture ? "（图片，" : "（声音，") + std::to_string(size) + " 字节）";
+        }
+        return;
+    }
+    if (rest.size() >= 6 && rest[0] == 0x1A) {  // 文本，包括 IDE 不认识、按原文存的值
+        const std::string_view text = rest.substr(5, rest.size() - 6);
+        std::size_t characters = 0;
+        std::size_t head = 0;
+        for (std::size_t i = 0; i < text.size(); i += Width(text, i)) {
+            if (++characters == kTextHead) {
+                head = i + Width(text, i);
+            }
+        }
+        if (characters <= kMaxText) {
+            command.value = Quoted(text);
+        } else {
+            command.value = "（文本，" + std::to_string(characters) + " 字）" + Quoted(text.substr(0, head)) + "…";
+        }
+        return;
+    }
+    // 空、数值、逻辑、日期都很短。
+    if (!rest.empty() && rest.size() <= 9) {
+        record.body = rest;
+        if (record_format::TypeOf(record) != records::Type::kText) {
+            command.value = record_format::ValueOf(record);
+        }
+    }
+}
+
+void DescribeModuleItem(const ModuleHit& hit, const Table& assemblies, Command& command) {
+    switch (hit.kind) {
+        case Command::Kind::kModuleSub: {
+            const void* owner = assemblies.find(Field<std::uint32_t>(hit.object, 0x0C));
+            const std::string_view type = owner ? Text(owner, 0) : std::string_view();
+            const bool plain = type.empty() || type == kPlainSubsHolder;
+            command.kind = plain ? Command::Kind::kModuleSub : Command::Kind::kModuleMethod;
+            command.name = (plain ? std::string() : Utf8(type) + ".") + Utf8(Text(hit.object, 0));
+            command.explain = Utf8(Text(hit.object, 0x08));
+            command.return_type = ProjectTypeName(Field<DATA_TYPE>(hit.object, 0x14));
+            DescribeArguments(&Field<std::byte>(hit.object, 0x38), command);
+            break;
+        }
+        case Command::Kind::kDataType: {
+            command.name = Utf8(Text(hit.object, 0));
+            command.explain = Utf8(Text(hit.object, 0x04));
+            const void* members = &Field<std::byte>(hit.object, 0x0C);
+            for (int i = 0; i < std::min(RecordCount(members), kMaxMembers); ++i) {
+                const Variable member = ParseVariable(RecordContent(members, i));
+                command.members.push_back({Utf8(member.name) + member.dimensions, ProjectTypeName(member.type)});
+            }
+            break;
+        }
+        case Command::Kind::kDllCommand:
+            command.name = Utf8(Text(hit.object, 0));
+            command.explain = Utf8(Text(hit.object, 0x04));
+            command.return_type = ProjectTypeName(Field<DATA_TYPE>(hit.object, 0x0C));
+            DescribeArguments(&Field<std::byte>(hit.object, 0x10), command);
+            break;
+        case Command::Kind::kGlobalVar: {
+            const Variable variable = ParseVariable(hit.record);
+            command.name = Utf8(variable.name);
+            command.explain = Utf8(variable.comment);
+            command.return_type = ProjectTypeName(variable.type) + variable.dimensions;
+            break;
+        }
+        default:
+            DescribeConstant(hit.id, hit.record, command);
+            break;
+    }
+}
+
+// 模块带进来的内容都带隐藏标志（各种对象的位置不同）。用户自己的声明不在这里找，用 search_code。
+// 导入时 IDE 只带进公开的部分：普通子程序、数据类型、DLL 命令、全局变量、常量和类的公开方法。
+void FindInModules(const Needle& needle, const Needle& filter, int limit, FromMain& result) {
+    const modules::Owners owners = modules::ReadOwners();
+    std::vector<std::string> labels;
+    std::vector<bool> wanted;
+    std::string unused;
+    const std::string module = *Utf8ToGbk(kModule, unused);
+    for (const std::string& name : owners.names) {
+        labels.push_back(name.empty() ? module : module + " " + name);
+        wanted.push_back(Wanted(filter, labels.back()));
+    }
+    const bool others = Wanted(filter, module);  // 查不出是哪个模块的
+    if (!others && std::ranges::find(wanted, true) == wanted.end()) {
+        return;
+    }
+
+    std::vector<ModuleHit> hits;
+    const auto add = [&](Rank rank, std::string_view name, Command::Kind kind, std::uint32_t id, const void* object,
+                         std::string_view record = {}) {
+        if (rank == kNoMatch) {
+            return;
+        }
+        if (!filter.words.empty()) {
+            const int owner = owners.Find(id);
+            if (owner < 0 ? !others : !wanted[owner]) {
+                return;
+            }
+        }
+        hits.push_back({{rank, name.size(), 0}, kind, id, object, record});
+    };
+
     const Table assemblies(Part(kAssemblies));
     const Table subs(Part(kSubs));
     // 同一个程序集的子程序基本是连着的，记住上一个就不用每次都查表。
     std::uint32_t owner_id = 0;
-    const void* last_owner = nullptr;
-    const auto owner_of = [&](const void* sub) {
-        if (const auto id = Field<std::uint32_t>(sub, 0x0C); id != owner_id) {
-            owner_id = id;
-            last_owner = assemblies.find(id);
-        }
-        return last_owner;
-    };
-    std::vector<ModuleHit> hits;
+    const void* owner = nullptr;
     for (std::uint32_t i = 0; i < subs.count; ++i) {
-        const void* sub = subs.object(i);
-        if (!(Field<std::uint32_t>(sub, 0x10) & kHidden)) {
-            continue;
+        guard::Run([&] {
+            const void* sub = subs.object(i);
+            if (!(Field<std::uint32_t>(sub, 0x10) & 0x80)) {
+                return;
+            }
+            const std::string_view name = Text(sub, 0);
+            if (name.starts_with('_')) {
+                return;  // 类的 _初始化 和 _销毁 不能调用
+            }
+            if (needle.dotted) {
+                if (const auto id = Field<std::uint32_t>(sub, 0x0C); id != owner_id) {
+                    owner_id = id;
+                    owner = assemblies.find(id);
+                }
+            }
+            add(needle.dotted ? MatchMethod(needle, owner ? Text(owner, 0) : std::string_view(), name, {}, {})
+                              : Match(needle, name, {}, Text(sub, 0x08)),
+                name, Command::Kind::kModuleSub, subs.ids[i], sub);
+        });
+    }
+
+    // 数据类型和 DLL 命令：名字在 +0，备注在 +4，标志在 +8。
+    const auto objects = [&](std::size_t part, std::uint32_t hidden, Command::Kind kind) {
+        const Table table(Part(part));
+        for (std::uint32_t i = 0; i < table.count; ++i) {
+            guard::Run([&] {
+                const void* object = table.object(i);
+                if (!(Field<std::uint32_t>(object, 0x08) & hidden)) {
+                    return;
+                }
+                const std::string_view name = Text(object, 0);
+                const std::string_view entry =
+                    kind == Command::Kind::kDllCommand ? Text(object, 0x34) : std::string_view();
+                add(Match(needle, name, entry, Text(object, 0x04)), name, kind, table.ids[i], object);
+            });
         }
-        const std::string_view name = Text(sub, 0);
-        if (name.starts_with('_')) {
-            continue;  // 类的 _初始化 和 _销毁 不能调用
-        }
-        const void* owner = needle.dotted ? owner_of(sub) : nullptr;
-        const Rank rank = needle.dotted ? MatchMethod(needle, owner ? Text(owner, 0) : std::string_view(), name, {}, {})
-                                        : Match(needle, name, {}, Text(sub, 0x08));
-        if (rank != kNoMatch) {
-            hits.push_back({{rank, name.size(), static_cast<int>(i)}, sub, owner_of(sub)});
+    };
+    objects(kDataTypes, 0x02, Command::Kind::kDataType);
+    objects(kDllCommands, 0x04, Command::Kind::kDllCommand);
+
+    // 全局变量和常量：记录集合，编号在数据开头。
+    for (const bool constant : {false, true}) {
+        const void* records = Part(constant ? kConstants : kGlobalVars);
+        const int count = RecordCount(records);
+        for (int i = 0; i < count; ++i) {
+            guard::Run([&] {
+                const std::string_view content = RecordContent(records, i);
+                const std::uint32_t id = Field<const std::uint32_t*>(records, 0x10)[i];
+                std::string_view name, comment;
+                if (constant) {
+                    // 2 字节标志，名称，备注。
+                    if (content.size() < 2 || !(content[0] & record_format::kHidden)) {
+                        return;
+                    }
+                    std::string_view rest = content.substr(2);
+                    name = TakeText(rest);
+                    comment = TakeText(rest);
+                } else {
+                    constexpr std::uint16_t kHiddenVariable = 0x200;
+                    const Variable variable = ParseVariable(content);
+                    if (!(variable.flags & kHiddenVariable)) {
+                        return;
+                    }
+                    name = variable.name;
+                    comment = variable.comment;
+                }
+                add(Match(needle, name, {}, comment), name,
+                    constant ? Command::Kind::kConstant : Command::Kind::kGlobalVar, id, nullptr, content);
+            });
         }
     }
-    result.module_total = static_cast<int>(hits.size());
-    std::ranges::sort(hits, {}, &ModuleHit::order);
-    hits.resize(std::min(hits.size(), static_cast<std::size_t>(limit)));
 
-    for (const ModuleHit& hit : hits) {
+    result.module_total = static_cast<int>(hits.size());
+    // 同样匹配程度和长度时保持上面的先后。
+    for (const std::size_t at : Best(hits.size(), static_cast<std::size_t>(limit),
+                                     [&](std::size_t i) -> const Order& { return hits[i].order; })) {
+        const ModuleHit& hit = hits[at];
         Command command;
-        command.library = kModule;
-        const std::string_view owner = hit.owner ? Text(hit.owner, 0) : std::string_view();
-        const bool plain = owner.empty() || owner == kPlainSubsHolder;
-        command.kind = plain ? Command::Kind::kModuleSub : Command::Kind::kModuleMethod;
-        command.name = (plain ? std::string() : Utf8(owner) + ".") + Utf8(Text(hit.sub, 0));
-        command.explain = Utf8(Text(hit.sub, 0x08));
-        command.return_type = ProjectTypeName(Field<DATA_TYPE>(hit.sub, 0x14));
-        const void* records = &Field<std::byte>(hit.sub, 0x38);
-        const int count = RecordCount(records);
-        const auto* data = count ? Field<const std::uint32_t*>(records, 0x10) : nullptr;
-        for (int i = 0; i < std::min(count, kMaxArguments); ++i) {
-            // 一条记录：类型 4 字节，标志 2 字节，数组维数 1 字节和各维大小，名称，备注。
-            const auto* record = reinterpret_cast<const char*>(data + 2 * count) + data[count + i] + 4;
-            const auto flags = Field<std::uint16_t>(record, 4);
-            const char* name = record + 7 + 4 * static_cast<unsigned char>(record[6]);
-            const std::string_view name_text = Str(name);
-            command.arguments.push_back({Utf8(name_text), ProjectTypeName(Field<DATA_TYPE>(record, 0)),
-                                         Explain(name + name_text.size() + 1), {}, (flags & 4) != 0, (flags & 2) != 0,
-                                         (flags & 8) != 0});
+        command.kind = hit.kind;
+        const int index = owners.Find(hit.id);
+        command.library = Utf8(index < 0 ? module : labels[index]);
+        if (guard::Run([&] { DescribeModuleItem(hit, assemblies, command); }) == 0) {
+            result.modules.emplace_back(hit.order, std::move(command));
         }
-        result.modules.emplace_back(hit.order, std::move(command));
     }
 }
 
@@ -516,18 +778,6 @@ Needle Prepare(const std::string& text) {
     return needle;
 }
 
-// 支持库名称和文件名去掉空格，和同样去掉空格的 library 参数比较。
-std::string Squash(std::string_view text) {
-    std::string squashed;
-    for (std::size_t i = 0; i < text.size(); i += Width(text, i)) {
-        const std::string_view c = text.substr(i, Width(text, i));
-        if (c != " " && c != "\t" && c != "\xA1\xA1" && c != "#") {
-            squashed += c;
-        }
-    }
-    return squashed;
-}
-
 }  // namespace
 
 std::vector<std::string> EventNames(const void* events, int count) {
@@ -548,11 +798,8 @@ Result Search(MainThread& main_thread, const Query& query) {
     const Needle needle = Prepare(query.text);
     const Needle filter = query.library.empty() ? Needle{} : Prepare(query.library);
     const int limit = std::clamp(query.limit, 1, 100);
-    const auto wanted = [&](std::string_view name) {
-        return filter.words.empty() || Contains(Squash(name), filter.joined);
-    };
+    const auto wanted = [&](std::string_view name) { return Wanted(filter, name); };
     std::string unused;
-    const bool with_modules = wanted(*Utf8ToGbk(kModule, unused));
 
     FromMain main = main_thread.Call([&] {
         FromMain result;
@@ -566,8 +813,8 @@ Result Search(MainThread& main_thread, const Query& query) {
             has_project = false;
         }
         Protect("查找命令", [&] {
-            if (has_project && with_modules) {
-                FindInModules(needle, limit, result);
+            if (has_project) {
+                FindInModules(needle, filter, limit, result);
             }
             PinLibraries(result.libraries);
         });
@@ -591,25 +838,21 @@ Result Search(MainThread& main_thread, const Query& query) {
     }
     result.total += static_cast<int>(hits.size());
 
-    const std::size_t kept = std::min(hits.size(), static_cast<std::size_t>(limit));
-    // 序号只在一个支持库内部有意义，跨库时靠先后稳定排序。
-    std::ranges::stable_sort(hits, [](const Hit& a, const Hit& b) {
-        return std::pair(std::get<0>(a.order), std::get<1>(a.order)) < std::pair(std::get<0>(b.order), std::get<1>(b.order));
-    });
     std::vector<std::pair<Order, Command>> all = std::move(main.modules);
-    for (std::size_t i = 0; i < kept; ++i) {
+    // 序号只在一个支持库内部有意义，跨库时靠先后决定。
+    for (const std::size_t at : Best(hits.size(), static_cast<std::size_t>(limit),
+                                     [&](std::size_t i) -> const Order& { return hits[i].order; })) {
+        const Hit& hit = hits[at];
         Command command;
-        if (guard::Run([&] { command = Describe(hits[i], core); }) == 0) {
-            all.emplace_back(hits[i].order, std::move(command));
-        } else if (!std::ranges::count(result.unreadable, hits[i].library->file)) {
-            result.unreadable.push_back(hits[i].library->file);
+        if (guard::Run([&] { command = Describe(hit, core); }) == 0) {
+            all.emplace_back(hit.order, std::move(command));
+        } else if (!std::ranges::count(result.unreadable, hit.library->file)) {
+            result.unreadable.push_back(hit.library->file);
         }
     }
-    std::ranges::stable_sort(all, [](const auto& a, const auto& b) {
-        return std::pair(std::get<0>(a.first), std::get<1>(a.first)) < std::pair(std::get<0>(b.first), std::get<1>(b.first));
-    });
-    for (std::size_t i = 0; i < std::min(all.size(), static_cast<std::size_t>(limit)); ++i) {
-        result.found.push_back(std::move(all[i].second));
+    for (const std::size_t at : Best(all.size(), static_cast<std::size_t>(limit),
+                                     [&](std::size_t i) -> const Order& { return all[i].first; })) {
+        result.found.push_back(std::move(all[at].second));
     }
     for (const Library& library : main.libraries) {
         if (library.module) {

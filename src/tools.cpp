@@ -1,3 +1,4 @@
+#include "arguments.h"
 #include "tools.h"
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include "code_tools.h"
 #include "command_tool.h"
 #include "compile_tool.h"
+#include "external_tool.h"
 #include "ide.h"
 #include "ide_info.h"
 #include "text.h"
@@ -29,21 +31,21 @@ json ProjectPathJson(const std::wstring& window_title) {
 
 json EideInfo(MainThread& main_thread, int port) {
     const std::wstring title = OnMainThread(main_thread, [] { return ide::WindowTitle(ide::MainWindow()); });
-    return {{"pid", GetCurrentProcessId()},
+    return JsonObject({{"pid", GetCurrentProcessId()},
             {"port", port},
             {"ide_path", ToUtf8(IdePath())},
             {"ide_sha256", IdeSha256()},
             {"ide_supported", IdeSupported()},
             {"plugin_version", kVersion},
             {"window_title", ToUtf8(title)},
-            {"project_path", ProjectPathJson(title)}};
+            {"project_path", ProjectPathJson(title)}});
 }
 
 json PageInfo(MainThread& main_thread) {
     const auto [title, page] = OnMainThread(
         main_thread, [] { return std::pair(ide::WindowTitle(ide::MainWindow()), ide::CurrentPage()); });
-    json info = {{"project_path", ProjectPathJson(title)}, {"open", page.has_value()}, {"type", nullptr},
-                 {"title", nullptr},                   {"caret_row", nullptr},     {"caret_col", nullptr}};
+    json info = JsonObject({{"project_path", ProjectPathJson(title)}, {"open", page.has_value()}, {"type", nullptr},
+                 {"title", nullptr},                   {"caret_row", nullptr},     {"caret_col", nullptr}});
     if (page) {
         info["type"] = PageTypeName(page->type);
         info["title"] = ToUtf8(page->title);
@@ -73,5 +75,6 @@ std::vector<Tool> MakeTools(MainThread& main_thread) {
     std::ranges::move(MakeCodeTools(main_thread), std::back_inserter(tools));
     tools.push_back(MakeCompileTool(main_thread));
     tools.push_back(MakeCommandTool(main_thread));
+    tools.push_back(MakeExternalTool(main_thread, main_thread.stop_event()));
     return tools;
 }

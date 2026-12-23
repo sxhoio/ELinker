@@ -39,6 +39,7 @@ constexpr std::uintptr_t kProjectType = 0x6757B8;  // 0 窗口程序，1 控制�
 constexpr std::uintptr_t kOutputName = 0x675AE4;   // CString：预设的输出文件名，非空时 IDE 不弹保存框
 constexpr std::uintptr_t kNoFileListDialog = 0x6756AC;  // 1 = 编译后不弹“写出支持库文件”对话框，只输出清单
 constexpr std::uintptr_t kStaticCompiling = 0x676190;
+constexpr std::uintptr_t kMuteOutput = 0x6760E4;    // 1 = 不往输出窗口写。IDE 统计要用的支持库时临时设上
 constexpr std::uintptr_t kMainFrame = 0x67602C;    // 主框架对象指针
 constexpr std::uintptr_t kEditors = 0x675B34;      // 已打开的编辑器：指针数组，后面是个数
 constexpr std::uintptr_t kEditorCount = 0x675B38;
@@ -158,6 +159,7 @@ private:
 
     const DWORD thread_ = GetCurrentThreadId();
     const ULONGLONG begin_ = GetTickCount64();
+    ULONGLONG dialog_since_ = 0;  // 从什么时候起，正在等的程序开着对话框；0 是没有
     const int project_type_ = At<int>(kProjectType);
     const int no_file_list_dialog_ = At<int>(kNoFileListDialog);
     CString output_name_{};
@@ -205,9 +207,10 @@ Takeover::~Takeover() {
     AssignString(&At<CString>(kOutputName), &output_name_);
     DestroyString(&output_name_);
     At<int>(kNoFileListDialog) = no_file_list_dialog_;
-    // IDE 编译完会自己恢复这两项，只有中途抛出异常时才需要我们来做。
+    // 编译成别的类型时，IDE 自己临时改工程类型。以下几项它编译完都会恢复，只有中途抛出异常时才需要我们来做。
     At<int>(kProjectType) = project_type_;
     At<int>(kStaticCompiling) = 0;
+    At<int>(kMuteOutput) = 0;
 
     UnhookWindowsHookEx(dialog_hook_);
     g_takeover = nullptr;
@@ -237,7 +240,13 @@ int __fastcall Takeover::OnGoTo(void* editor, void*, int sub, int row, int colum
 }
 
 int Takeover::Reply(const std::string& text, UINT type) {
-    const Answer answer = Decide(text, type, GetTickCount64() - begin_);
+    const ULONGLONG now = GetTickCount64();
+    if (!ChildShowsDialog()) {
+        dialog_since_ = 0;
+    } else if (dialog_since_ == 0) {
+        dialog_since_ = now;
+    }
+    const Answer answer = Decide(text, type, now - begin_, dialog_since_ ? now - dialog_since_ : 0);
     outcome.prompts.push_back({text, answer.label});
     outcome.uncertain |= !answer.certain;
     return answer.button;
@@ -318,7 +327,7 @@ IdeOutcome CompileInIde(const std::string& path, Target target, bool static_link
         *std::ranges::find_if(kTargets, [target](const TargetInfo& each) { return each.target == target; });
     const DWORD function = static_link ? info.static_function : info.function;
     if (function == 0) {
-        throw Error("易模块不能静态编译");
+        throw Error("易模块没有静态编译，请去掉 static 或者设为 false");
     }
     if (static_link && StartsTarget(LinkIni())) {
         throw Error("易语言目录的 tools\\link.ini 设了链接后动作，会启动编译出的程序。ELinker 只编译不运行，"

@@ -37,16 +37,40 @@ struct FormRecords {
     const std::uint32_t* ids;
 };
 
-// 组件类型的定义。type 的高 16 位是支持库在工程里的序号，低 16 位是类型的序号。支持库没有载入时返回空。
-inline const LIB_DATA_TYPE_INFO* FindComponentType(std::uint32_t type, const LIB_INFO** library = nullptr) {
-    constexpr std::size_t kProjectLibraries = 0xAC;  // 工程按自己的编号排的 LIB_INFO*
-    constexpr std::size_t kProjectLibraryCount = 0xB0;
-    const int library_index = HIWORD(type) - 1;
-    const int type_index = LOWORD(type) - 1;
-    if (library_index < 0 || library_index >= Field<int>(kProject, kProjectLibraryCount)) {
+// 按编号依次查子程序。同一个程序集的子程序在表里多半挨着，从上次找到的地方接着找，工程大时比每次从头找快得多。
+class SubFinder {
+public:
+    // 没有时返回空。
+    const void* operator()(std::uint32_t id) {
+        for (std::uint32_t left = table_.count; left; --left) {
+            if (table_.ids[at_] == id) {
+                return table_.object(at_);
+            }
+            at_ = at_ + 1 < table_.count ? at_ + 1 : 0;
+        }
         return nullptr;
     }
-    const LIB_INFO* const info = Field<const LIB_INFO* const*>(kProject, kProjectLibraries)[library_index];
+
+private:
+    const Table table_{Part(kSubs)};
+    std::uint32_t at_ = 0;
+};
+
+// 工程用的支持库，按工程自己的编号排。没有载入的是空指针。
+struct Libraries {
+    const LIB_INFO* const* list = Field<const LIB_INFO* const*>(kProject, 0xAC);
+    int count = Field<int>(kProject, 0xB0);
+};
+
+// 组件类型的定义。type 的高 16 位是支持库在工程里的序号，低 16 位是类型的序号。支持库没有载入时返回空。
+inline const LIB_DATA_TYPE_INFO* FindComponentType(std::uint32_t type, const LIB_INFO** library = nullptr) {
+    const Libraries libraries;
+    const int library_index = HIWORD(type) - 1;
+    const int type_index = LOWORD(type) - 1;
+    if (library_index < 0 || library_index >= libraries.count) {
+        return nullptr;
+    }
+    const LIB_INFO* const info = libraries.list[library_index];
     if (!info || !info->m_pDataType || type_index < 0 || type_index >= info->m_nDataTypeCount) {
         return nullptr;
     }

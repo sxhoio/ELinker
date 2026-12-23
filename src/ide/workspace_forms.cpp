@@ -42,20 +42,27 @@ std::uint64_t QuickHash(std::string_view bytes) {  // FNV-1a
     return hash;
 }
 
-forms::Version VersionOf(const FormData& data) {
-    const project::FormContent content = project::ContentOf(data);
+// digests 不为空时，得到每条记录里私有数据的 SHA-256。私有数据占了绝大部分，所以只算一遍，后面都用算出的结果代替它。
+forms::Version VersionOf(const FormData& data, std::vector<std::string>* digests = nullptr) {
     std::string all;
     Add(all, data.name);
-    Add(all, content.comment);
+    Add(all, data.comment);
     forms::Version version;
-    for (std::size_t i = 0; i < content.ids.size(); ++i) {
-        const std::string& record = content.records[i];
-        Add(all, {reinterpret_cast<const char*>(&content.ids[i]), sizeof(content.ids[i])});
-        Add(all, record);
+    for (std::size_t i = 0; i < data.ids.size(); ++i) {
         form_format::Item item;
-        form_format::Parse(record, item);
+        form_format::Parse(data.records[i], item);
+        const std::string digest = checks::Sha256(item.data);
+        const std::string head =
+            form_format::WithoutLive(std::string_view(data.records[i]).substr(0, data.records[i].size() - item.data.size()));
+        Add(all, {reinterpret_cast<const char*>(&data.ids[i]), sizeof(data.ids[i])});
+        Add(all, head);
+        Add(all, digest);
+        item.data = digest;
         item.children.clear();  // 别人往容器里加组件，不影响改这个容器自己
-        version.items[content.ids[i]] = QuickHash(form_format::Build(item, record));
+        version.items[data.ids[i]] = QuickHash(form_format::Build(item, head));
+        if (digests) {
+            digests->push_back(digest);
+        }
     }
     for (const project::FormBinding& binding : data.bindings) {
         Add(all, std::to_string(binding.component) + "," + std::to_string(binding.event));
@@ -222,7 +229,10 @@ project::FormServices Workspace::FormServicesOf() {
 forms::View Workspace::ReadForm(const std::string& form, const std::vector<std::string>& components) {
     const Target target = FindForm(form);
     forms::View view;
-    view.data = main_thread_.Call([&] { return project::ReadForm(target.id); });
+    std::vector<project::ComponentKind> kinds = main_thread_.Call([&] {
+        view.data = project::ReadForm(target.id);
+        return project::DescribeKinds(view.data);
+    });
     view.form = project::ParseForm(view.data);
     std::vector<std::uint32_t> wanted;
     const auto& all = view.form.components;
@@ -236,25 +246,17 @@ forms::View Workspace::ReadForm(const std::string& form, const std::vector<std::
             found = found->parent ? std::ranges::find(all, found->parent, &project::FormItem::id) : all.end();
         }
     }
-    // 组件多时分几次读，让 IDE 有机会处理别的消息。
-    while (components.empty() || !wanted.empty()) {
-        project::FormProperties part =
-            main_thread_.Call([&] { return project::ReadFormProperties(target.id, wanted, kReadBudget); });
-        for (project::ComponentKind& kind : part.kinds) {
-            if (std::ranges::find(view.properties.kinds, kind.type, &project::ComponentKind::type) == view.properties.kinds.end()) {
-                view.properties.kinds.push_back(std::move(kind));
-            }
-        }
-        std::ranges::move(part.components, std::back_inserter(view.properties.components));
-        std::ranges::move(part.unreadable, std::back_inserter(view.properties.unreadable));
-        if (part.remaining.empty()) {
-            break;
-        }
-        wanted = std::move(part.remaining);
-    }
-    forms::Version version = VersionOf(view.data);
+    std::vector<std::string> digests;
+    forms::Version version = VersionOf(view.data, &digests);
     view.hash = version.hash;
     Remember(std::move(version));
+    if (components.empty() || !wanted.empty()) {
+        project::PropertyReader reader(view.data, digests, std::move(kinds), wanted);
+        while (!reader.done()) {  // 组件多时分几次读，让 IDE 有机会处理别的消息
+            main_thread_.Call([&] { return reader.Read(kReadBudget), true; });
+        }
+        view.properties = reader.Take();
+    }
     return view;
 }
 
@@ -463,26 +465,16 @@ forms::Written Workspace::DeleteForm(const std::string& form, const std::string&
 }
 
 std::vector<forms::Event> Workspace::ListFormEvents(std::uint32_t type) {
-    const project::ComponentClasses classes = main_thread_.Call(project::ListComponentClasses);
-    const auto found = std::ranges::find(classes.classes, type, &project::ComponentClass::type);
     std::vector<forms::Event> events;
-    const auto add = [&](const std::vector<project::ComponentClass::Event>& all) {
-        for (const project::ComponentClass::Event& event : all) {
-            if (!event.hidden && !event.name.empty()) {
-                events.push_back({GbkToUtf8(event.name), GbkToUtf8(event.parameters), GbkToUtf8(event.result)});
-            }
-        }
-    };
-    if (found != classes.classes.end()) {
-        add(found->events);
-        if (!found->invisible && type != form_format::kMenuType) {
-            add(classes.common_events);
+    for (const project::ComponentClass::Event& event : main_thread_.Call([&] { return project::ListEvents(type); })) {
+        if (!event.hidden && !event.name.empty()) {
+            events.push_back({GbkToUtf8(event.name), GbkToUtf8(event.parameters), GbkToUtf8(event.result)});
         }
     }
     return events;
 }
 
 std::string Workspace::HotKeyText(std::uint32_t hot_key) {
-    const std::vector<std::string> keys = main_thread_.Call(project::ListComponentClasses).hot_keys;
+    const std::vector<std::string> keys = main_thread_.Call(project::ListHotKeys);
     return hot_key > 0 && hot_key < keys.size() ? GbkToUtf8(keys[hot_key]) : std::string();
 }
