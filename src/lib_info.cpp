@@ -75,7 +75,7 @@ LIB_INFO MakeLibInfo() {
 
     info.m_nMajorVersion = kVersionMajor;
     info.m_nMinorVersion = kVersionMinor;
-    info.m_nBuildNumber = 0;
+    info.m_nBuildNumber = 1;
 
     // 面向易语言 5.x；5.95 自带的核心支持库是 5.7。
     info.m_nRqSysMajorVer = 5;
