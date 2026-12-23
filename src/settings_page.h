@@ -10,13 +10,14 @@
 #include "app_data.h"
 #include "background.h"
 #include "mcp_service.h"
+#include "updater.h"
 
 // 设置页面：上面是菜单列表，下面显示选中那一项的内容。
 // 只在页面看得见时更新，全部由事件触发，没有定时器。
 // 所有函数都必须在 IDE 主线程调用。
 class SettingsPage {
 public:
-    SettingsPage(HWND parent, HWND ide_window, McpService& service, Background& background);
+    SettingsPage(HWND parent, HWND ide_window, McpService& service, Background& background, Updater& updater);
     ~SettingsPage();
     SettingsPage(const SettingsPage&) = delete;
     SettingsPage& operator=(const SettingsPage&) = delete;
@@ -38,6 +39,8 @@ private:
 
     HWND Add(Section section, const wchar_t* class_name, const wchar_t* text, DWORD style, DWORD ex_style = 0);
     HWND AddText(Section section, const wchar_t* text, DWORD style = 0);
+    HWND AddLink(Section section, const wchar_t* text);
+    bool IsLink(HWND control) const { return control == home_ || control == releases_; }
     void CreateStatus();
     void CreateAccess();
     void CreateAbout();
@@ -48,20 +51,26 @@ private:
     void LayoutAccess(int y);
     void LayoutAbout(int y);
     int PlaceText(HWND control, int x, int y, int width) const;
-    int PlaceRow(HWND label, HWND value, int y) const;
+    int PlaceRow(HWND label, HWND value, int y, int label_width) const;
+    int PlaceCheckBox(HWND control, int y) const;
     int TextWidth(const wchar_t* text) const;
     int Scale(int pixels) const;
 
     void Refresh();
     void RefreshStatus();
     void RefreshAccess();
+    void RefreshAbout();
+    void RefreshMenu() const;
     void RequestFacts();
     void SetText(HWND control, const std::wstring& text) const;
     void OnShow(bool shown);
     void OnToggleAllow();
+    void OnToggleAutoCheck();
+    void OnUpdateButton();
     void OnCopy();
-    void OnOpenLogs();
+    void OpenInShell(const wchar_t* url);
     void DrawMenuItem(const DRAWITEMSTRUCT& item) const;
+    void DrawLink(const DRAWITEMSTRUCT& item) const;
     LRESULT OnColor(HDC dc, HWND control) const;
     LRESULT OnMessage(UINT message, WPARAM wparam, LPARAM lparam);
 
@@ -72,13 +81,16 @@ private:
     const HWND ide_window_;
     McpService& service_;
     Background& background_;
+    Updater& updater_;
     const std::shared_ptr<Facts> facts_ = std::make_shared<Facts>();
-    Config config_;
+    const Config config_;  // 打开页面时的设置，只用来决定复选框一开始的样子
 
     HWND window_ = nullptr;
     HFONT font_ = nullptr;  // 旁边页签的字体，不归我们释放
+    HFONT link_font_ = nullptr;  // 同样的字体加下划线
     int line_height_ = 0;
     int width_ = 0;
+    int height_ = 0;
     int label_width_ = 0;
     bool stale_ = false;  // 看不见期间有变化，下次重画时要更新
     Section section_ = kStatus;
@@ -103,6 +115,12 @@ private:
     HWND copied_ = nullptr;
     // 关于
     HWND version_ = nullptr;
+    HWND home_label_ = nullptr, home_ = nullptr;
+    HWND update_label_ = nullptr, update_text_ = nullptr;
+    HWND releases_ = nullptr;  // 只在更新失败时显示
+    HWND update_ = nullptr;
+    bool update_had_focus_ = false;  // 禁用它时焦点在它上面，恢复时要还给它
+    HWND auto_check_ = nullptr;
     HWND components_label_ = nullptr;
     HWND components_ = nullptr;
     HWND open_logs_ = nullptr;

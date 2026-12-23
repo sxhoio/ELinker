@@ -96,7 +96,8 @@ add_library(core STATIC
     src/settings_tab.cpp
     src/text.cpp
     src/tool_support.cpp
-    src/tools.cpp)
+    src/tools.cpp
+    src/updater.cpp)
 target_include_directories(core PUBLIC src)
 # 要直接编进用到 core 的每个程序，原因见文件开头。
 target_sources(core INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src/old_windows.cpp")
@@ -153,8 +154,13 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
     add_test(NAME imports COMMAND imports_test "$<TARGET_FILE:ELinker>" "${CMAKE_SOURCE_DIR}/tests/allowed_imports.txt")
 endif()
 
+# 检查更新只用假的网络和本机的假服务器，不访问外网。
+add_executable(updater_test tests/updater_test.cpp)
+target_link_libraries(updater_test PRIVATE core)
+add_test(NAME updater COMMAND updater_test "$<TARGET_FILE:ELinker>")
+
 add_executable(plugin_test tests/plugin_test.cpp)
-target_link_libraries(plugin_test PRIVATE epl_sdk json civetweb comctl32)
+target_link_libraries(plugin_test PRIVATE epl_sdk json civetweb comctl32 detours shell32)
 add_test(NAME plugin COMMAND plugin_test "$<TARGET_FILE:ELinker>")
 
 # 几个测试都会占用 19300 起的端口，不能同时跑。

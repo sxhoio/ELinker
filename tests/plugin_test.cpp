@@ -4,14 +4,20 @@
 
 #include <epl_sdk.h>
 #include <commctrl.h>
+#include <detours.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
+#include <winhttp.h>
 
 #include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <fstream>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "check.h"
 
@@ -186,6 +192,33 @@ int FindPort() {
     return 0;
 }
 
+// 测试里不能真的联网，也不能打开用户的浏览器：拦住这两个系统函数，只记下来。
+std::atomic<int> g_web_requests = 0;
+std::mutex g_opened_mutex;
+std::vector<std::wstring> g_opened;
+
+BOOL WINAPI BlockedSendRequest(HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR) {
+    ++g_web_requests;
+    SetLastError(ERROR_WINHTTP_NAME_NOT_RESOLVED);
+    return FALSE;
+}
+
+HINSTANCE WINAPI RecordShellExecute(HWND, LPCWSTR, LPCWSTR target, LPCWSTR, LPCWSTR, INT) {
+    const std::lock_guard lock(g_opened_mutex);
+    g_opened.push_back(target);
+    return reinterpret_cast<HINSTANCE>(33);
+}
+
+void BlockOutside() {
+    static auto send = reinterpret_cast<decltype(&WinHttpSendRequest)>(
+        reinterpret_cast<void*>(GetProcAddress(LoadLibraryW(L"winhttp.dll"), "WinHttpSendRequest")));
+    static auto execute = &ShellExecuteW;
+    DetourTransactionBegin();
+    DetourAttach(&send, BlockedSendRequest);
+    DetourAttach(&execute, RecordShellExecute);
+    CHECK(DetourTransactionCommit() == NO_ERROR);
+}
+
 struct Library {
     HMODULE module;
     PFN_NOTIFY_LIB notify;
@@ -206,10 +239,11 @@ void TestLifecycle(const wchar_t* path, const std::string& project) {
     // IDE 会重复通知就绪，不能再开一个服务。常驻线程不超过 3 个。
     CHECK(library.notify(NL_IDE_READY, 0, 0) == NR_OK);
     CHECK(FindPort() == port && PluginThreadsAtMost(3));
+    CHECK(g_web_requests == 1);  // 第一次启动时自动检查一次更新，连不上也不再试
     CHECK(library.notify(NL_ADD_NEW_ELEMENT, NAN_NEW_SUB, 0) == 0);
 
     const auto info = CallWhile(port, "get_current_eide_info", true).Json()["result"]["structuredContent"];
-    CHECK(info["port"] == port && info["project_path"] == project && info["plugin_version"] == "1.5.1");
+    CHECK(info["port"] == port && info["project_path"] == project && info["plugin_version"] == "1.5.2");
     CHECK(info["ide_supported"] == false && info["ide_sha256"].get<std::string>().size() == 64);
     CHECK(info["window_title"].get<std::string>().starts_with("易语言 - "));
 
@@ -397,10 +431,11 @@ void TestDialogManager(const wchar_t* path) {
             }
             wchar_t class_name[16];
             GetClassNameW(from, class_name, 16);
-            const bool is_push_button = std::wstring_view(class_name) == L"Button" &&
-                                        (GetWindowLongW(from, GWL_STYLE) & BS_TYPEMASK) == BS_PUSHBUTTON;
+            const LONG type = std::wstring_view(class_name) == L"Button" ? GetWindowLongW(from, GWL_STYLE) & BS_TYPEMASK : -1;
+            const bool is_push_button = type == BS_PUSHBUTTON;
+            const bool is_link = type == BS_OWNERDRAW;
             for (const WPARAM key : {VK_TAB, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_HOME, VK_RETURN, VK_SPACE}) {
-                if (is_push_button && (key == VK_RETURN || key == VK_SPACE)) continue;  // 同上
+                if ((is_push_button || is_link) && (key == VK_RETURN || key == VK_SPACE)) continue;  // 同上
                 prepare(section, from);
                 dispatch(from, WM_KEYDOWN, key, 1);
                 dispatch(from, WM_KEYUP, key, 0xC0000001);
@@ -418,11 +453,96 @@ void TestDialogManager(const wchar_t* path) {
     }
     done = true;
     watchdog.join();
-    CHECK(buttons == 2 && IsWindow(page));
+    CHECK(buttons == 3 && IsWindow(page));
 
     library.notify(NL_UNLOAD_FROM_IDE, 0, 0);
     DestroyWindow(bar);
     FreeLibrary(library.module);
+}
+
+std::wstring TextOf(HWND window) {
+    wchar_t text[256];
+    GetWindowTextW(window, text, 256);
+    return text;
+}
+
+// “关于”里的链接和检查更新。
+void TestAbout(const wchar_t* path, const fs::path& data) {
+    std::ofstream(data / "config.json") << R"({"check_updates": false, "latest_version": "9.9"})";
+    // 页面看不见时不更新，所以要真的显示出来，放在屏幕外面，不进任务栏。
+    SetWindowLongW(g_frame, GWL_EXSTYLE, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+    SetWindowPos(g_frame, nullptr, -9000, -9000, 300, 500, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+    const HWND bar = CreateWorkBar();
+    const HWND tab = GetDlgItem(bar, 1000);
+    Library library(path);
+    g_web_requests = 0;
+    library.notify(NL_IDE_READY, 0, 0);
+    SelectTab(tab, 3);
+    const HWND page = FindWindowExW(tab, nullptr, L"ELinkerSettingsPage", nullptr);
+    const HWND menu = GetWindow(page, GW_CHILD);
+    PumpFor(300ms);
+    wchar_t item[64];
+    SendMessageW(menu, LB_GETTEXT, 2, reinterpret_cast<LPARAM>(item));
+    CHECK(std::wstring_view(item) == L"关于（有新版本）" && SendMessageW(menu, LB_GETCURSEL, 0, 0) == 0);
+    SendMessageW(menu, LB_SETCURSEL, 2, 0);
+    SendMessageW(page, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(menu), LBN_SELCHANGE), reinterpret_cast<LPARAM>(menu));
+
+    const auto find = [&](const wchar_t* text) -> HWND {
+        for (HWND control = menu; control; control = GetWindow(control, GW_HWNDNEXT)) {
+            if (TextOf(control) == text && (GetWindowLongW(control, GWL_STYLE) & WS_VISIBLE)) return control;
+        }
+        return nullptr;
+    };
+    const auto click = [&](HWND control) {
+        for (const UINT message : {WM_LBUTTONDOWN, WM_LBUTTONUP}) {
+            MSG msg{control, message, message == WM_LBUTTONDOWN ? MK_LBUTTON : 0u, MAKELPARAM(3, 3), 0, {}};
+            IsDialogMessageW(bar, &msg);
+        }
+        PumpFor(300ms);
+    };
+    const auto opened = [&] {
+        const std::lock_guard lock(g_opened_mutex);
+        return std::exchange(g_opened, {});
+    };
+    using Targets = std::vector<std::wstring>;
+    const HWND home = find(L"github.com/sxhoio/ELinker");
+    CHECK(home && opened().empty());
+    click(home);
+    CHECK(opened() == Targets{L"https://github.com/sxhoio/ELinker"});
+    for (const WPARAM key : {VK_RETURN, VK_SPACE}) {
+        SetFocus(home);
+        MSG down{home, WM_KEYDOWN, key, 1, 0, {}};
+        MSG up{home, WM_KEYUP, key, static_cast<LPARAM>(0xC0000001), 0, {}};
+        IsDialogMessageW(bar, &down);
+        IsDialogMessageW(bar, &up);
+        PumpFor(300ms);
+        CHECK(opened() == Targets{L"https://github.com/sxhoio/ELinker"});
+    }
+    CHECK(SendMessageW(page, WM_SETCURSOR, reinterpret_cast<WPARAM>(home), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE)) == TRUE);
+
+    // 关掉了自动检查，但上次查到的新版本还显示着。点了才联网，失败后可以打开发布页，也可以再试。
+    CHECK(g_web_requests == 0 && !find(L"打开发布页"));
+    const HWND update = find(L"更新到 9.9");
+    CHECK(update != nullptr);
+    click(update);
+    CHECK(g_web_requests == 1 && find(L"更新到 9.9") == update && IsWindowEnabled(update) && GetFocus() == update);
+    CHECK(find(L"找不到 GitHub 的地址，请检查网络"));
+    click(find(L"打开发布页"));
+    CHECK(opened() == Targets{L"https://github.com/sxhoio/ELinker/releases/latest"});
+
+    // 复选框只改自己那一项。
+    const HWND box = find(L"每天自动检查更新");
+    CHECK(box && SendMessageW(box, BM_GETCHECK, 0, 0) == BST_UNCHECKED);
+    click(box);
+    std::string config;
+    std::getline(std::ifstream(data / "config.json"), config);
+    CHECK(config.find(R"("check_updates":true)") != std::string::npos && config.find("9.9") != std::string::npos);
+
+    library.notify(NL_UNLOAD_FROM_IDE, 0, 0);
+    CHECK(PluginThreadsAtMost(0));
+    DestroyWindow(bar);
+    ShowWindow(g_frame, SW_HIDE);
+    CHECK(FreeLibrary(library.module) && GetModuleHandleW(L"ELinker.fne") == nullptr);
 }
 
 void TestConfig(const wchar_t* path, const fs::path& data) {
@@ -457,6 +577,7 @@ int wmain(int argc, wchar_t** argv) {
     const fs::path project = data.path / L"测试 - [1].e";
     std::ofstream(project) << "x";
 
+    BlockOutside();
     CreateIdeWindows(L"易语言 - " + project.wstring() + L" [无编译条件] - Windows窗口程序 - [程序集: 测试]");
     const std::u8string utf8 = project.u8string();
     TestLifecycle(argv[1], std::string(utf8.begin(), utf8.end()));
@@ -464,6 +585,7 @@ int wmain(int argc, wchar_t** argv) {
     TestQuietTrees(argv[1]);
     TestNeighborTab(argv[1]);
     TestDialogManager(argv[1]);
+    TestAbout(argv[1], data.path / "ELinker");
     TestConfig(argv[1], data.path / "ELinker");
     return Failures();
 }

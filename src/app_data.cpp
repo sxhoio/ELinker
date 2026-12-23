@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
@@ -85,24 +86,56 @@ bool WriteFileBytes(const std::wstring& path, std::string_view data, bool append
 
 Config LoadConfig() {
     Config config;
-    // 设置只有几十个字节。
+    // 设置只有几百个字节。
     const auto json = ParseJson(ReadFileBytes(ConfigPath(), 4096));
-    const auto allow = json.is_object() ? json.find("allow_connections") : json.end();
-    if (allow != json.end() && allow->is_boolean()) {
-        config.allow_connections = allow->get<bool>();
+    if (!json.is_object()) {
+        return config;
+    }
+    const auto read_flag = [&](const char* name, bool& value) {
+        if (const auto found = json.find(name); found != json.end() && found->is_boolean()) {
+            value = found->get<bool>();
+        }
+    };
+    read_flag("allow_connections", config.allow_connections);
+    read_flag("check_updates", config.check_updates);
+    if (const auto found = json.find("last_update_check"); found != json.end() && found->is_number_integer()) {
+        config.last_update_check = found->get<long long>();
+    }
+    if (const auto found = json.find("latest_version"); found != json.end() && found->is_string()) {
+        config.latest_version = found->get<std::string>();
     }
     return config;
 }
 
 void SaveConfig(const Config& config) {
-    const nlohmann::json json = JsonObject({{"allow_connections", config.allow_connections}});
-    if (!WriteFileBytes(ConfigPath(), json.dump())) {
+    const nlohmann::json json = JsonObject({{"allow_connections", config.allow_connections},
+                                            {"check_updates", config.check_updates},
+                                            {"last_update_check", config.last_update_check},
+                                            {"latest_version", config.latest_version}});
+    // 写好再换上去，别的 IDE 不会读到写了一半的内容。
+    const std::wstring path = ConfigPath();
+    const std::wstring temporary = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    if (!WriteFileBytes(temporary, json.dump()) ||
+        !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(temporary.c_str());
         Log(L"保存设置失败");
     }
 }
 
+void EditConfig(FunctionRef<void(Config&)> edit) {
+    static std::mutex mutex;
+    const std::lock_guard lock(mutex);
+    Config config = LoadConfig();
+    edit(config);
+    SaveConfig(config);
+}
+
 std::wstring BackupFolder() {
     return DataFolder() + L"\\backup";
+}
+
+std::wstring InstallBackupFolder() {
+    return DataFolder() + L"\\install-backup";
 }
 
 std::wstring LogFolder() {

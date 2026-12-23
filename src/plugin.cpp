@@ -6,17 +6,19 @@
 #include "mcp_service.h"
 #include "settings_tab.h"
 #include "tools.h"
+#include "updater.h"
 
 namespace {
 
-// 按声明的相反顺序销毁：先移除界面，再停服务，最后等后台工作做完。
+// 按声明的相反顺序销毁：先移除界面，再停服务，取消联网，最后等后台工作做完。
 struct Plugin {
     explicit Plugin(HWND ide_window) : Plugin(ide_window, ide::FindWorkBar()) {}
     Plugin(HWND ide_window, HWND work_bar)
         : service(ide_window, background, MakeTools),
-          tab(ide_window, work_bar, service, background) {}
+          tab(ide_window, work_bar, service, background, updater) {}
 
     Background background;
+    Updater updater;
     McpService service;
     SettingsTab tab;
 };
@@ -33,9 +35,12 @@ void plugin::Start() {
         return;
     }
     g_plugin = new Plugin(window);
-    if (LoadConfig().allow_connections) {
+    const Config config = LoadConfig();
+    if (config.allow_connections) {
         g_plugin->service.Start();
     }
+    g_plugin->updater.Start(config);
+    g_plugin->background.Post([] { DeleteReplacedPlugins(PluginPath()); });
 }
 
 void plugin::Stop() {

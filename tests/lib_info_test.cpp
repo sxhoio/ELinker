@@ -49,7 +49,7 @@ void CheckLibInfo(const LIB_INFO& info) {
     ExpectText("m_szGuid", info.m_szGuid, "01A29CB16094762F9E0A5F794AF1C2CF");
     ExpectInt("m_nMajorVersion", info.m_nMajorVersion, 1);
     ExpectInt("m_nMinorVersion", info.m_nMinorVersion, 5);
-    ExpectInt("m_nBuildNumber", info.m_nBuildNumber, 1);
+    ExpectInt("m_nBuildNumber", info.m_nBuildNumber, 2);
     ExpectInt("m_nRqSysMajorVer", info.m_nRqSysMajorVer, 5);
     ExpectInt("m_nRqSysMinorVer", info.m_nRqSysMinorVer, 0);
     ExpectInt("m_nRqSysKrnlLibMajorVer", info.m_nRqSysKrnlLibMajorVer, 5);

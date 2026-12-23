@@ -51,8 +51,8 @@ int AddIcon(HIMAGELIST images) {
 
 }  // namespace
 
-SettingsTab::SettingsTab(HWND ide_window, HWND work_bar, McpService& service, Background& background)
-    : ide_window_(ide_window), service_(service), background_(background), work_bar_(work_bar) {
+SettingsTab::SettingsTab(HWND ide_window, HWND work_bar, McpService& service, Background& background, Updater& updater)
+    : ide_window_(ide_window), service_(service), background_(background), updater_(updater), work_bar_(work_bar) {
     if (!work_bar_) {
         return;
     }
@@ -170,7 +170,7 @@ void SettingsTab::Update(HWND tab) {
 
 void SettingsTab::ShowPage(HWND tab) {
     if (!page_) {
-        page_ = std::make_unique<SettingsPage>(tab, ide_window_, service_, background_);
+        page_ = std::make_unique<SettingsPage>(tab, ide_window_, service_, background_, updater_);
     }
     // IDE 的控件也是页签控件的子窗口。切回去时由 IDE 自己决定显示哪些。
     for (HWND child = GetWindow(tab, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {

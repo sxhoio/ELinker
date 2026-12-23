@@ -9,6 +9,13 @@
 - **版本核对**：已测易语言主程序 SHA-256 以 `368cbbd3` 开头；其他版本未核对，设置页会显示“未核对过的版本”。
 - **端口与设置页**：端口从 `19300` 依次尝试至 `19319`；每个工具结果均携带工程路径用于核对实例。左侧“ELinker”页签可查看状态、复制接入命令并开关 AI 连接。
 
+## 升级
+
+- 在“ELinker”页签的“关于”里点“检查更新”；有新版本时按钮变成“更新到 x.y”，点了才会下载和替换，重启易语言生效。
+- 下载来源固定为本项目的 [GitHub Releases](https://github.com/sxhoio/ELinker/releases)，替换前核对 SHA-256，并把旧版本备份到 `%LOCALAPPDATA%\ELinker\install-backup\`。
+- 默认每天自动检查一次，发现新版本只在“关于”上提示，不弹窗、不自动更新；去掉“每天自动检查更新”的勾选即不再自动联网。
+- 联网跟随系统代理。连不上 GitHub 或没有权限写 `lib` 文件夹时，按提示打开发布页下载，再用安装命令升级。
+
 ## 查看外部代码（可选）
 
 使用 `open_external_code` 读取其他 `.e` / `.ec` 文件需要独立工具 [e-packager v1.2.32](https://github.com/aiqinxuancai/e-packager/releases/tag/v1.2.32)：

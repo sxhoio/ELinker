@@ -62,10 +62,10 @@ void TestAppData(const std::filesystem::path& root) {
 
     CHECK(LoadConfig().allow_connections);  // 没有文件时用默认值
     SaveConfig({false});
-    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":false})");
+    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":false,"check_updates":true,"last_update_check":0,"latest_version":""})");
     CHECK(!LoadConfig().allow_connections);
     SaveConfig({true});  // 覆盖，不留下旧内容
-    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":true})");
+    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":true,"check_updates":true,"last_update_check":0,"latest_version":""})");
     for (const char* bad : {"", "{", "[false]", R"({"allow_connections":"false"})", R"({"allow_connections":0})"}) {
         CHECK(WriteFileBytes(config, bad) && LoadConfig().allow_connections);
     }

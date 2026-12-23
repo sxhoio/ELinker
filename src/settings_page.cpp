@@ -16,7 +16,15 @@ namespace {
 
 constexpr wchar_t kWindowClass[] = L"ELinkerSettingsPage";
 constexpr const wchar_t* kMenu[] = {L"状态", L"接入", L"关于"};
+constexpr wchar_t kAboutNewVersion[] = L"关于（有新版本）";
+constexpr wchar_t kHomeText[] = L"github.com/sxhoio/ELinker";
+constexpr wchar_t kHomeUrl[] = L"https://github.com/sxhoio/ELinker";
+constexpr wchar_t kReleasesUrl[] = L"https://github.com/sxhoio/ELinker/releases/latest";
 constexpr UINT_PTR kSubclassId = 1;
+constexpr DWORD_PTR kLinkControl = 1;  // ControlProc 的附加参数：这个控件是链接
+
+// PlaceText 按这个样式判断要不要换行，链接是按钮，也用同一个判断。
+static_assert(BS_MULTILINE == SS_EDITCONTROL);
 
 enum Message : UINT {
     kRefresh = WM_APP,  // 服务状态变了，或者后台取到了工程路径和版本
@@ -41,8 +49,8 @@ HMENU ControlId(int id) {
 
 }  // namespace
 
-SettingsPage::SettingsPage(HWND parent, HWND ide_window, McpService& service, Background& background)
-    : ide_window_(ide_window), service_(service), background_(background), config_(LoadConfig()) {
+SettingsPage::SettingsPage(HWND parent, HWND ide_window, McpService& service, Background& background, Updater& updater)
+    : ide_window_(ide_window), service_(service), background_(background), updater_(updater), config_(LoadConfig()) {
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES};
     InitCommonControlsEx(&controls);
 
@@ -65,6 +73,10 @@ SettingsPage::SettingsPage(HWND parent, HWND ide_window, McpService& service, Ba
     SelectObject(dc, old);
     ReleaseDC(window_, dc);
     line_height_ = metrics.tmHeight;
+    LOGFONTW link_font{};
+    GetObjectW(font_, sizeof(link_font), &link_font);
+    link_font.lfUnderline = TRUE;
+    link_font_ = CreateFontIndirectW(&link_font);
     label_width_ = TextWidth(L"当前工程") + Scale(8);
 
     menu_ = Add(kSectionCount, WC_LISTBOXW, nullptr,
@@ -80,15 +92,18 @@ SettingsPage::SettingsPage(HWND parent, HWND ide_window, McpService& service, Ba
     Select(kStatus);
 
     service_.Observe(window_, kRefresh);
+    updater_.Observe(window_, kRefresh);
 }
 
 SettingsPage::~SettingsPage() {
     service_.Observe(nullptr, 0);
+    updater_.Observe(nullptr, 0);
     background_.Wait();  // 后台工作可能还要向窗口投递消息
     if (window_) {
         DestroyWindow(window_);
     }
     UnregisterClassW(kWindowClass, ThisModule());
+    DeleteObject(link_font_);
 }
 
 void SettingsPage::Open() {
@@ -115,6 +130,13 @@ HWND SettingsPage::Add(Section section, const wchar_t* class_name, const wchar_t
 // SS_EDITCONTROL 让长的地址、文件名在任意位置换行，窄的时候不会被截掉。
 HWND SettingsPage::AddText(Section section, const wchar_t* text, DWORD style) {
     return Add(section, WC_STATICW, text, SS_NOPREFIX | (style ? style : SS_LEFT | SS_EDITCONTROL));
+}
+
+// 自绘按钮，外观是链接。点击、焦点和空格键由按钮自己处理。
+HWND SettingsPage::AddLink(Section section, const wchar_t* text) {
+    const HWND link = Add(section, WC_BUTTONW, text, WS_TABSTOP | BS_OWNERDRAW | BS_MULTILINE);
+    SetWindowSubclass(link, ControlProc, kSubclassId, kLinkControl);
+    return link;
 }
 
 void SettingsPage::CreateStatus() {
@@ -158,6 +180,14 @@ void SettingsPage::CreateAccess() {
 
 void SettingsPage::CreateAbout() {
     version_ = AddText(kAbout, (L"ELinker " + FromUtf8(kVersion)).c_str());
+    home_label_ = AddText(kAbout, L"主页");
+    home_ = AddLink(kAbout, kHomeText);
+    update_label_ = AddText(kAbout, L"更新");
+    update_text_ = AddText(kAbout, L"");
+    releases_ = AddLink(kAbout, L"打开发布页");
+    update_ = Add(kAbout, WC_BUTTONW, L"检查更新", WS_TABSTOP | BS_PUSHBUTTON);
+    auto_check_ = Add(kAbout, WC_BUTTONW, L"每天自动检查更新", WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE | BS_TOP);
+    SendMessageW(auto_check_, BM_SETCHECK, config_.check_updates ? BST_CHECKED : BST_UNCHECKED, 0);
     components_label_ = AddText(kAbout, L"使用的开源组件：");
     components_ = Add(kAbout, WC_LISTVIEWW, nullptr,
                       WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER, WS_EX_CLIENTEDGE);
@@ -211,6 +241,9 @@ int SettingsPage::PlaceText(HWND control, int x, int y, int width) const {
         DrawTextW(dc, text.c_str(), -1, &rect, DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL);
         SelectObject(dc, old);
         ReleaseDC(control, dc);
+        if (IsLink(control)) {
+            width = rect.right;  // 只有文字上才能点
+        }
     }
     const int height = std::max<int>(rect.bottom, line_height_);
     MoveWindow(control, x, y, width, height, TRUE);
@@ -218,19 +251,31 @@ int SettingsPage::PlaceText(HWND control, int x, int y, int width) const {
 }
 
 // 放一行“名称 + 内容”，返回下一行的位置。
-int SettingsPage::PlaceRow(HWND label, HWND value, int y) const {
+int SettingsPage::PlaceRow(HWND label, HWND value, int y, int label_width) const {
     const int padding = Scale(kRowHeight) - line_height_;
     if (label) {
-        PlaceText(label, Scale(kMargin), y + padding / 2, label_width_);
+        PlaceText(label, Scale(kMargin), y + padding / 2, label_width);
     }
-    const int x = Scale(kMargin) + label_width_;
+    const int x = Scale(kMargin) + label_width;
     return y + PlaceText(value, x, y + padding / 2, width_ - x - Scale(kMargin)) + padding;
+}
+
+// 放一个复选框，返回下一行的位置。
+int SettingsPage::PlaceCheckBox(HWND control, int y) const {
+    const int margin = Scale(kMargin);
+    // 方框占去一截宽度，放不下时文字换成两行。
+    const int text_width = width_ - 2 * margin - GetSystemMetrics(SM_CXMENUCHECK) - Scale(2);
+    const int lines = TextWidth(ide::WindowTitle(control).c_str()) > text_width ? 2 : 1;
+    const int height = lines * line_height_ + Scale(kRowHeight) - line_height_;
+    MoveWindow(control, margin, y, width_ - 2 * margin, height, TRUE);
+    return y + height;
 }
 
 void SettingsPage::Layout() {
     RECT rect;
     GetClientRect(window_, &rect);
     width_ = std::max<int>(rect.right, label_width_ * 2);
+    height_ = rect.bottom;
     const int margin = Scale(kMargin);
     const int menu_height = Scale(kRowHeight) * kSectionCount + 2 * GetSystemMetrics(SM_CYEDGE);
     MoveWindow(menu_, margin, margin, width_ - 2 * margin, menu_height, TRUE);
@@ -244,24 +289,19 @@ void SettingsPage::Layout() {
 }
 
 void SettingsPage::LayoutStatus(int y) {
-    y = PlaceRow(service_label_, service_text_, y);
-    y = PlaceRow(address_label_, address_text_, y);
+    y = PlaceRow(service_label_, service_text_, y, label_width_);
+    y = PlaceRow(address_label_, address_text_, y, label_width_);
     if (GetWindowTextLengthW(port_note_) > 0) {
-        y = PlaceRow(nullptr, port_note_, y);
+        y = PlaceRow(nullptr, port_note_, y, label_width_);
     }
-    y = PlaceRow(version_label_, version_text_, y);
-    y = PlaceRow(project_label_, project_text_, y);
-    y = PlaceRow(client_label_, client_text_, y);
+    y = PlaceRow(version_label_, version_text_, y, label_width_);
+    y = PlaceRow(project_label_, project_text_, y, label_width_);
+    y = PlaceRow(client_label_, client_text_, y, label_width_);
 
     const int margin = Scale(kMargin);
     y += margin;
     MoveWindow(line_, margin, y, width_ - 2 * margin, 2, TRUE);
-    y += 2 + margin;
-    // 复选框的方框占去一截宽度，放不下时文字换成两行。
-    const int text_width = width_ - 2 * margin - GetSystemMetrics(SM_CXMENUCHECK) - Scale(5);
-    const int lines = TextWidth(L"允许 AI 工具连接") > text_width ? 2 : 1;
-    const int height = lines * line_height_ + Scale(kRowHeight) - line_height_;
-    MoveWindow(allow_, margin, y, width_ - 2 * margin, height, TRUE);
+    PlaceCheckBox(allow_, y + 2 + margin);
 }
 
 void SettingsPage::LayoutAccess(int y) {
@@ -287,24 +327,41 @@ void SettingsPage::LayoutAccess(int y) {
 void SettingsPage::LayoutAbout(int y) {
     const int margin = Scale(kMargin);
     const int full_width = width_ - 2 * margin;
-    y += Scale(3);
-    y += PlaceText(version_, margin, y, full_width) + Scale(16);
+    const int button_height = Scale(kButtonHeight);
+    const int label_width = TextWidth(L"主页") + Scale(12);
+    const auto place_button = [&](HWND button) {
+        const int text_width = TextWidth(ide::WindowTitle(button).c_str());
+        MoveWindow(button, margin, y, std::min(std::max(Scale(75), text_width + Scale(24)), full_width), button_height,
+                   TRUE);
+        y += button_height;
+    };
+    y = PlaceRow(nullptr, version_, y, 0);
+    y = PlaceRow(home_label_, home_, y, label_width);
+    y = PlaceRow(update_label_, update_text_, y, label_width);
+    if (GetWindowLongW(releases_, GWL_STYLE) & WS_VISIBLE) {
+        y = PlaceRow(nullptr, releases_, y, label_width);
+    }
+    y += Scale(4);
+    place_button(update_);
+    y = PlaceCheckBox(auto_check_, y + Scale(6)) + Scale(13);
     y += PlaceText(components_label_, margin, y, full_width) + Scale(3);
-    MoveWindow(components_, margin, y, full_width, Scale(88), TRUE);
+    // 工作夹很矮时缩短列表，让下面的按钮露出来。列表自己会出滚动条。
+    const int list_height = std::clamp(height_ - y - button_height - 2 * margin, Scale(40), Scale(88));
+    MoveWindow(components_, margin, y, full_width, list_height, TRUE);
     RECT list;
     GetClientRect(components_, &list);
     const int license_width = Scale(62);
     ListView_SetColumnWidth(components_, 0, list.right - license_width);
     ListView_SetColumnWidth(components_, 1, license_width);
-    y += Scale(88) + margin;
-    const int button_width = std::min(TextWidth(L"打开日志文件夹") + Scale(24), full_width);
-    MoveWindow(open_logs_, margin, y, button_width, Scale(kButtonHeight), TRUE);
+    y += list_height + margin;
+    place_button(open_logs_);
 }
 
 // ---------------------------------------------------------------- 内容
 
 void SettingsPage::Select(Section section) {
     section_ = section;
+    update_had_focus_ = false;
     SendMessageW(menu_, LB_SETCURSEL, section, 0);
     for (int i = 0; i < kSectionCount; ++i) {
         for (const HWND control : controls_[i]) {
@@ -325,7 +382,10 @@ void SettingsPage::Refresh() {
         RefreshStatus();
     } else if (section_ == kAccess) {
         RefreshAccess();
+    } else if (section_ == kAbout) {
+        RefreshAbout();
     }
+    RefreshMenu();
     Layout();
 }
 
@@ -390,6 +450,48 @@ void SettingsPage::RefreshAccess() {
     }
 }
 
+void SettingsPage::RefreshAbout() {
+    using State = UpdateStatus::State;
+    const UpdateStatus status = updater_.Status();
+    const std::wstring version = FromUtf8(status.version);
+    std::wstring text;
+    switch (status.state) {
+        case State::kUnknown: text = L"还没有检查"; break;
+        case State::kChecking: text = L"正在检查"; break;
+        case State::kUpToDate: text = L"已是最新版"; break;
+        case State::kAvailable: text = L"有新版本 " + version; break;
+        case State::kDownloading: text = L"正在下载 " + std::to_wstring(status.percent) + L"%"; break;
+        case State::kInstalled: text = version + L" 已装好，重启易语言生效"; break;
+        case State::kFailed: text = status.error; break;
+    }
+    SetText(update_text_, text);
+    ShowWindow(releases_, status.state == State::kFailed ? SW_SHOWNA : SW_HIDE);
+
+    const bool installed = status.state == State::kInstalled;
+    SetText(update_, version.empty() || installed ? L"检查更新" : L"更新到 " + version);
+    const bool enabled = !status.busy() && !installed;
+    if (!enabled && GetFocus() == update_) {
+        update_had_focus_ = true;
+        SetFocus(menu_);  // 停在禁用的控件上，键盘就没有反应了
+    }
+    EnableWindow(update_, enabled);
+    if (enabled && std::exchange(update_had_focus_, false) && GetFocus() == menu_) {
+        SetFocus(update_);
+    }
+}
+
+// 有新版本时，菜单里的“关于”跟着变。
+void SettingsPage::RefreshMenu() const {
+    const UpdateStatus status = updater_.Status();
+    const bool available = !status.version.empty() && status.state != UpdateStatus::State::kInstalled;
+    const wchar_t* const text = available ? kAboutNewVersion : kMenu[kAbout];
+    if (SendMessageW(menu_, LB_GETTEXTLEN, kAbout, 0) != lstrlenW(text)) {
+        SendMessageW(menu_, LB_DELETESTRING, kAbout, 0);
+        SendMessageW(menu_, LB_INSERTSTRING, kAbout, reinterpret_cast<LPARAM>(text));
+        SendMessageW(menu_, LB_SETCURSEL, section_, 0);
+    }
+}
+
 // 工程路径和版本要读磁盘，放到后台取，取到后再更新一次。
 void SettingsPage::RequestFacts() {
     background_.Post([facts = facts_, window = window_, title = ide::WindowTitle(ide_window_)] {
@@ -411,6 +513,7 @@ void SettingsPage::OnShow(bool shown) {
         // 标题变化说明打开、关闭或另存了工程。只在页面打开期间关心。
         SetWindowSubclass(ide_window_, IdeWindowProc, kSubclassId, reinterpret_cast<DWORD_PTR>(window_));
         RequestFacts();
+        updater_.CheckDaily();
         PostMessageW(window_, kRefresh, 0, 0);  // 这时窗口还没有真正显示
     } else {
         RemoveWindowSubclass(ide_window_, IdeWindowProc, kSubclassId);
@@ -418,13 +521,27 @@ void SettingsPage::OnShow(bool shown) {
 }
 
 void SettingsPage::OnToggleAllow() {
-    config_.allow_connections = SendMessageW(allow_, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    if (config_.allow_connections) {
+    const bool allow = SendMessageW(allow_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    if (allow) {
         service_.Start();
     } else {
         service_.Stop();
     }
-    background_.Post([config = config_] { SaveConfig(config); });
+    background_.Post([allow] { EditConfig([&](Config& config) { config.allow_connections = allow; }); });
+}
+
+void SettingsPage::OnToggleAutoCheck() {
+    const bool enabled = SendMessageW(auto_check_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    updater_.SetAutoCheck(enabled);
+    background_.Post([enabled] { EditConfig([&](Config& config) { config.check_updates = enabled; }); });
+}
+
+void SettingsPage::OnUpdateButton() {
+    if (updater_.Status().version.empty()) {
+        updater_.Check();
+    } else {
+        updater_.Install();
+    }
 }
 
 void SettingsPage::OnCopy() {
@@ -447,10 +564,12 @@ void SettingsPage::OnCopy() {
     CloseClipboard();
 }
 
-void SettingsPage::OnOpenLogs() {
-    background_.Post([] {
+// 用默认浏览器打开网址，url 为空时打开日志文件夹。
+void SettingsPage::OpenInShell(const wchar_t* url) {
+    background_.Post([url] {
+        const std::wstring target = url ? url : LogFolder();
         const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        ShellExecuteW(nullptr, L"open", LogFolder().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         if (SUCCEEDED(com)) {
             CoUninitialize();
         }
@@ -465,8 +584,26 @@ void SettingsPage::DrawMenuItem(const DRAWITEMSTRUCT& item) const {
         SetBkMode(item.hDC, TRANSPARENT);
         SetTextColor(item.hDC, GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
         rect.left += Scale(5);
-        DrawTextW(item.hDC, kMenu[item.itemID], -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        wchar_t text[32] = L"";
+        if (SendMessageW(menu_, LB_GETTEXTLEN, item.itemID, 0) < 32) {
+            SendMessageW(menu_, LB_GETTEXT, item.itemID, reinterpret_cast<LPARAM>(text));
+        }
+        DrawTextW(item.hDC, text, -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     }
+    if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
+        SetTextColor(item.hDC, GetSysColor(COLOR_WINDOWTEXT));
+        DrawFocusRect(item.hDC, &item.rcItem);
+    }
+}
+
+void SettingsPage::DrawLink(const DRAWITEMSTRUCT& item) const {
+    RECT rect = item.rcItem;
+    FillRect(item.hDC, &rect, GetSysColorBrush(COLOR_BTNFACE));
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, GetSysColor(COLOR_HOTLIGHT));
+    const HGDIOBJ old = SelectObject(item.hDC, link_font_);
+    DrawTextW(item.hDC, ide::WindowTitle(item.hwndItem).c_str(), -1, &rect, DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL);
+    SelectObject(item.hDC, old);
     if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
         SetTextColor(item.hDC, GetSysColor(COLOR_WINDOWTEXT));
         DrawFocusRect(item.hDC, &item.rcItem);
@@ -477,6 +614,11 @@ LRESULT SettingsPage::OnColor(HDC dc, HWND control) const {
     COLORREF color = GetSysColor(COLOR_BTNTEXT);
     if (control == service_text_ && service_.Status().state == ServiceStatus::State::kRunning) {
         color = kRunningColor;
+    } else if (control == update_text_) {
+        const UpdateStatus::State state = updater_.Status().state;
+        if (state == UpdateStatus::State::kUpToDate || state == UpdateStatus::State::kInstalled) {
+            color = kRunningColor;
+        }
     } else if (control == port_note_) {
         color = GetSysColor(COLOR_GRAYTEXT);
     }
@@ -515,9 +657,21 @@ LRESULT SettingsPage::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         case WM_CTLCOLORSTATIC:
         case WM_CTLCOLORBTN:
             return OnColor(reinterpret_cast<HDC>(wparam), control);
-        case WM_DRAWITEM:
-            DrawMenuItem(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam));
+        case WM_DRAWITEM: {
+            const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+            if (item.hwndItem == menu_) {
+                DrawMenuItem(item);
+            } else {
+                DrawLink(item);
+            }
             return TRUE;
+        }
+        case WM_SETCURSOR:
+            if (IsLink(reinterpret_cast<HWND>(wparam))) {
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));  // IDC_HAND
+                return TRUE;
+            }
+            break;
         case WM_COMMAND:
             if (control == menu_ && HIWORD(wparam) == LBN_SELCHANGE) {
                 Select(static_cast<Section>(SendMessageW(menu_, LB_GETCURSEL, 0, 0)));
@@ -528,7 +682,13 @@ LRESULT SettingsPage::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             } else if (control == copy_) {
                 OnCopy();
             } else if (control == open_logs_) {
-                OnOpenLogs();
+                OpenInShell(nullptr);
+            } else if (control == update_) {
+                OnUpdateButton();
+            } else if (control == auto_check_) {
+                OnToggleAutoCheck();
+            } else if (IsLink(control) && HIWORD(wparam) == BN_CLICKED) {  // 双击时还会再通知一次，不能打开两遍
+                OpenInShell(control == home_ ? kHomeUrl : kReleasesUrl);
             }
             return 0;
         case WM_NCDESTROY:
@@ -561,7 +721,8 @@ LRESULT CALLBACK SettingsPage::PageProc(HWND window, UINT message, WPARAM wparam
 //
 // 另外，不承认自己是普通按钮，它就不会把按钮改成“默认按钮”的样子；普通按键都留给自己，
 // 它就不会把回车变成 WM_COMMAND 发给 IDE 的对话框。Alt 组合键不拦，和 IDE 自己的控件一样。
-LRESULT CALLBACK SettingsPage::ControlProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR) {
+LRESULT CALLBACK SettingsPage::ControlProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR,
+                                           DWORD_PTR kind) {
     constexpr LRESULT kPushButton = DLGC_DEFPUSHBUTTON | DLGC_UNDEFPUSHBUTTON;
     const HWND page = GetParent(window);
     switch (message) {
@@ -577,7 +738,8 @@ LRESULT CALLBACK SettingsPage::ControlProc(HWND window, UINT message, WPARAM wpa
                 SetFocus(GetNextDlgTabItem(page, window, GetKeyState(VK_SHIFT) < 0));
                 return 0;
             }
-            if (wparam == VK_RETURN && (DefSubclassProc(window, WM_GETDLGCODE, 0, 0) & kPushButton)) {
+            if (wparam == VK_RETURN &&
+                (kind == kLinkControl || (DefSubclassProc(window, WM_GETDLGCODE, 0, 0) & kPushButton))) {
                 if (!(HIWORD(lparam) & KF_REPEAT)) {
                     SendMessageW(page, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(window), BN_CLICKED),
                                  reinterpret_cast<LPARAM>(window));

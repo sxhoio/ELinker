@@ -29,7 +29,7 @@ jobs:
         shell: pwsh
     steps:
       - name: 检出源码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 准备易语言 SDK 头文件
         env:
@@ -92,7 +92,7 @@ jobs:
           "publish=$($publish.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: 上传构建产物（Artifact）
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ELinker-${{ steps.pack.outputs.tag }}-win32
           path: dist/release/*
@@ -117,7 +117,7 @@ jobs:
           if ($exists) {
             gh release upload $env:TAG @files --clobber
           } else {
-            $ghArgs = @('release', 'create', $env:TAG) + $files + @('--title', "ELinker $env:TAG", '--generate-notes')
+            $ghArgs = @('release', 'create', $env:TAG) + $files + @('--title', "ELinker $env:TAG", '--notes-file', '.github/release-notes.md')
             if ($env:IS_DRAFT -eq 'true') { $ghArgs += '--draft' }
             & gh @ghArgs
           }
