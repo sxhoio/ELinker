@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <ctime>
@@ -419,6 +420,13 @@ std::wstring SiblingPrefix(const std::wstring& plugin_path) {
     return plugin_path.substr(0, plugin_path.find_last_of(L'\\') + 1) + L"ELinker-update-";
 }
 
+// 加上扩展名就是一个新文件的路径。几个 IDE 会同时更新，所以每次都不能重名。
+std::wstring NewSibling(const std::wstring& plugin_path) {
+    static std::atomic<unsigned> count = 0;
+    return SiblingPrefix(plugin_path) + TimeStamp() + L"-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+           std::to_wstring(++count);
+}
+
 bool BackUp(const std::wstring& plugin_path) {
     std::wstring folder = InstallBackupFolder();
     CreateDirectoryW(folder.c_str(), nullptr);
@@ -644,7 +652,7 @@ void Updater::Core::DoInstall() {
     }
     {
         // 先确认文件夹能写，免得下载完才发现。
-        const TemporaryFile probe(SiblingPrefix(options.plugin_path) + TimeStamp() + L".tmp");
+        const TemporaryFile probe(NewSibling(options.plugin_path) + L".tmp");
         if (!WriteFileBytes(probe.path, {})) {
             throw UpdateError{L"没有权限修改易语言的 lib 文件夹，请到发布页下载"};
         }
@@ -676,7 +684,7 @@ void Updater::Core::DoInstall() {
 
 void Updater::Core::Replace(const std::string& bytes, const std::string& sha256) {
     const std::wstring& plugin = options.plugin_path;
-    const std::wstring base = SiblingPrefix(plugin) + TimeStamp() + L"-" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring base = NewSibling(plugin);
     const TemporaryFile fresh(base + L".tmp");
     if (!WriteFileBytes(fresh.path, bytes) || HashFile(fresh.path) != sha256) {
         throw UpdateError{L"写入新文件失败，没有更新"};

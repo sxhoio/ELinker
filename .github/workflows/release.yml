@@ -60,7 +60,7 @@ jobs:
             .\scripts\build.ps1 -Config Release -Clean -Toolset 14.44 -SdkDir "$env:ELINKER_SDK_DIR" *>&1 | Tee-Object -FilePath build.log
           } catch {
             # 报错单独列出来，不用翻完整日志。
-            Get-Content build.log | Select-String -Pattern 'error|FAILED|\(Failed\)|warning (C|LNK)\d+' |
+            Get-Content build.log | Select-String -CaseSensitive -Pattern '^(\d+: )?FAIL |error (C|LNK)\d+|fatal error|FAILED:|\*\*\*|warning (C|LNK)\d+' |
               Select-Object -First 9 | ForEach-Object { "::error::$($_.Line.Trim())" }
             throw
           }

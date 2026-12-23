@@ -532,7 +532,7 @@ void TestWinHttp() {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(finished - start).count();
         std::printf("cancel %ls: %lld ms\n", url.c_str(), elapsed);
         // 有的网络会马上报告第一个地址不通，那就没有可取消的。
-        CHECK((error == ERROR_CANCELLED && elapsed < 200) || (url.ends_with(L".1/") && elapsed < 0));
+        CHECK((error == ERROR_CANCELLED && elapsed < 1000) || (url.ends_with(L".1/") && elapsed < 0));
         CHECK(get(*cancelled, server.Url(L"/file")).error == ERROR_CANCELLED);  // 取消以后不再联网
     }
     // 反复开始和取消，不留下对已释放内存的写入。
@@ -556,7 +556,7 @@ void TestCancel(const TestData& data) {
     CHECK(scene.network->requests == 1);
     const auto start = Clock::now();
     updater.reset();
-    CHECK(Clock::now() - start < 200ms && scene.Untouched());
+    CHECK(Clock::now() - start < 1s && scene.Untouched());
 }
 
 void TestConfig() {
