@@ -188,6 +188,10 @@ struct Entry {
     int patch_size = 0;
     // 里面调用系统函数的“call [导入表]”，可以被这种补丁换成“call e.exe 里的函数”加一个 nop，长度不变。
     bool patched_calls = false;
+    // 只在打了增强补丁的 e.exe 上核对。
+    bool patched_only = false;
+    // 这里是一条 call，只有换成主程序里别的函数才算不符，别的插件可以随便挂。
+    bool call_site = false;
 };
 
 struct CheckResult {
@@ -210,7 +214,7 @@ inline constexpr char kSwapFailed[] = "不能临时换回原版的代码";
 bool TakeSwapFailure();
 
 // 把补丁改过的几处临时换回原版的字节，Restore 时再换回补丁的。只换跳到 e.exe 自己的，原版的 e.exe 上什么都不做；
-// 别的插件挂的钩子也不动。entries 要先通过核对，被换掉的是开头 patch_size 个字节。只能在主线程用。
+// 别的插件挂的钩子也不动，后面的代码和 entries 对不上的也不动。被换掉的是开头 patch_size 个字节。只能在主线程用。
 class OriginalCode {
 public:
     explicit OriginalCode(std::span<const Entry> entries);  // 改不了就抛 std::runtime_error，此时都已还原

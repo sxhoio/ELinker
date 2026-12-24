@@ -169,24 +169,22 @@ void NoteCallStack(void* const* frame) {
     // 这一层只是转发，跳过。它和系统内部的函数都有标准栈帧，沿着 EBP 往外走，
     // 再遇到的第一个主程序里的返回地址就说明是谁派发的。
     constexpr std::uintptr_t kAfterForward = 0x5BE076;   // _AfxActivationWndProc 里 CallWindowProcA 的返回地址
-    constexpr std::uintptr_t kDispatch = 0x5C1911;       // PumpMessage 里调用 DispatchMessageA 的指令
+    constexpr std::uintptr_t kAfterDispatch = 0x5C1917;  // PumpMessage 里 DispatchMessageA 的返回地址
+    // 增强补丁把那条 6 个字节的 call 换成了 5 个字节的加一个 nop，它的函数最后直接跳进 DispatchMessageA，栈没有变。
+    // 原版的这个地址在指令中间，不会是返回地址。
+    constexpr std::uintptr_t kAfterPatchedDispatch = 0x5C1916;
     constexpr std::uintptr_t kAfterPump = 0x47DC12;      // Run 里 PumpMessage 的返回地址
     constexpr int kPumpSlots = 4;  // 两个返回地址相隔：消息参数、保存的 edi、保存的 esi
     constexpr std::uintptr_t kCodeBegin = 0x401000;
     constexpr std::uintptr_t kCodeEnd = 0x5F7000;
 
     access::g_from_main_loop = false;
-    if (!g_enabled) {
-        return;  // 没有核对过，不能去读主程序的代码
-    }
-    // 原版是 call [导入表]，6 个字节。增强补丁换成了 5 个字节的 call 加一个 nop，它的函数最后直接跳进 DispatchMessageA，栈没有变。
-    const std::uintptr_t after_dispatch = kDispatch + (*reinterpret_cast<const unsigned char*>(kDispatch) == 0xE8 ? 5 : 6);
     void* const* const end = static_cast<void* const*>(reinterpret_cast<const NT_TIB*>(NtCurrentTeb())->StackBase);
     while (frame + 1 + kPumpSlots < end) {
         const auto caller = reinterpret_cast<std::uintptr_t>(frame[1]);
         if (caller >= kCodeBegin && caller < kCodeEnd && caller != kAfterForward) {
-            access::g_from_main_loop =
-                caller == after_dispatch && reinterpret_cast<std::uintptr_t>(frame[1 + kPumpSlots]) == kAfterPump;
+            access::g_from_main_loop = (caller == kAfterDispatch || caller == kAfterPatchedDispatch) &&
+                                       reinterpret_cast<std::uintptr_t>(frame[1 + kPumpSlots]) == kAfterPump;
             return;
         }
         void* const* const next = static_cast<void* const*>(frame[0]);

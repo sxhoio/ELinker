@@ -28,8 +28,9 @@ const void* At(std::uintptr_t address) {
 
 // 检查语句时补丁会改写文字的两处，见 WithOriginalCheck。
 const Entry kCheckingCode[] = {
-    {"检查语句的实现", At(0x4D8BD9), "55 8B EC 6A FF 68 86 0A 5F 00 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC 94 02 00 00", 5, 10},
-    {"数语句的参数", At(0x4E18E9), "8B 4D 0C 8B 11 83 C2 01 8B 45 0C 89 10", 5},
+    {"检查语句的实现", At(0x4D8BD9), "55 8B EC 6A FF 68 86 0A 5F 00 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC 94 02 00 00", 5, 10,
+     false, true},
+    {"数语句的参数", At(0x4E18E9), "8B 4D 0C 8B 11 83 C2 01 8B 45 0C 89 10", 5, 0, false, true},
 };
 
 const Entry kEntries[] = {
@@ -83,8 +84,6 @@ const Entry kEntries[] = {
     {"存成文件", Address(SaveProject),
      "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC A8 00 00 00 53 56 8B D9", 5},
     {"宿主命令", Address(RunHostCommand), "55 8B EC 8B 81 A4 08 00 00 53 85 C0 74 0A B8 01 00 00 00", 9},
-    kCheckingCode[0],
-    kCheckingCode[1],
     // 二、不可以，下面几组都是。这一组会改工程的内容或撤销记录，别人的钩子多做一步，就可能丢代码，撤销也不能复原。
     {"解析文本", Address(ParseText),
      "8B 44 24 04 C7 05 ?? ?? ?? ?? 01 00 00 00 50 E8 ?? ?? ?? ?? C7 05 ?? ?? ?? ?? 00 00 00 00"},
@@ -210,8 +209,6 @@ const Entry kEntries[] = {
     {"易包编译标志", At(0x4187F1), "A1 5C 61 67 00 64 89 25 00 00 00 00 56 8B F1"},
     {"正在解析标志", At(0x4D59B4), "C7 05 60 26 68 00 01 00 00 00 50"},
     {"安静检查标志", At(0x4D02D4), "8B 1D 94 61 67 00 51 8B 4C 24 40 52"},
-    // 调用检查语句实现的唯一一处：换成别的调用，说明有人在这里改写 AI 写入的语句，写后核对只比行数，看不出来。
-    {"检查语句的调用点", At(0x4D02FD), "E8 D7 88 00 00"},
     {"正在导出标志", At(0x4592BE), "C7 05 4C 53 67 00 01 00 00 00 8B 11"},
     {"撤销事务标志", At(0x50E21E), "A1 5C 62 67 00"},
     {"撤销位置", At(0x4AE071), "8B 0D 60 62 67 00 33 C0 85 C9 0F 9E C0"},
@@ -238,8 +235,14 @@ const Entry kEntries[] = {
      "56 8B F1 33 C0 57 50 8D 7E 30 50 50 57 FF 15 ?? ?? ?? ?? 85 C0 74 26 81 7E 34 6A 03 00 00 74 1A 8B 06 "
      "57 8B CE FF 50 58 85 C0 75 0E 57 FF 15 ?? ?? ?? ?? 57 FF 15 ?? ?? ?? ?? 6A 01 58 5F 5E", 0, 0, true},
     {"取消息的返回地址", At(0x47DC0B), "8B 06 8B CE FF 50 5C 85 C0 74 2D"},
+    // 四、只在打了增强补丁的 e.exe 上核对。有的插件会挂这里，没打补丁时不影响我们，不能因此停用。
+    kCheckingCode[0],
+    kCheckingCode[1],
+    // 调用检查语句实现的唯一一处：补丁要是换成自己的函数，就会改写 AI 写入的语句，写后核对只比行数，看不出来。
+    {"检查语句的调用点", At(0x4D02FD), "E8 D7 88 00 00", 0, 0, false, true, true},
 };
 
+constexpr unsigned char kCall = 0xE8;
 constexpr unsigned char kJump = 0xE9;
 constexpr unsigned char kNop = 0x90;
 constexpr std::size_t kJumpSize = 5;
@@ -271,14 +274,36 @@ bool InIde(const unsigned char* address) {
            module == GetModuleHandleW(nullptr);
 }
 
+// code 处是调用或者跳转，去的是主程序里的函数。
+bool GoesIntoIde(const unsigned char* code) {
+    return (code[0] == kCall || code[0] == kJump) && InIde(code + kJumpSize + *reinterpret_cast<const int*>(code + 1));
+}
+
 // 开头是补丁写的跳转。
 bool IsPatched(const unsigned char* code) {
-    return code[0] == kJump && InIde(JumpTarget(code));
+    return code[0] == kJump && GoesIntoIde(code);
 }
 
 // code 处原来是“call [导入表]”，被补丁换成了“call e.exe 里的函数”加一个 nop。
 bool IsPatchedCall(const unsigned char* code) {
-    return code[0] == 0xE8 && code[5] == kNop && InIde(code + 5 + *reinterpret_cast<const int*>(code + 1));
+    return code[0] == kCall && code[kJumpSize] == kNop && GoesIntoIde(code);
+}
+
+// 有没有打增强补丁：看主循环里的系统调用是不是换成了 e.exe 里的函数。1.6.0 还不认识补丁，这里有任何改动都停用，
+// 所以 1.6.0 能用的 e.exe 一定不会被认成打了补丁。
+bool HasPatch(std::span<const Entry> entries) {
+    for (Entry entry : entries) {
+        const auto matches = [&entry] {
+            bool same = false;
+            guard::Run([&] { same = Compare(entry) == std::string_view::npos; });  // 别的版本可能没有这么大
+            return same;
+        };
+        if (entry.patched_calls && matches()) {
+            entry.patched_calls = false;
+            return !matches();
+        }
+    }
+    return false;
 }
 
 int PatchSize(const Entry& entry) {
@@ -324,12 +349,17 @@ Target Follow(const unsigned char* code) {
 
 std::size_t Compare(const Entry& entry) {
     const auto* const code = static_cast<const unsigned char*>(entry.address);
+    if (entry.call_site && !GoesIntoIde(code)) {
+        return std::string_view::npos;
+    }
     const bool hooked = entry.hook_size != 0 && code[0] == kJump;
     const bool patched = hooked && IsPatched(code);
-    const int replaced = !hooked ? 0 : patched ? PatchSize(entry) : entry.hook_size;
     for (std::size_t i = hooked ? kJumpSize : 0; i * 3 < entry.signature.size(); ++i) {
-        // 跳转只占 5 个字节，最后一条指令剩下的部分，挂钩工具会填成 int 3 或 nop，也可能不动它。补丁只用 nop。
-        if (i < static_cast<std::size_t>(replaced) && (code[i] == kNop || (code[i] == 0xCC && !patched))) {
+        // 跳转只占 5 个字节，最后一条指令剩下的部分，挂钩工具会填成 int 3 或 nop，也可能不动它。补丁换掉的更多，只用 nop。
+        if (hooked && i < static_cast<std::size_t>(entry.hook_size) && (code[i] == 0xCC || code[i] == kNop)) {
+            continue;
+        }
+        if (patched && i < static_cast<std::size_t>(entry.patch_size) && code[i] == kNop) {
             continue;
         }
         const char* const hex = &entry.signature[i * 3];
@@ -352,7 +382,11 @@ CheckResult Check(std::span<const Entry> entries) {
     int count = 0;
     bool in_ide = false;
     bool unknown = false;
+    const bool has_patch = HasPatch(entries);
     for (const Entry& entry : entries) {
+        if (entry.patched_only && !has_patch) {
+            continue;
+        }
         const auto* const code = static_cast<const unsigned char*>(entry.address);
         std::size_t at = 0;
         int actual = 0;
@@ -440,7 +474,7 @@ OriginalCode::OriginalCode(std::span<const Entry> entries) {
     sites_.reserve(entries.size());  // 开始改以后不能再分配内存，失败了就没有人还原
     for (const Entry& entry : entries) {
         Site site{static_cast<unsigned char*>(const_cast<void*>(entry.address)), static_cast<std::size_t>(PatchSize(entry)), 0, {}};
-        if (!IsPatched(site.code)) {
+        if (!IsPatched(site.code) || Compare(entry) != std::string_view::npos) {
             continue;
         }
         // 一直可写到换回来为止，这样换回来时不会失败。

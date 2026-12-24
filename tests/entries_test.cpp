@@ -3,9 +3,12 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "check.h"
@@ -124,25 +127,118 @@ void TestPatched(const void* plugin) {
     CHECK(Has(check_call(call(Put({0xC3}), kNop), true), "偏移 8 应为 FF，实际是 E8"));
 }
 
-// 表里要有检查语句的调用点：它调用的必须是检查语句的实现，不许挂钩，换了目标就不符。
-void TestCheckingCall() {
-    const Entry* found = nullptr;
-    for (const Entry& entry : entries::Table()) {
-        if (reinterpret_cast<std::uintptr_t>(entry.address) == 0x4D02FD) {
-            found = &entry;
+constexpr std::uintptr_t kPump = 0x5C18DD;        // 主循环，补丁换掉了里面的三个系统调用
+constexpr std::uintptr_t kChecking = 0x4D8BD9;    // 检查语句的实现
+constexpr std::uintptr_t kCounting = 0x4E18E9;    // 数语句的参数
+constexpr std::uintptr_t kCheckingCall = 0x4D02FD;  // 检查语句的调用点
+
+// 把整张核对表搬到一份假的 e.exe 上，再改其中几处。
+class FakeIde {
+public:
+    FakeIde() : entries_(entries::Table().begin(), entries::Table().end()) {
+        code_ = static_cast<unsigned char*>(
+            VirtualAlloc(nullptr, kSlot * entries_.size(), MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            unsigned char* const code = code_ + kSlot * i;
+            addresses_.push_back(reinterpret_cast<std::uintptr_t>(entries_[i].address));
+            const std::string_view signature = entries_[i].signature;
+            for (std::size_t at = 0; at < signature.size(); at += 3) {
+                code[at / 3] = signature[at] == '?' ? 0 : static_cast<unsigned char>(std::stoi(std::string(signature.substr(at, 2)), nullptr, 16));
+            }
+            entries_[i].address = code;
         }
+        // 搬走以后距离变了，让它仍然调用主程序里的函数。
+        const std::size_t call = Index(kCheckingCall);
+        Call(kCheckingCall, reinterpret_cast<const void*>(Self));
+        for (int i = 0; i < 5; ++i) {
+            char hex[4];
+            std::snprintf(hex, sizeof(hex), "%02X ", At(kCheckingCall)[i]);
+            call_ += hex;
+        }
+        call_.pop_back();
+        entries_[call].signature = call_;
     }
-    CHECK(found != nullptr);
-    if (!found) {
-        return;
+    ~FakeIde() { VirtualFree(code_, 0, MEM_RELEASE); }
+    FakeIde(const FakeIde&) = delete;
+    FakeIde& operator=(const FakeIde&) = delete;
+
+    unsigned char* At(std::uintptr_t address) { return code_ + kSlot * Index(address); }
+    void Call(std::uintptr_t address, const void* target, int offset = 0) { Hook(At(address) + offset, target)[0] = 0xE8; }
+    void Patch() {
+        const auto* const self = reinterpret_cast<const void*>(Self);
+        for (const int offset : {13, 45, 52}) {
+            Call(kPump, self, offset);
+            At(kPump)[offset + 5] = 0x90;
+        }
+        Hook(At(kChecking), self, {0x90, 0x90, 0x90, 0x90, 0x90});
+        Hook(At(kCounting), self);
     }
-    CHECK(found->hook_size == 0 && found->signature == "E8 D7 88 00 00");
-    CHECK(reinterpret_cast<std::uintptr_t>(entries::CheckingCode()[0].address) == 0x4D02FD + 5 + 0x88D7);
-    Entry copy = *found;
-    copy.address = Put({0xE8, 0xD7, 0x88, 0x00, 0x00});
-    CHECK(entries::Check({&copy, 1}).problem.empty());
-    copy.address = Put({0xE8, 0xD8, 0x88, 0x00, 0x00});
-    CHECK(Has(entries::Check({&copy, 1}).problem, "偏移 1 应为 D7，实际是 D8"));
+    CheckResult Check() const { return entries::Check(entries_); }
+
+private:
+    static constexpr std::size_t kSlot = 128;
+    std::size_t Index(std::uintptr_t address) const {
+        return static_cast<std::size_t>(std::find(addresses_.begin(), addresses_.end(), address) - addresses_.begin());
+    }
+
+    std::vector<Entry> entries_;
+    std::vector<std::uintptr_t> addresses_;
+    std::string call_;
+    unsigned char* code_ = nullptr;
+};
+
+// 检查语句的三处只在打了补丁的 e.exe 上核对。没打补丁的，别的插件怎么改都和 1.6.0 一样能用。
+void TestCheckingCode(const void* plugin) {
+    const auto* const other = reinterpret_cast<const void*>(Two);
+    const void* const no_file = Put({0xC3});
+    const void* const gone = reinterpret_cast<const void*>(0x1000);  // 最前面的 64 KB 永远不会有内存
+    CHECK(reinterpret_cast<std::uintptr_t>(entries::CheckingCode()[0].address) == kCheckingCall + 5 + 0x88D7);
+    CHECK(reinterpret_cast<std::uintptr_t>(entries::CheckingCode()[1].address) == kCounting);
+
+    {  // 没打补丁
+        const auto usable = [](std::uintptr_t address, auto change) {
+            FakeIde ide;
+            change(ide, address);
+            const CheckResult result = ide.Check();
+            return result.problem.empty() && result.hooked.empty();
+        };
+        for (const std::uintptr_t address : {kChecking, kCounting, kCheckingCall}) {
+            CHECK(usable(address, [](FakeIde&, std::uintptr_t) {}));
+            for (const void* const target : {plugin, no_file, other, gone}) {
+                CHECK(usable(address, [&](FakeIde& ide, std::uintptr_t at) { Hook(ide.At(at), target); }));
+                CHECK(usable(address, [&](FakeIde& ide, std::uintptr_t at) { ide.Call(at, target); }));
+            }
+            CHECK(usable(address, [](FakeIde& ide, std::uintptr_t at) { std::memset(ide.At(at), 0x12, 13); }));
+        }
+        // 别的地方照样核对
+        FakeIde ide;
+        ide.At(kPump)[0] = 0x12;
+        CHECK(Has(ide.Check().problem, "不符的有 1 处：派发消息的返回地址"));
+    }
+    {  // 打了补丁
+        const auto problem = [](auto change) {
+            FakeIde ide;
+            ide.Patch();
+            change(ide);
+            return ide.Check().problem;
+        };
+        CHECK(problem([](FakeIde&) {}).empty());
+        for (const void* const target : {plugin, no_file}) {
+            CHECK(problem([&](FakeIde& ide) { Hook(ide.At(kCheckingCall), target); }).empty());
+            CHECK(problem([&](FakeIde& ide) { ide.Call(kCheckingCall, target); }).empty());
+        }
+        CHECK(Has(problem([&](FakeIde& ide) { ide.Call(kCheckingCall, other); }), "不符的有 1 处：检查语句的调用点"));
+        CHECK(Has(problem([&](FakeIde& ide) { Hook(ide.At(kCheckingCall), other); }), "不符的有 1 处：检查语句的调用点"));
+        CHECK(Has(problem([&](FakeIde& ide) { Hook(ide.At(kCheckingCall), gone); }), "跳到不存在的内存"));
+        CHECK(Has(problem([](FakeIde& ide) { ide.At(kChecking)[7] = 0x12; }), "不符的有 1 处：检查语句的实现"));
+        CHECK(Has(problem([](FakeIde& ide) { ide.At(kCounting)[6] = 0x12; }), "不符的有 1 处：数语句的参数"));
+        // 主循环里只换了一个系统调用，也算打了补丁
+        FakeIde ide;
+        ide.Call(kPump, other, 52);
+        ide.At(kPump)[57] = 0x90;
+        ide.Call(kCheckingCall, other);
+        CHECK(Has(ide.Check().problem, "不符的有 1 处：检查语句的调用点"));
+    }
 }
 
 // 检查语句期间临时换回原版的字节，无论怎样结束都要还原。
@@ -228,6 +324,13 @@ void TestOriginalCode(const void* plugin) {
         const auto before = fill(plugin, nullptr);
         bool ran = false;
         entries::OriginalCode::During(sites, [&] { ran = same(before); });
+        CHECK(ran && same(before));
+    }
+    {  // 后面的代码和表里不同，也不动
+        const auto before = fill(two, nullptr);
+        const std::vector<Entry> other = {{"甲", first, "B8 01 00 00 00 C2", 5}};
+        bool ran = false;
+        entries::OriginalCode::During(other, [&] { ran = same(before); });
         CHECK(ran && same(before));
     }
     {  // 第二处改不了：第一处已经还原，work 没有执行
@@ -317,6 +420,7 @@ int main() {
     {  // 跳转写进了主程序的文件
         const auto* const self = reinterpret_cast<const void*>(Self);
         CHECK(Has(Check(Hook(Code(), self), kCode, 5).hooked, "e.exe 自己"));
+        CHECK(Check(Hook(Long(), self, {0xCC, 0xCC}), kLong, 7).problem.empty());
         const std::string problem = Check(Hook(Code(), self), kCode, 0).problem;
         CHECK(Has(problem, "e.exe 文件被改过") && !Has(problem, "支持库配置"));
     }
@@ -344,6 +448,6 @@ int main() {
     }
     TestPatched(plugin);
     TestOriginalCode(plugin);
-    TestCheckingCall();
+    TestCheckingCode(plugin);
     return Failures();
 }
