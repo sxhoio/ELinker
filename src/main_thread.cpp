@@ -49,10 +49,16 @@ void MainThread::Stop() {
     changed_.notify_all();
 }
 
-// 队列里最多放一条我们的消息。每个任务都投一条的话，请求多、机器忙时会积压到系统的上限（一万条），
+// 队列里平时最多放一条我们的消息。每个任务都投一条的话，请求多、机器忙时会积压到系统的上限（一万条），
 // 用户的按键就放不进来，字会丢。
+// 但那条消息万一没有送到，只投一次就再也叫不醒主线程了。所以过了半个期限还没有处理，再来请求时补投一条。
+// 间隔和请求的多少无关：期限是 5 秒，主线程一直没有响应时，一分钟最多约 24 条。多收到时任务已经作废，什么都不做。
 void MainThread::Wake() {
-    awake_ = awake_ || PostMessageW(window_, kRunJobs, 0, 0);
+    const auto now = std::chrono::steady_clock::now();
+    if ((!awake_ || now - posted_at_ >= timeout_ / 2) && PostMessageW(window_, kRunJobs, 0, 0)) {
+        awake_ = true;
+        posted_at_ = now;
+    }
 }
 
 void MainThread::Run(FunctionRef<void()> work) {
@@ -61,10 +67,14 @@ void MainThread::Run(FunctionRef<void()> work) {
     RequestScope* const request = RequestScope::current_;
     // 再试时也要确认，所以在这里取一次，每次都带上。
     const RequestScope* const confirm = request && std::exchange(request->confirm_, false) ? request : nullptr;
+    const auto* const expected = request && request->expected_ && (confirm || !request->acted_) ? &request->expected_ : nullptr;
+    if (confirm) {
+        request->acted_ = true;
+    }
 
     std::exception_ptr busy;
     try {
-        return RunOnce(work, confirm, timeout_);
+        return RunOnce(work, timeout_, confirm, expected);
     } catch (const project::Error& error) {
         if (!error.brief) {
             throw;
@@ -84,7 +94,7 @@ void MainThread::Run(FunctionRef<void()> work) {
             }
         }
         try {
-            RunOnce(work, confirm, std::clamp(left(), milliseconds(1), timeout_));
+            RunOnce(work, std::clamp(left(), milliseconds(1), timeout_), confirm, expected);
             if (request) {
                 request->patience_ = left();
             }
@@ -103,11 +113,13 @@ void MainThread::Run(FunctionRef<void()> work) {
     std::rethrow_exception(busy);
 }
 
-void MainThread::RunOnce(FunctionRef<void()> work, const RequestScope* request, std::chrono::milliseconds timeout) {
+void MainThread::RunOnce(FunctionRef<void()> work, std::chrono::milliseconds timeout, const RequestScope* request,
+                         const std::function<void()>* expected) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     const auto job = std::make_shared<Job>();
     job->work = work;
     job->request = request;
+    job->expected = expected;
 
     std::unique_lock lock(mutex_);
     if (stopped_) {
@@ -153,6 +165,9 @@ void MainThread::RunJobs(void* const* frame) {
         try {
             if (job->request && !job->request->wanted()) {
                 throw MainThreadBusy();
+            }
+            if (job->expected) {
+                (*job->expected)();
             }
             job->work();
         } catch (...) {

@@ -3,10 +3,8 @@
 
 #include <algorithm>
 #include <iterator>
-#include <memory>
 #include <optional>
 
-#include "app_data.h"
 #include "form_tool.h"
 #include "ide.h"
 #include "ide/code_text.h"
@@ -20,34 +18,6 @@
 using nlohmann::json;
 
 namespace {
-
-constexpr int kMaxDiffLines = 500;
-
-// 写成 unified diff，不带上下文。
-std::string DiffText(const std::vector<Workspace::Hunk>& hunks) {
-    std::string text;
-    int lines = 0;
-    const auto append = [&](char mark, const std::vector<std::string>& changed) {
-        for (const std::string& line : changed) {
-            if (++lines <= kMaxDiffLines) {
-                text += mark + line + "\n";
-            }
-        }
-    };
-    const auto range = [](int line, std::size_t count) { return std::to_string(line) + "," + std::to_string(count); };
-    for (const Workspace::Hunk& hunk : hunks) {
-        if (lines < kMaxDiffLines) {
-            text += "@@ -" + range(hunk.old_line, hunk.removed.size()) + " +" + range(hunk.new_line, hunk.added.size()) +
-                    " @@\n";
-        }
-        append('-', hunk.removed);
-        append('+', hunk.added);
-    }
-    if (lines > kMaxDiffLines) {
-        text += "（差异共 " + std::to_string(lines) + " 行，只列出前 " + std::to_string(kMaxDiffLines) + " 行）\n";
-    }
-    return text;
-}
 
 std::string JoinLines(const std::vector<std::string>& lines) {
     std::string text;
@@ -87,7 +57,7 @@ json Written(const std::string& page, const Workspace::WriteResult& written, boo
             {"changed", !written.hunks.empty()},
             {"hash", written.hash},
             {"item_hash", OrNull(written.item_hash)},
-            {"diff", DiffText(written.hunks)},
+            {"diff", line_diff::Format(written.hunks)},
             {"snapshot_id", OrNull(written.snapshot_id)},
             {"backup", OrNull(written.backup)}});
     if (!written.notes.empty()) {
@@ -389,8 +359,7 @@ const char* PageTypeName(int type) {
     }
 }
 
-std::vector<Tool> MakeCodeTools(MainThread& main_thread) {
-    const auto workspace = std::make_shared<Workspace>(main_thread, ide::MainWindow(), BackupFolder());
+std::vector<Tool> MakeCodeTools(MainThread& main_thread, const std::shared_ptr<Workspace>& workspace) {
     // 每个结果都带上工程路径，让 AI 能发现自己连错了 IDE，或者用户换了工程。
     std::vector<Tool> tools;
     AddWorkspaceTools(tools, kTools, main_thread, workspace);
@@ -399,5 +368,14 @@ std::vector<Tool> MakeCodeTools(MainThread& main_thread) {
     std::ranges::move(MakeModuleTools(main_thread, workspace), std::back_inserter(tools));
     std::ranges::move(MakeFormTools(main_thread, workspace), std::back_inserter(tools));
     tools.push_back(MakeSaveTool(main_thread, workspace));
+    for (Tool& tool : tools) {
+        if (!tool.read_only) {
+            tool.call = [call = std::move(tool.call)](int port, const json& arguments) {
+                json result = call(port, arguments);
+                AddRecoveryWarning(result);
+                return result;
+            };
+        }
+    }
     return tools;
 }

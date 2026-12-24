@@ -11,15 +11,15 @@
 #include <vector>
 
 #include "check.h"
+#include "instances.h"
 #include "main_thread.h"
-#include "mcp_service.h"
 
 namespace {
 
 constexpr size_t kMaxBody = 16 * 1024 * 1024;
 
 int ListenAnywhere(HttpServer& server) {
-    for (int port = McpService::kFirstPort; port <= McpService::kLastPort; ++port) {
+    for (int port = instances::SharedPort(); port < instances::SharedPort() + instances::kPortCount; ++port) {
         if (server.Listen(port)) return port;
     }
     return 0;
@@ -96,9 +96,10 @@ SOCKET Stall(int port, const std::string& data) {
     return socket;
 }
 
-// 两个工作线程都被卡住的连接占着时，别的请求最多等多久。
+// 全部 16 个工作线程都被卡住的连接占着时，别的请求最多等多久。
 double SecondsBlockedBy(int port, const std::string& data) {
-    const SOCKET stalled[] = {Stall(port, data), Stall(port, data)};
+    std::vector<SOCKET> stalled;
+    for (int i = 0; i < 16; ++i) stalled.push_back(Stall(port, data));
     Sleep(200);
     const auto start = std::chrono::steady_clock::now();
     CHECK(Post(port, "{}", "").status == 200);
@@ -293,6 +294,42 @@ void TestEarlyTimeout(int port) {
     CHECK(chunked);
 }
 
+// 每看一次系统时间，都比上一次早一个小时。
+void WINAPI BackwardFileTime(LPFILETIME time) {
+    static std::atomic<long long> hours = 0;
+    g_read_file_time(time);
+    ULARGE_INTEGER value{{time->dwLowDateTime, time->dwHighDateTime}};
+    value.QuadPart -= ++hours * 36'000'000'000;
+    *time = {value.LowPart, value.HighPart};
+}
+
+// 用户往回调系统时间以后，先让给别的进程的连接照样到时间就接，不发数据的连接照样到时间就关。
+void TestClockSetBack() {
+    HttpServer server([](const HttpRequest&) { return HttpResponse{200, "{}"}; }, [] { return true; });
+    CHECK(ListenAnywhere(server) != 0);
+    const SOCKET shared = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in address = Loopback(0);
+    int size = sizeof(address);
+    u_long non_blocking = 1;
+    ioctlsocket(shared, FIONBIO, &non_blocking);
+    CHECK(bind(shared, reinterpret_cast<const sockaddr*>(&address), size) == 0 && listen(shared, SOMAXCONN) == 0);
+    getsockname(shared, reinterpret_cast<sockaddr*>(&address), &size);
+    const int port = ntohs(address.sin_port);
+    server.Share(shared);
+
+    DetourTransactionBegin();
+    DetourAttach(&g_read_file_time, BackwardFileTime);
+    CHECK(DetourTransactionCommit() == NO_ERROR);
+    const std::string request = Request("POST /mcp", "Host: 127.0.0.1:" + std::to_string(port) + "\r\n");
+    const bool answered = GivesUp(port, request, 1000) && GivesUp(port, request, 1000);
+    const bool dropped = GivesUp(port, "", 7000);
+    DetourTransactionBegin();
+    DetourDetach(&g_read_file_time, BackwardFileTime);
+    DetourTransactionCommit();
+    CHECK(answered);
+    CHECK(dropped);
+}
+
 // 客户端发完请求就断开时，处理到一半的请求要能发现，不能再写入。
 void TestDisconnect() {
     using namespace std::chrono_literals;
@@ -367,6 +404,7 @@ void TestHttp() {
     TestSlow(port, last_body);
     TestStop();
     TestEarlyTimeout(port);
+    TestClockSetBack();
     TestDisconnect();
 
     HttpServer second([](const HttpRequest&) { return HttpResponse{}; });

@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "http_server.h"
@@ -30,6 +31,11 @@ struct Tool {
     bool destructive = false;  // 会删掉内容，客户端可以据此多问一句
 };
 
+// 一次工具调用的结果：工具返回的内容，或者别的 IDE 做完以后给出的完整响应，原样交给客户端。
+using ToolOutcome = std::variant<nlohmann::json, HttpResponse>;
+// 执行一次工具调用，参数已经核对过。失败时抛 ToolError。会在多个线程同时调用。
+using Dispatch = std::function<ToolOutcome(const HttpRequest& request, const Tool& tool, nlohmann::json arguments)>;
+
 // MCP 协议层，只有工具功能。同时支持两类客户端：
 // - 2026-07-28：无握手，每个请求自带版本；
 // - 2025-11-25、2025-06-18：先 initialize，之后每个请求带版本头。
@@ -39,7 +45,8 @@ public:
     // 客户端报出名称和版本时调用。旧版客户端只在握手时报，新版每个请求都报。
     using ClientCallback = std::function<void(const std::string& name, const std::string& version)>;
 
-    McpHandler(std::vector<Tool> tools, ClientCallback on_client);
+    // 不给 dispatch 时直接调用工具。
+    McpHandler(std::vector<Tool> tools, ClientCallback on_client, Dispatch dispatch = CallDirectly);
 
     // 处理一次 POST。可以在多个线程同时调用。
     HttpResponse Handle(const HttpRequest& request);
@@ -47,12 +54,15 @@ public:
 private:
     struct Message;
 
+    static ToolOutcome CallDirectly(const HttpRequest& request, const Tool& tool, nlohmann::json arguments);
     Message Parse(const std::string& body) const;
     HttpResponse HandleModern(const HttpRequest& request, const Message& message);
     HttpResponse HandleLegacy(const HttpRequest& request, const Message& message);
     nlohmann::json ListTools() const;
-    nlohmann::json CallTool(const Message& message, int port) const;
+    // 结果是 JSON 时，是 tools/call 的 result。
+    ToolOutcome CallTool(const HttpRequest& request, const Message& message) const;
 
     const std::vector<Tool> tools_;
     const ClientCallback on_client_;
+    const Dispatch dispatch_;
 };

@@ -1,10 +1,12 @@
 #include "compile_tool.h"
 
 #include <algorithm>
+#include <memory>
 #include <string_view>
+#include <utility>
 
 #include "arguments.h"
-#include "compile/compile.h"
+#include "compile_job.h"
 #include "ide/code_text.h"
 #include "ide.h"
 #include "ide/entries.h"
@@ -152,9 +154,25 @@ json ToJson(const compile::Result& result) {
                        {"warning_count", warnings}});
 }
 
+// 开始编译和取结果用的参数不能混着给，schema 表达不了，在这里查。
+void CheckMode(const json& arguments) {
+    if (!arguments.contains("compile_id")) {
+        if (!arguments.contains("output_path")) {
+            throw ToolError("缺少参数 output_path。要取之前那次编译的结果，就只给 compile_id。请改正后重新调用。");
+        }
+        return;
+    }
+    for (const char* other : {"output_path", "static", "target"}) {
+        if (arguments.contains(other)) {
+            throw ToolError(std::string("compile_id 用来取之前那次编译的结果，不能和 ") + other +
+                            " 一起给。要取结果就只给 compile_id，要开始新的编译就不要给它。");
+        }
+    }
+}
+
 }  // namespace
 
-Tool MakeCompileTool(MainThread& main_thread) {
+Tool MakeCompileTool(MainThread& main_thread, const std::shared_ptr<Workspace>& workspace) {
     const compile::Host host = {
         .on_main_thread =
             [&main_thread](const std::function<void()>& work) {
@@ -170,10 +188,29 @@ Tool MakeCompileTool(MainThread& main_thread) {
         .locate = Locate,
     };
     const HWND ide_window = ide::MainWindow();
+    return MakeCompileTool({
+        .prepare =
+            [&main_thread, ide_window] {
+                RequireSupportedIde();
+                RequireNoDialog(ide_window);
+                return Explain([&] { return ProjectPathOf(main_thread); });
+            },
+        .run =
+            [host, workspace](const compile::Request& request) {
+                workspace->BeforeCompile();
+                return compile::Run(request, host);
+            },
+    });
+}
+
+Tool MakeCompileTool(CompileBackend backend) {
+    // 工具销毁时等编译线程结束，它用到的 main_thread 这时还在。
+    const auto jobs = std::make_shared<CompileJobs>(backend.wait);
     return {
         "compile", "编译工程",
-        "编译 IDE 里当前的工程，包括还没保存的修改；只编译，不运行，也不保存工程。做完才返回，大工程可能要几分钟，"
-        "期间 IDE 没有响应，其他工具会返回“正在编译”。只有确实生成了新文件，ok 才为 true；失败时 output_path 原有的文件不受影响。"
+        "编译 IDE 里当前的工程，包括还没保存的修改；只编译，不运行，也不保存工程。"
+        "超过 20 秒没做完就先返回 running 和 compile_id：可以先处理别的工程，再只给 compile_id 调用来取结果。"
+        "编译期间这个 IDE 没有响应，其他工具会返回“正在编译”。只有确实生成了新文件，ok 才为 true；失败时 output_path 原有的文件不受影响。"
         "diagnostics 是错误和警告（severity 为 error 或 warning，错误在前），以及页面、行号（和 read_page 一致，不能确定时为 null，警告都是 null）；"
         "警告不影响 ok，最多列 50 条，总数是 warning_count。output 是 IDE 输出的原文；"
         "prompts 是编译期间 IDE 弹出的提示和 ELinker 代为做出的选择。"
@@ -181,21 +218,27 @@ Tool MakeCompileTool(MainThread& main_thread) {
         "代码有错时，IDE 会像用户自己编译一样打开出错的页面，光标停在出错的位置。"
         "可以用 target 编译成和工程自身不同的类型，只影响这一次，不改工程设置。"
         "易模块工程默认编译出 .ec；要试运行，就用 win_console_exe 编译成控制台程序，它从 _启动子程序 开始执行。",
-        [&main_thread, host, ide_window](int, const json& arguments) {
-            RequireNotCompiling();
-            RequireSupportedIde();
-            RequireNoDialog(ide_window);
-            const json project_path = Explain([&] { return ProjectPathOf(main_thread); });
-            const compile::Result result = compile::Run(MakeRequest(arguments), host);
-            json content = ToJson(result);
-            content["project_path"] = project_path;
-            if (!result.ok) {
-                throw ToolError(result.error, std::move(content));
+        [jobs, backend = std::move(backend)](int, const json& arguments) {
+            CheckMode(arguments);
+            if (const auto id = arguments.find("compile_id"); id != arguments.end()) {
+                return jobs->Collect(id->get<std::string>());
             }
-            return content;
+            jobs->RequireIdle();
+            const json project_path = backend.prepare();
+            return jobs->Start(project_path, [run = backend.run, request = MakeRequest(arguments), project_path] {
+                const compile::Result result = run(request);
+                json content = ToJson(result);
+                content["project_path"] = project_path;
+                AddRecoveryWarning(content);
+                if (!result.ok) {
+                    throw ToolError(result.error, std::move(content));
+                }
+                return content;
+            });
         },
-        ParseJson(R"({"additionalProperties":false,"required":["output_path"],"type":"object","properties":{
-          "output_path":{"description":"输出文件的完整路径，所在目录必须已经存在。没有扩展名时按类型补上","type":"string"},
+        ParseJson(R"({"additionalProperties":false,"type":"object","properties":{
+          "compile_id":{"description":"取之前那次编译的结果，编号来自返回 running 的那次调用。给了它就不要给其他参数","type":"string"},
+          "output_path":{"description":"输出文件的完整路径，开始编译时必须给出，所在目录必须已经存在。没有扩展名时按类型补上","type":"string"},
           "static":{"description":"是否静态编译，默认 true。静态编译的程序不依赖支持库文件，但编译更慢。易模块没有静态编译，不要给出","type":"boolean"},
           "target":{"description":"编译成什么：auto 是工程自身的类型，默认；win_exe 窗口程序；win_console_exe 控制台程序；win_dll 动态库，至少要有一个公开的子程序；ecom 易模块，只用于易模块工程。没有 _启动子程序 的窗口工程只能编译成 win_exe","enum":["auto","win_exe","win_console_exe","win_dll","ecom"],"type":"string"}}})"),
         false,

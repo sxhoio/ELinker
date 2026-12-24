@@ -210,7 +210,10 @@ json AddModule(Workspace& workspace, const json& arguments) {
     }
     modules::Change change;
     const std::string backup =
-        workspace.Modify([&] { change = main_thread.Call([&] { return modules::AddModule(gbk); }); });
+        workspace.Modify("添加易模块“" + ToUtf8(path.wstring()) + "”", [&] {
+            change = main_thread.Call([&] { return modules::AddModule(gbk); });
+            return change.done;
+        });
     if (!change.done) {
         throw ToolError("IDE 没有接受这个模块，工程没有改动。" + PromptText(change.prompts) +
                         "常见原因：文件不是易模块、模块有密码、它用到的支持库没有勾选、和已导入的内容重名。"
@@ -300,7 +303,7 @@ json RemoveModule(Workspace& workspace, const json& arguments) {
     json uses = FindUses(workspace, names, total);
 
     modules::Change change;
-    const std::string backup = workspace.Modify([&] {
+    const std::string backup = workspace.Modify("移除易模块“" + GbkToUtf8(module.path) + "”", [&] {
         change = main_thread.Call([&] {
             // 找引用期间用户可能增删过模块，序号对不上就不动。
             const auto now = modules::ListModules();
@@ -309,6 +312,7 @@ json RemoveModule(Workspace& workspace, const json& arguments) {
             }
             return modules::RemoveModule(index);
         });
+        return change.done;
     });
     if (!change.done) {
         throw ToolError("IDE 没有移除这个模块。" + PromptText(change.prompts) + "请让用户检查模块列表");

@@ -32,6 +32,9 @@ bool OwnsParent(std::uint32_t type);
 // 扩展界面的“窗口EX”：设计器里它铺满整个窗口，不管记录里的位置和大小。
 bool CoversWindow(std::uint32_t type);
 
+// 活动组件还在不在。支持库可能自己关掉了它的窗口，对象随后就释放了，记录里的指针还是原来的。
+bool IsAlive(HUNIT unit);
+
 // 支持库会问 IDE 某个窗口是不是易语言的组件（NAS_IS_EWIN），IDE 只认工程记录里的活动组件。选择夹EX 给出数据时逐个问里面的
 // 组件，不是的就不写进子夹归属。所以把临时组件摆成上下级之前要调用它，让 IDE 也认它们。做不到时返回 false。
 bool RecognizeHosted();
@@ -48,8 +51,12 @@ public:
     Host& operator=(const Host&) = delete;
 
     // data 为空时得到默认的组件。失败返回 0。
-    HUNIT Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::uint32_t form, std::uint32_t id, int width,
-                 int height);
+    //
+    // id 是组件编号，一般不要给：这时每次用一个工程里没有的。有的支持库按窗口和组件的编号记着它创建过的组件，再用同样的编号创建，
+    // 就当成 IDE 在重新创建那一个，会关掉原来的窗口。例如“扩展界面支持库一”，用真的编号创建临时组件，设计器里的那个就没了，
+    // IDE 接着刷新设计器时崩溃。窗口编号要给真的：核心库按它找“数据源”指的组件。
+    HUNIT Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::uint32_t form, int width, int height,
+                 std::uint32_t id = 0);
     // 照设计器打开窗口时的做法，把 Create 创建的组件摆成上下级：先都创建好，再 Nest，最后按创建的先后各 Settle 一次。
     // 支持库这时才认上下级，例如选择夹EX 找出里面的组件各属于哪个子夹，之后两边给出的数据里都有。
     static void Nest(HUNIT unit, HUNIT container);

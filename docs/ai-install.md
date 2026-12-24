@@ -55,7 +55,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -IdeDir "<IdeDir>" 
 
 ### 4. 配置 MCP 客户端
 
-默认地址为 `http://127.0.0.1:19300/mcp`（多开易语言时依次 `+1`）：
+默认地址为 `http://127.0.0.1:19300/mcp`（多开易语言时也只用这一个）：
 
 - **Claude Code**：
   ```powershell
@@ -69,5 +69,5 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -IdeDir "<IdeDir>" 
 
 ### 5. 验证安装
 
-1. 请用户启动易语言 5.95，确认左侧出现“ELinker”页签且“状态”显示运行中与监听端口（如端口非 `19300`，同步更新 MCP URL）。
+1. 请用户启动易语言 5.95，确认左侧出现“ELinker”页签且“状态”显示运行中与监听端口（MCP URL 以设置页“地址”那一行为准，一般就是 `http://127.0.0.1:19300/mcp`；只有它显示的端口不是 `19300` 时才更新，页面另外显示的本易语言自己的端口不用填）。
 2. 若当前会话已加载 `elinker` MCP，调用 `get_current_eide_info` 确认返回正常且 `ide_supported` 为 true（为 false 时调用 `list_pages`，把返回的原因整段转给用户）；没有加载则提示用户重启/重载 AI 工具会话后验证。

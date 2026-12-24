@@ -11,6 +11,7 @@ class Background {
 public:
     ~Background() { Wait(); }
 
+    // 系统建不了线程时抛出 std::system_error，这个工作不会再做。
     void Post(std::function<void()> work);
     // 等已经提交的工作全部做完。不能在工作里调用。
     void Wait();

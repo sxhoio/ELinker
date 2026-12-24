@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <optional>
 #include <string_view>
 
 #include "compile/error.h"
+#include "file_id.h"
 #include "ide/project.h"
 #include "text.h"
 
@@ -145,6 +147,23 @@ std::string CheckEcom(File& file) {
     return "不是完整的易模块";
 }
 
+// 用目录的标识和文件名给互斥体命名：同一个文件不管路径怎么写，名字都一样。已经被别人占住时返回 false。
+// 只看名字在不在，不等待，也不要求拥有它。
+bool Claim(const std::filesystem::path& path, HANDLE& claim) {
+    std::wstring name;
+    if (const auto directory = GetFileId(path.parent_path().wstring())) {
+        wchar_t id[32];
+        swprintf_s(id, L"%08lx-%016llx-", directory->volume, directory->index);
+        name = id + path.filename().wstring();
+    } else {
+        name = path.generic_wstring();  // 没有标识，只比路径。名字里不能有反斜杠
+    }
+    CharLowerW(name.data());
+    claim = CreateMutexW(nullptr, FALSE, (L"Local\\ELinker-" + name).c_str());
+    const DWORD error = GetLastError();
+    return error != ERROR_ALREADY_EXISTS && error != ERROR_ACCESS_DENIED;
+}
+
 }  // namespace
 
 OutputFile::OutputFile(const std::wstring& path, Target target) : target_(target) {
@@ -177,6 +196,12 @@ OutputFile::OutputFile(const std::wstring& path, Target target) : target_(target
     std::error_code ignored;
     if (std::filesystem::is_directory(final_path, ignored)) {
         throw Error("output_path 是一个已有的目录：" + ToUtf8(path_));
+    }
+    HANDLE claim = nullptr;
+    const bool claimed = Claim(final_path, claim);
+    claim_.reset(claim);
+    if (!claimed) {
+        throw Error("没有开始编译：另一个易语言正在编译到同一个文件。请等它完成，或者换一个 output_path。" + ToUtf8(path_));
     }
     if (GetFileAttributesW(path_.c_str()) != INVALID_FILE_ATTRIBUTES) {
         // 先试一下能不能替换，免得编译几分钟之后才发现。

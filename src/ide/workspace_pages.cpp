@@ -104,7 +104,7 @@ Workspace::WriteResult Workspace::AddPage(bool is_class, const std::string& name
         throw Problem("新建时的代码里不能有被屏蔽的流程语句或全角空格，没有新建。请先不带 text 新建，再用 write_page 写入");
     }
 
-    const std::lock_guard lock(write_mutex_);
+    Writing writing(*this, {});
     RequireIdle();
     CheckSession();
     for (const Target& existing : FindPages({})) {
@@ -114,12 +114,12 @@ Workspace::WriteResult Workspace::AddPage(bool is_class, const std::string& name
     }
     main_thread_.Call([] { return project::CheckWritable(), true; });
     WriteResult result;
-    result.backup = Backup();
+    result.backup = writing.Backup();
     RequireIdle();
     const project::AddResult added = MayHaveChanged(
         "页面有没有建出来不确定，重试前先用 list_pages 或请用户看程序树确认",
         [&] {
-            return main_thread_.Call([&] {
+            return writing.Call([&] {
                 project::GetIdentity();    // 不能访问时在碰撤销记录之前就抛出
                 project::UndoPoint point;  // 新建和检查语句要合成一步，见 page_writer.h
                 project::AddResult added = project::AddPage(page);
@@ -136,11 +136,12 @@ Workspace::WriteResult Workspace::AddPage(bool is_class, const std::string& name
     }
     // 页面已经建好。直接用 IDE 交回来的内容算 hash，不再读一次：读的时候 IDE 忙，会被当成新建失败。
     result.hash = PageHash(added.text);
+    writing.Only({{added.id, name, GbkToUtf8(added.text), is_class ? "类" : ""}});
     return result;
 }
 
 Workspace::WriteResult Workspace::DeletePage(const std::string& page, const std::string& base_hash) {
-    const std::lock_guard lock(write_mutex_);
+    Writing writing(*this, {});
     RequireIdle();
     CheckSession();
     const Target target = FindPage(page);
@@ -157,7 +158,7 @@ Workspace::WriteResult Workspace::DeletePage(const std::string& page, const std:
     }
     main_thread_.Call([] { return project::CheckWritable(), true; });
     WriteResult result;
-    result.backup = Backup();
+    result.backup = writing.Backup();
     RequireIdle();
     MayHaveChanged("页面有没有删掉不确定，重试前先用 list_pages 或请用户看程序树确认",
                    [&] { return main_thread_.Call([&] { return project::DeletePage(target.id, expected), true; }); });

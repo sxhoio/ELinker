@@ -1,6 +1,8 @@
 #include "ide_title.h"
 
+#include <algorithm>
 #include <cwctype>
+#include <vector>
 
 namespace {
 
@@ -23,12 +25,15 @@ std::optional<std::wstring> ParseProjectPath(const std::wstring& title,
     }
     start += kSeparator.size();
 
-    // 从最长的候选开始试。
-    for (size_t end = title.rfind(L" ["); end != std::wstring::npos && end > start; end = title.rfind(L" [", end - 1)) {
-        std::wstring path = title.substr(start, end - start);
-        if (file_exists(path)) {
-            return path;
-        }
+    // 从最长的候选开始。
+    std::vector<std::wstring> candidates;
+    size_t end = title.rfind(L"] - ");
+    while (end != std::wstring::npos && (end = title.rfind(L" [", end - 1)) != std::wstring::npos && end > start) {
+        candidates.push_back(title.substr(start, end - start));
     }
-    return std::nullopt;
+    if (candidates.size() == 1) {
+        return candidates[0];
+    }
+    const auto found = std::ranges::find_if(candidates, file_exists);
+    return found != candidates.end() ? std::optional(*found) : std::nullopt;
 }

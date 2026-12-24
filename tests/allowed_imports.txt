@@ -28,7 +28,7 @@ __stdio_common_vsscanf __stdio_common_vswprintf_s __stdio_common_vswscanf _wfope
 
 [api-ms-win-crt-string-l1-1-0.dll]
 isalnum iscntrl isdigit isgraph isprint isspace iswalpha isxdigit strcat strcmp strcpy strcpy_s strcspn strlen
-strncmp _strnicmp strnlen tolower wcscmp _wcsicmp wcslen wcsncmp
+strncmp _strnicmp strnlen tolower wcscmp _wcsicmp _wcsnicmp wcslen wcsncmp
 
 [api-ms-win-crt-time-l1-1-0.dll]
 _gmtime64 strftime _time64
@@ -54,30 +54,34 @@ ImmGetCompositionStringW ImmGetContext ImmReleaseContext
 GetExtendedTcpTable
 
 [kernel32.dll]
-AcquireSRWLockExclusive CloseHandle CompareFileTime CompareStringOrdinal CopyFileW CreateDirectoryW
-CreateEventA CreateEventW CreateFileW CreateMutexW
-CreateToolhelp32Snapshot DeleteCriticalSection DeleteFileW EncodePointer
+AcquireSRWLockExclusive CancelIoEx CloseHandle CompareFileTime CompareStringOrdinal CopyFileW CreateDirectoryW
+CreateEventA CreateEventW CreateFileW CreateMutexW CreateProcessA
+CreateToolhelp32Snapshot DeleteCriticalSection DeleteFileW DuplicateHandle EncodePointer
 EnterCriticalSection FindClose FindFirstFileExW FindFirstFileW FindNextFileW FlsAlloc FlsFree FlsGetValue
-FlsSetValue FlushInstructionCache FormatMessageA FreeLibrary GetCurrentProcess GetCurrentProcessId
-GetCurrentThread GetCurrentThreadId GetEnvironmentVariableW GetExitCodeThread
-GetFileAttributesExW GetFileAttributesW GetFileInformationByHandleEx GetFileSizeEx GetFullPathNameW
+FlsSetValue FlushInstructionCache FormatMessageA FreeEnvironmentStringsW FreeLibrary
+GetCurrentProcess GetCurrentProcessId GetCurrentThread GetCurrentThreadId GetDiskFreeSpaceExW GetEnvironmentStringsW GetEnvironmentVariableW
+GetExitCodeThread
+GetFileAttributesExW GetFileAttributesW GetFileInformationByHandle GetFileInformationByHandleEx GetFileSizeEx GetFullPathNameW
 GetLastError GetLocaleInfoEx GetLocalTime GetLongPathNameW GetModuleFileNameW GetModuleHandleExA
-GetModuleHandleExW GetModuleHandleW GetPrivateProfileStringW GetProcAddress GetProcessHeap GetProcessTimes
+GetModuleHandleExW GetModuleHandleW GetOverlappedResult GetPrivateProfileStringW GetProcAddress GetProcessHeap GetProcessTimes
 GetShortPathNameW GetSystemDirectoryW GetSystemTimeAsFileTime GetThreadContext GetTickCount64 GetVersion GlobalAlloc GlobalFree
 GlobalLock GlobalSize GlobalUnlock HeapAlloc HeapFree InitializeCriticalSection
 InitializeCriticalSectionAndSpinCount InitializeCriticalSectionEx
 InitializeSListHead InterlockedFlushSList IsDebuggerPresent IsProcessorFeaturePresent IsWow64Process
 LCMapStringA LeaveCriticalSection LoadLibraryExW LocalFree lstrlenW MoveFileExW MulDiv
 MultiByteToWideChar OpenProcess Process32FirstW Process32NextW QueryPerformanceCounter
-QueryPerformanceFrequency RaiseException ReadFile ReleaseMutex ReleaseSRWLockExclusive RemoveDirectoryW
+QueryPerformanceFrequency RaiseException ReadFile RegisterWaitForSingleObject ReleaseMutex ReleaseSRWLockExclusive RemoveDirectoryW
 ResumeThread RtlUnwind SetEvent SetFileAttributesW SetFileInformationByHandle SetHandleInformation
 SetLastError SetThreadContext SetThreadPriority SetUnhandledExceptionFilter Sleep
 SleepConditionVariableSRW SuspendThread TerminateProcess TlsAlloc TlsFree TlsGetValue
-TlsSetValue TryAcquireSRWLockExclusive UnhandledExceptionFilter VirtualAlloc
+TlsSetValue TryAcquireSRWLockExclusive UnhandledExceptionFilter UnregisterWaitEx VirtualAlloc
 VirtualFree VirtualProtect VirtualQuery WaitForMultipleObjects WaitForSingleObject WaitForSingleObjectEx
 SystemTimeToFileTime SystemTimeToTzSpecificLocalTime FileTimeToSystemTime
 WakeAllConditionVariable WideCharToMultiByte Wow64DisableWow64FsRedirection Wow64RevertWow64FsRedirection
 WriteFile
+
+[mswsock.dll]
+AcceptEx
 
 [ntdll.dll]
 memcmp
@@ -98,7 +102,7 @@ DefWindowProcW DestroyWindow DrawFocusRect DrawTextW EmptyClipboard EnableWindow
 GetCapture GetCaretPos GetClassInfoW GetClassLongW GetClassNameW GetClientRect GetDC GetDlgCtrlID GetDlgItem
 GetFocus GetGUIThreadInfo GetKeyState GetNextDlgTabItem GetParent GetSysColor GetSysColorBrush
 GetSystemMetrics GetWindow GetWindowDC GetWindowLongW GetWindowRect GetWindowTextLengthW GetWindowTextW
-GetWindowThreadProcessId InflateRect InvalidateRect IsChild IsWindow IsWindowEnabled IsWindowVisible KillTimer LoadCursorW
+GetWindowThreadProcessId InflateRect InternalGetWindowText InvalidateRect IsChild IsHungAppWindow IsWindow IsWindowEnabled IsWindowVisible KillTimer LoadCursorW
 MapWindowPoints MessageBoxA MessageBoxW MoveWindow OpenClipboard PeekMessageA PostMessageA PostMessageW RedrawWindow
 RegisterClassW ReleaseDC SendMessageA SendMessageW SetCaretPos SetClipboardData SetCursor SetFocus SetParent SetTimer
 SetWindowLongW SetWindowPos SetWindowsHookExW SetWindowTextW ShowWindow UnhookWindowsHookEx TrackMouseEvent UnionRect UnregisterClassW
@@ -107,8 +111,8 @@ SetWindowLongW SetWindowPos SetWindowsHookExW SetWindowTextW ShowWindow UnhookWi
 SetWindowTheme
 
 [ws2_32.dll]
-; #1 accept，#2 bind，#3 closesocket，#4 connect，#6 getsockname，#7 getsockopt，#8 htonl，#9 htons，
+; #1 accept，#2 bind，#3 closesocket，#4 connect，#5 getpeername，#6 getsockname，#7 getsockopt，#8 htonl，#9 htons，
 ; #10 ioctlsocket，#13 listen，#14 ntohl，#15 ntohs，#16 recv，#18 select，#19 send，#21 setsockopt，#22 shutdown，
-; #23 socket，#115 WSAStartup，#116 WSACleanup，#151 __WSAFDIsSet
-freeaddrinfo getaddrinfo getnameinfo #1 #2 #3 #4 #6 #7 #8 #9 #10 #13 #14 #15 #16 #18 #19 #21 #22 #23 #115 #116
+; #23 socket，#111 WSAGetLastError，#115 WSAStartup，#116 WSACleanup，#151 __WSAFDIsSet
+WSASocketW freeaddrinfo getaddrinfo getnameinfo #1 #2 #3 #4 #5 #6 #7 #8 #9 #10 #13 #14 #15 #16 #18 #19 #21 #22 #23 #111 #115 #116
 #151

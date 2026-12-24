@@ -263,7 +263,7 @@ forms::Written Workspace::EditForm(const std::string& form, const std::string& h
     if (edits.empty()) {
         throw Problem("edits 不能为空");
     }
-    const std::lock_guard lock(write_mutex_);
+    Writing writing(*this, "改窗口“" + form + "”");
     forms::Written written;
     for (int attempt = 0;; ++attempt) {
         RequireIdle();
@@ -305,7 +305,7 @@ forms::Written Workspace::EditForm(const std::string& form, const std::string& h
             return written;
         }
         main_thread_.Call([] { return project::CheckWritable(), true; });  // 不能写入时不用做备份
-        if (std::string path = Backup(); !path.empty()) {
+        if (std::string path = writing.Backup(); !path.empty()) {
             written.backup = std::move(path);
         }
         RequireIdle();
@@ -314,7 +314,7 @@ forms::Written Workspace::EditForm(const std::string& form, const std::string& h
         change.name = plan.name;
         project::FormChanged changed;
         try {
-            changed = main_thread_.Call([&] { return project::WriteForm(change); });
+            changed = writing.Call([&] { return project::WriteForm(change); });
         } catch (const project::Error& error) {
             // 读完以后用户又改了工程。没有写入，在新内容上重来。
             if (error.reason != Reason::kChanged) {
@@ -324,6 +324,12 @@ forms::Written Workspace::EditForm(const std::string& form, const std::string& h
                 throw project::Error(Reason::kBusy, "用户正在不停地修改工程，没有修改。请稍后再试");
             }
             continue;
+        }
+        // 没有改名也没有删组件时，代码只会多出事件子程序。
+        if (const std::uint32_t assembly = changed.data.assembly_id;
+            changed.references.empty() && plan.removed.empty() && assembly == data.assembly_id) {
+            writing.Only(assembly ? std::vector<Writing::Touched>{{{PageType::kCode, assembly}, GbkToUtf8(changed.data.assembly)}}
+                                  : std::vector<Writing::Touched>());
         }
         DescribeSteps(plan, data, changed.references, written);
         std::ranges::move(changed.notes, std::back_inserter(written.notes));
@@ -343,7 +349,7 @@ forms::Written Workspace::AddForm(const forms::NewForm& form) {
     if (form.width < 0 || form.width > 32767 || form.height < 0 || form.height > 32767) {
         throw Problem("窗口的宽度和高度要在 1 到 32767 之间");
     }
-    const std::lock_guard lock(write_mutex_);
+    Writing writing(*this, "新建窗口“" + form.name + "”");
     std::string backup;
     for (int attempt = 0;; ++attempt) {
         RequireIdle();
@@ -394,7 +400,7 @@ forms::Written Workspace::AddForm(const forms::NewForm& form) {
         }
 
         main_thread_.Call([] { return project::CheckWritable(), true; });
-        if (std::string path = Backup(); !path.empty()) {
+        if (std::string path = writing.Backup(); !path.empty()) {
             backup = std::move(path);
         }
         RequireIdle();
@@ -427,7 +433,7 @@ forms::Written Workspace::AddForm(const forms::NewForm& form) {
 }
 
 forms::Written Workspace::DeleteForm(const std::string& form, const std::string& hash) {
-    const std::lock_guard lock(write_mutex_);
+    Writing writing(*this, {});
     forms::Written written;
     for (int attempt = 0;; ++attempt) {
         RequireIdle();
@@ -437,7 +443,7 @@ forms::Written Workspace::DeleteForm(const std::string& form, const std::string&
         const FormData data = main_thread_.Call([&] { return project::ReadForm(target.id); });
         CheckFormConflict(hash, VersionOf(data), data, nullptr);
         main_thread_.Call([] { return project::CheckWritable(), true; });
-        if (std::string path = Backup(); !path.empty()) {
+        if (std::string path = writing.Backup(); !path.empty()) {
             written.backup = std::move(path);
         }
         RequireIdle();

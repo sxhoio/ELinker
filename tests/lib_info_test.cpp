@@ -5,6 +5,9 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 
@@ -48,7 +51,7 @@ void CheckLibInfo(const LIB_INFO& info) {
     ExpectInt("m_dwLibFormatVer", info.m_dwLibFormatVer, 20000101);
     ExpectText("m_szGuid", info.m_szGuid, "01A29CB16094762F9E0A5F794AF1C2CF");
     ExpectInt("m_nMajorVersion", info.m_nMajorVersion, 1);
-    ExpectInt("m_nMinorVersion", info.m_nMinorVersion, 5);
+    ExpectInt("m_nMinorVersion", info.m_nMinorVersion, 6);
     ExpectInt("m_nBuildNumber", info.m_nBuildNumber, 2);
     ExpectInt("m_nRqSysMajorVer", info.m_nRqSysMajorVer, 5);
     ExpectInt("m_nRqSysMinorVer", info.m_nRqSysMinorVer, 0);
@@ -83,6 +86,49 @@ void CheckLibInfo(const LIB_INFO& info) {
     }
 }
 
+// 扮演 IDE，只有一个主窗口。
+HWND g_frame = nullptr;
+INT WINAPI AnswerPlugin(INT message, DWORD, DWORD) {
+    return message == NES_GET_MAIN_HWND ? reinterpret_cast<INT>(g_frame) : 0;
+}
+
+// IDE 就绪后，日志里有一行版本号和“允许 AI 工具连接”的开关。重复通知时不再写。
+void CheckStartLog(PFN_NOTIFY_LIB notify) {
+    namespace fs = std::filesystem;
+    const DWORD process = GetCurrentProcessId();
+    const fs::path root = fs::temp_directory_path() / ("elinker-lib-info-" + std::to_string(process));
+    const fs::path log = root / "ELinker" / "logs" / "ELinker.log";
+    fs::create_directories(root / "ELinker");
+    SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str());
+    SetEnvironmentVariableW(L"ELINKER_FIRST_PORT", std::to_wstring(20000 + process / 4 % 500 * 20).c_str());
+    g_frame = CreateWindowW(L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+    notify(NL_SYS_NOTIFY_FUNCTION, reinterpret_cast<DWORD>(&AnswerPlugin), 0);
+
+    for (const bool allow : {false, true}) {
+        std::ofstream(root / "ELinker" / "config.json")
+            << R"({"check_updates": false, "allow_connections": )" << (allow ? "true}" : "false}");
+        ExpectInt("NL_IDE_READY", notify(NL_IDE_READY, 0, 0), NR_OK);
+        ExpectInt("NL_IDE_READY again", notify(NL_IDE_READY, 0, 0), NR_OK);
+        notify(NL_UNLOAD_FROM_IDE, 0, 0);  // 会等日志写完
+
+        std::string text;
+        {
+            std::ifstream file(log, std::ios::binary);
+            text.assign(std::istreambuf_iterator<char>(file), {});
+        }
+        const std::u8string line = std::u8string(u8"] ELinker 1.6.0 开始运行，允许 AI 工具连接：") + (allow ? u8"开" : u8"关") + u8"\r\n";
+        const std::string expected(line.begin(), line.end());
+        const std::size_t first = text.find(expected);
+        Report(allow ? "start is logged, connections on" : "start is logged, connections off",
+               first != std::string::npos && first < text.find('\n'));  // 是第一行
+        Report("start is logged once", text.find("] ELinker ") == text.rfind("] ELinker "));
+        fs::remove(log);
+    }
+    DestroyWindow(g_frame);
+    std::error_code ignored;
+    fs::remove_all(root, ignored);
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -103,6 +149,7 @@ int wmain(int argc, wchar_t** argv) {
     if (info) {
         CheckLibInfo(*info);
         Report("GetNewInf returns the same pointer", get_info() == info);
+        CheckStartLog(info->m_pfnNotify);
     }
     Report("FreeLibrary", FreeLibrary(library) != FALSE);
 

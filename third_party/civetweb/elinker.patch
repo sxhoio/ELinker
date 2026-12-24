@@ -1,4 +1,4 @@
-CivetWeb 上游 3309a6ca 上的改动只有下面这些：两个问题、一处减小体积和一处空闲连接的处理。
+CivetWeb 上游 3309a6ca 上的改动只有下面这些：两个问题、一处减小体积、一处空闲连接的处理、一处共用监听和一处工作线程的退出。
 
 1. 停止时会丢掉已接受但还没处理的连接，套接字既不关闭也不断开（上游主分支最新版也有）。
 2. 读超时偶尔要多等一整个超时：等满超时后它再看一次时钟，时钟的读数有十几毫秒的误差，
@@ -11,12 +11,96 @@ CivetWeb 上游 3309a6ca 上的改动只有下面这些：两个问题、一处�
 4. 空闲连接不占工作线程：接受的连接先留在监听线程里，和监听套接字一起等，收到第一个字节才交给
    工作线程。否则两条连上却不发数据的连接就占住两个工作线程，别的请求要等 5 秒以上。
    最多留 32 条，满了关掉最早的；request_timeout_ms 内一个字节都没发的关掉。停止时一起关掉。
+   什么都没发就断开的，直接关掉，不交给工作线程。
 
+5. 和其他进程共用监听：新增 mg_elinker_share，服务启动以后再加一个监听套接字，由几个进程同时接受连接。
+   mg_start 只会自己创建监听，不能接收现成的。这个套接字必须是非阻塞的，由调用方关闭，mg_stop 不关它。
+   一个连接会叫醒所有进程，只有一个接得到，这是正常情况，accept_new_connection 因此返回有没有接到。
+   不能用 accept：即使是非阻塞的，Windows 也是先看有没有连接、再等一个，中间被别的进程接走就会一直等，
+   自己的端口没有反应，也停不下来。所以用 AcceptEx，没有马上接到就取消（elinker_accept_shared）。
+   给 AcceptEx 用的套接字建的时候就不让子进程继承；没装 SP1 的 Windows 7 不认这个标志，退回先建再改。
+   调用方说“先让一让”时，20 毫秒内不看这个套接字，之后再把还没人接的都接过来；
+   期间自己创建的监听和已经接受的连接照常处理。加进来时连一下自己的端口，把监听线程叫醒。
+   同时处理的共用连接不超过 max_connections，满了就让它们留在队列里，每 20 毫秒再看一次，
+   这样总有工作线程留给自己创建的监听。
+   监听线程里的期限都用 GetTickCount64。上游的 mg_get_current_time_ns 是系统时间，用户往回调以后要等很久才到期，
+   共用的监听就一直没人接。
+
+6. 工作线程空闲 5 秒后退出，只留最先的 2 个：num_threads 可以设大一些，忙过以后不会一直占着线程。
+   退出的位置下次需要时再用。
+
+diff --git a/include/civetweb.h b/include/civetweb.h
+index f585df2..927d1a3 100644
+--- a/include/civetweb.h
++++ b/include/civetweb.h
+@@ -449,6 +449,23 @@ CIVETWEB_API struct mg_context *mg_start(const struct mg_callbacks *callbacks,
+                                          const char **configuration_options);
+ 
+ 
++/* ELinker: see elinker.patch. Also accept connections from sock, a listening
++   socket that other processes accept from as well. It has to be non-blocking,
++   and it must stay open until mg_stop() returned; mg_stop() does not close it.
++   Call this at most once for a running server.
++   When a connection arrives while should_yield returns nonzero, the other
++   processes get 20 ms to take it first. should_yield runs in the master
++   thread.
++   Never holds more than max_connections of them at the same time, so the other
++   worker threads always remain available to our own listener. The rest stays in
++   the queue of the shared listener, where any process may take them. */
++CIVETWEB_API void
++mg_elinker_share(struct mg_context *ctx,
++                 uintptr_t sock,
++                 int max_connections,
++                 int (*should_yield)(const struct mg_context *ctx));
++
++
+ /* Stop the web server.
+ 
+    Must be called last, when an application wants to stop the web server and
 diff --git a/src/civetweb.c b/src/civetweb.c
-index 28b040a..79a6ca4 100644
+index 28b040a..dd78ebd 100644
 --- a/src/civetweb.c
 +++ b/src/civetweb.c
-@@ -4510,7 +4510,7 @@ mg_send_http_error_impl(struct mg_connection *conn,
+@@ -535,6 +535,7 @@ mg_static_assert(sizeof(size_t) == 4 || sizeof(size_t) == 8,
+ #include <windows.h>
+ #include <winsock2.h> /* DTL add for SO_EXCLUSIVE */
+ #include <ws2tcpip.h>
++#include <mswsock.h> /* ELinker: AcceptEx */
+ 
+ typedef const char *SOCK_OPT_TYPE;
+ 
+@@ -1954,6 +1955,8 @@ struct socket {
+ 	unsigned char
+ 	    is_optional; /* Shouldn't cause us to exit if we can't bind to it */
+ 	unsigned char in_use; /* 0: invalid, 1: valid, 2: free */
++	unsigned char elinker_shared; /* ELinker: accepted from the listener that is
++	                               * shared with other processes */
+ };
+ 
+ 
+@@ -2496,6 +2499,12 @@ struct mg_context {
+ 	int thread_shutdown_notification_socket; /* to cause poll() in all threads
+ 	                                            to return immediately */
+ 
++	/* ELinker: see elinker.patch. Set by mg_elinker_share(), 0 until then. */
++	volatile uintptr_t elinker_shared;
++	int (*volatile elinker_should_yield)(const struct mg_context *ctx);
++	int elinker_shared_max;
++	volatile ptrdiff_t elinker_shared_count; /* accepted from it, not closed */
++
+ 	/* Server nonce */
+ 	pthread_mutex_t nonce_mutex; /* Protects ssl_ctx, handlers,
+ 	                              * ssl_cert_last_mtime, nonce_count, and
+@@ -2560,6 +2569,8 @@ struct mg_connection {
+ 	int protocol_type;   /* see PROTOCOL_TYPE_*: 0=http/1.x, 1=ws, 2=http/2 */
+ 	int request_state;   /* 0: nothing sent, 1: header partially sent, 2: header
+ 	                     fully sent */
++	int elinker_retired; /* ELinker: the worker exited because it was idle.
++	                      * Protected by thread_mutex. */
+ #if defined(USE_HTTP2)
+ 	struct mg_http2_connection http2;
+ #endif
+@@ -4510,7 +4521,7 @@ mg_send_http_error_impl(struct mg_connection *conn,
  	va_list ap;
  	int has_body;
  
@@ -25,7 +109,7 @@ index 28b040a..79a6ca4 100644
  	char path_buf[UTF8_PATH_MAX];
  	int len, i, page_handler_found, scope, truncated;
  	const char *error_handler = NULL;
-@@ -4560,7 +4560,7 @@ mg_send_http_error_impl(struct mg_connection *conn,
+@@ -4560,7 +4571,7 @@ mg_send_http_error_impl(struct mg_connection *conn,
  			DEBUG_TRACE(
  			    "Recursion when handling error %u - fall back to default",
  			    status);
@@ -34,7 +118,7 @@ index 28b040a..79a6ca4 100644
  		} else {
  			/* Send user defined error pages, if defined */
  			error_handler = conn->dom_ctx->config[ERROR_PAGES];
-@@ -6675,7 +6675,6 @@ pull_all(FILE *fp, struct mg_connection *conn, char *buf, int len)
+@@ -6675,7 +6686,6 @@ pull_all(FILE *fp, struct mg_connection *conn, char *buf, int len)
  {
  	int n, nread = 0;
  	double timeout = -1.0;
@@ -42,7 +126,7 @@ index 28b040a..79a6ca4 100644
  
  	if (conn->dom_ctx->config[REQUEST_TIMEOUT]) {
  		timeout = atoi(conn->dom_ctx->config[REQUEST_TIMEOUT]) / 1000.0;
-@@ -6684,8 +6683,6 @@ pull_all(FILE *fp, struct mg_connection *conn, char *buf, int len)
+@@ -6684,8 +6694,6 @@ pull_all(FILE *fp, struct mg_connection *conn, char *buf, int len)
  		timeout = strtod(config_options[REQUEST_TIMEOUT].default_value, NULL)
  		          / 1000.0;
  	}
@@ -51,7 +135,7 @@ index 28b040a..79a6ca4 100644
  
  	while ((len > 0) && STOP_FLAG_IS_ZERO(&conn->phys_ctx->stop_flag)) {
  		n = pull_inner(fp, conn, buf + nread, len, timeout);
-@@ -6695,13 +6692,9 @@ pull_all(FILE *fp, struct mg_connection *conn, char *buf, int len)
+@@ -6695,13 +6703,9 @@ pull_all(FILE *fp, struct mg_connection *conn, char *buf, int len)
  			}
  			break;
  		} else if (n == -1) {
@@ -68,7 +152,7 @@ index 28b040a..79a6ca4 100644
  			break;
  		} else if (n == 0) {
  			break; /* No more data to read */
-@@ -11494,6 +11487,10 @@ read_message(FILE *fp,
+@@ -11494,6 +11498,10 @@ read_message(FILE *fp,
  			/* Receive error */
  			return -1;
  		}
@@ -79,7 +163,7 @@ index 28b040a..79a6ca4 100644
  
  		/* update clock after every read request */
  		clock_gettime(CLOCK_MONOTONIC, &last_action_time);
-@@ -15170,6 +15167,13 @@ handle_request(struct mg_connection *conn)
+@@ -15170,6 +15178,13 @@ handle_request(struct mg_connection *conn)
  		}
  	}
  
@@ -93,7 +177,7 @@ index 28b040a..79a6ca4 100644
  	/* request not yet handled by a handler or redirect, so the request
  	 * is processed here */
  
-@@ -16505,6 +16509,13 @@ header_val(const struct mg_connection *conn, const char *header)
+@@ -16505,6 +16520,13 @@ header_val(const struct mg_connection *conn, const char *header)
  
  #if defined(MG_EXTERNAL_FUNCTION_log_access)
  #include "external_log_access.inl"
@@ -107,15 +191,48 @@ index 28b040a..79a6ca4 100644
  #elif !defined(NO_FILESYSTEMS)
  
  static void
-@@ -20179,6 +20190,7 @@ consume_socket(struct mg_context *ctx,
+@@ -20172,6 +20194,11 @@ consume_socket(struct mg_context *ctx,
+ 
+ #else /* ALTERNATIVE_QUEUE */
+ 
++/* ELinker: see elinker.patch. Workers beyond the first ones exit after being
++ * idle for some seconds. */
++#define ELINKER_KEEP_WORKERS (2)
++#define ELINKER_RETIRE_SECONDS (5)
++
+ /* Worker threads take accepted socket from the queue */
+ static int
+ consume_socket(struct mg_context *ctx,
+@@ -20179,7 +20206,12 @@ consume_socket(struct mg_context *ctx,
                 int thread_index,
                 int counter_was_preincremented)
  {
+-	(void)thread_index;
 +	int taken = 0; /* ELinker: see elinker.patch */
- 	(void)thread_index;
++	struct timespec retire_at;
++	const uint64_t retire_ns =
++	    mg_get_current_time_ns() + (uint64_t)ELINKER_RETIRE_SECONDS * 1000000000;
++	retire_at.tv_sec = (time_t)(retire_ns / 1000000000);
++	retire_at.tv_nsec = (long)(retire_ns % 1000000000);
  
  	DEBUG_TRACE("%s", "going idle");
-@@ -20196,10 +20208,11 @@ consume_socket(struct mg_context *ctx,
+ 	(void)pthread_mutex_lock(&ctx->thread_mutex);
+@@ -20192,14 +20224,25 @@ consume_socket(struct mg_context *ctx,
+ 	/* If the queue is empty, wait. We're idle at this point. */
+ 	while ((ctx->sq_head == ctx->sq_tail)
+ 	       && (STOP_FLAG_IS_ZERO(&ctx->stop_flag))) {
+-		pthread_cond_wait(&ctx->sq_full, &ctx->thread_mutex);
++		/* ELinker: only the first workers stay for good */
++		if (thread_index < ELINKER_KEEP_WORKERS) {
++			pthread_cond_wait(&ctx->sq_full, &ctx->thread_mutex);
++		} else if ((pthread_cond_timedwait(&ctx->sq_full,
++		                                   &ctx->thread_mutex,
++		                                   &retire_at)
++		            != 0)
++		           && (ctx->sq_head == ctx->sq_tail)) {
++			ctx->worker_connections[thread_index].elinker_retired = 1;
++			break;
++		}
  	}
  
  	/* If we're stopping, sq_head may be equal to sq_tail. */
@@ -128,7 +245,7 @@ index 28b040a..79a6ca4 100644
  
  		DEBUG_TRACE("grabbed socket %d, going busy", sp ? sp->sock : -1);
  
-@@ -20215,7 +20228,7 @@ consume_socket(struct mg_context *ctx,
+@@ -20215,7 +20258,7 @@ consume_socket(struct mg_context *ctx,
  	ctx->idle_worker_thread_count--;
  	(void)pthread_mutex_unlock(&ctx->thread_mutex);
  
@@ -137,7 +254,17 @@ index 28b040a..79a6ca4 100644
  }
  
  
-@@ -20545,8 +20558,21 @@ worker_thread(void *thread_func_param)
+@@ -20478,6 +20521,9 @@ worker_thread_run(struct mg_connection *conn)
+ 			conn->protocol_type = PROTOCOL_TYPE_HTTP1;
+ 			process_new_connection(conn);
+ 		}
++		if (conn->client.elinker_shared) { /* ELinker */
++			mg_atomic_dec(&ctx->elinker_shared_count);
++		}
+ 
+ 		DEBUG_TRACE("%s", "Connection closed");
+ 
+@@ -20545,8 +20591,110 @@ worker_thread(void *thread_func_param)
  
  /* This is an internal function, thus all arguments are expected to be
   * valid - a NULL check is not required. */
@@ -145,29 +272,136 @@ index 28b040a..79a6ca4 100644
 + * thread, until they send their first byte, so idle ones never occupy a
 + * worker. Only the master thread uses this. */
 +#define ELINKER_MAX_PENDING (32)
++#define ELINKER_YIELD_MS (20)
++/* All times are GetTickCount64(). The system time may be set back by the user,
++ * and then a deadline would not be reached for hours. */
 +struct elinker_pending {
 +	struct socket so[ELINKER_MAX_PENDING]; /* oldest first */
-+	uint64_t deadline[ELINKER_MAX_PENDING]; /* ns */
++	uint64_t deadline[ELINKER_MAX_PENDING]; /* ms */
 +	int count;
 +};
 +
 +
++/* Close a connection that is not handed over to a worker. */
  static void
 -accept_new_connection(const struct socket *listener, struct mg_context *ctx)
++elinker_drop(struct mg_context *ctx, const struct socket *so)
++{
++	closesocket(so->sock);
++	if (so->elinker_shared) {
++		mg_atomic_dec(&ctx->elinker_shared_count);
++	}
++}
++
++
++/* Whether another connection from the shared listener may be accepted. */
++static int
++elinker_has_room(const struct mg_context *ctx, const struct elinker_pending *pending)
++{
++	return (pending->count < ELINKER_MAX_PENDING)
++	       && (ctx->elinker_shared_count < ctx->elinker_shared_max);
++}
++
++
++/* Accept from a listener that other processes accept from as well. Never waits,
++ * returns INVALID_SOCKET if there is no connection.
++ * accept() is not enough, even though the listener is non-blocking: Windows
++ * first looks for a connection, then waits for one. If another process takes it
++ * in between, accept() blocks. AcceptEx() can be cancelled. */
++static SOCKET
++elinker_accept_shared(SOCKET listener, struct sockaddr *address, socklen_t *len)
++{
++	char addresses[2 * (sizeof(struct sockaddr_in) + 16)];
++	const DWORD address_size = sizeof(addresses) / 2;
++	DWORD size = 0;
++	OVERLAPPED overlapped;
++	BOOL ok;
++	/* Not inheritable from the start: another thread may be starting a program.
++	 * Windows 7 without SP1 does not know this flag. There, the caller makes it
++	 * not inheritable, as it does for accept(). */
++	SOCKET sock = WSASocketW(AF_INET,
++	                         SOCK_STREAM,
++	                         IPPROTO_TCP,
++	                         NULL,
++	                         0,
++	                         WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
++
++	if (sock == INVALID_SOCKET) {
++		sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++	}
++	if (sock == INVALID_SOCKET) {
++		return INVALID_SOCKET;
++	}
++	memset(&overlapped, 0, sizeof(overlapped));
++	overlapped.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
++	ok = (overlapped.hEvent != NULL)
++	     && AcceptEx(listener,
++	                 sock,
++	                 addresses,
++	                 0,
++	                 address_size,
++	                 address_size,
++	                 &size,
++	                 &overlapped);
++	if (!ok && (overlapped.hEvent != NULL)
++	    && (WSAGetLastError() == ERROR_IO_PENDING)) {
++		/* Has no effect if there was a connection. */
++		(void)CancelIoEx((HANDLE)listener, &overlapped);
++		ok = GetOverlappedResult((HANDLE)listener, &overlapped, &size, TRUE);
++	}
++	if (overlapped.hEvent != NULL) {
++		CloseHandle(overlapped.hEvent);
++	}
++	if (!ok
++	    || (setsockopt(sock,
++	                   SOL_SOCKET,
++	                   SO_UPDATE_ACCEPT_CONTEXT,
++	                   (const char *)&listener,
++	                   sizeof(listener))
++	        != 0)
++	    || (getpeername(sock, address, len) != 0)) {
++		closesocket(sock);
++		return INVALID_SOCKET;
++	}
++	return sock;
++}
++
++
++/* ELinker: returns 0 if there was no connection to accept. This is normal for
++ * the shared listener: another process was faster. */
++static int
 +accept_new_connection(const struct socket *listener,
 +                      struct mg_context *ctx,
 +                      struct elinker_pending *pending)
  {
  	struct socket so;
  	char src_addr[IP_ADDR_STR_LEN];
-@@ -20628,7 +20654,22 @@ accept_new_connection(const struct socket *listener, struct mg_context *ctx)
+@@ -20556,8 +20704,11 @@ accept_new_connection(const struct socket *listener, struct mg_context *ctx)
+ #endif
+ 	memset(&so, 0, sizeof(so));
+ 
+-	if ((so.sock = accept(listener->sock, &so.rsa.sa, &len))
+-	    == INVALID_SOCKET) {
++	so.sock = listener->elinker_shared
++	              ? elinker_accept_shared(listener->sock, &so.rsa.sa, &len)
++	              : accept(listener->sock, &so.rsa.sa, &len);
++	if (so.sock == INVALID_SOCKET) {
++		return 0;
+ 	} else if (check_acl(ctx, &so.rsa) != 1) {
+ 		sockaddr_to_string(src_addr, sizeof(src_addr), &so.rsa);
+ 		mg_cry_ctx_internal(ctx,
+@@ -20628,7 +20779,50 @@ accept_new_connection(const struct socket *listener, struct mg_context *ctx)
  		set_non_blocking_mode(so.sock);
  
  		so.in_use = 0;
 -		produce_socket(ctx, &so);
 +		/* ELinker: see elinker.patch */
++		so.elinker_shared = listener->elinker_shared;
++		if (so.elinker_shared) {
++			mg_atomic_inc(&ctx->elinker_shared_count);
++		}
 +		if (pending->count == ELINKER_MAX_PENDING) {
-+			closesocket(pending->so[0].sock);
++			elinker_drop(ctx, &pending->so[0]);
 +			pending->count--;
 +			memmove(pending->so,
 +			        pending->so + 1,
@@ -178,24 +412,51 @@ index 28b040a..79a6ca4 100644
 +		}
 +		pending->so[pending->count] = so;
 +		pending->deadline[pending->count] =
-+		    mg_get_current_time_ns()
-+		    + (uint64_t)atoi(ctx->dd.config[REQUEST_TIMEOUT]) * 1000000;
++		    GetTickCount64() + (uint64_t)atoi(ctx->dd.config[REQUEST_TIMEOUT]);
 +		pending->count++;
++	}
++	return 1;
++}
++
++
++CIVETWEB_API void
++mg_elinker_share(struct mg_context *ctx,
++                 uintptr_t sock,
++                 int max_connections,
++                 int (*should_yield)(const struct mg_context *ctx))
++{
++	const struct sockaddr_in *own = &ctx->listening_sockets[0].lsa.sin;
++	SOCKET wake;
++
++	ctx->elinker_should_yield = should_yield;
++	ctx->elinker_shared_max = max_connections;
++	ctx->elinker_shared = sock;
++
++	/* The master thread is still waiting without this socket. Connecting to
++	 * our own port wakes it up. */
++	wake = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++	if (wake != INVALID_SOCKET) {
++		set_close_on_exec(wake, NULL, ctx);
++		(void)connect(wake, (const struct sockaddr *)own, sizeof(*own));
++		closesocket(wake);
  	}
  }
  
-@@ -20637,7 +20678,9 @@ static void
+@@ -20637,7 +20831,12 @@ static void
  master_thread_run(struct mg_context *ctx)
  {
  	struct mg_workerTLS tls;
 -	struct mg_pollfd *pfd;
 +	/* ELinker: see elinker.patch */
-+	struct mg_pollfd pfd[FD_SETSIZE]; /* we have one listening socket */
++	struct mg_pollfd pfd[FD_SETSIZE]; /* we have two listening sockets */
 +	struct elinker_pending pending;
++	struct socket shared;     /* the listener shared with other processes */
++	uint64_t yield_until = 0; /* ms. Until then, leave its connections to the
++	                           * other processes. 0: not yielding */
  	unsigned int i;
  	unsigned int workerthreadcount;
  
-@@ -20713,39 +20756,78 @@ master_thread_run(struct mg_context *ctx)
+@@ -20713,41 +20912,114 @@ master_thread_run(struct mg_context *ctx)
  	ctx->start_time = time(NULL);
  
  	/* Server accept loop */
@@ -203,12 +464,15 @@ index 28b040a..79a6ca4 100644
 +	/* ELinker: see elinker.patch. Besides the listening sockets, wait for the
 +	 * pending connections. Only wake up early to drop the oldest of them. */
 +	pending.count = 0;
++	memset(&shared, 0, sizeof(shared));
++	shared.elinker_shared = 1;
  	while (STOP_FLAG_IS_ZERO(&ctx->stop_flag)) {
 -		for (i = 0; i < ctx->num_listening_sockets; i++) {
 +		const unsigned int listeners = ctx->num_listening_sockets;
++		unsigned int count, shared_index = 0;
 +		int wait_ms = SOCKET_TIMEOUT_QUANTUM;
 +		int j, kept = 0;
-+		uint64_t now;
++		uint64_t now, wake_at = yield_until;
 +
 +		for (i = 0; i < listeners; i++) {
  			pfd[i].fd = ctx->listening_sockets[i].sock;
@@ -239,7 +503,6 @@ index 28b040a..79a6ca4 100644
 -				if (STOP_FLAG_IS_ZERO(&ctx->stop_flag)
 -				    && (pfd[i].revents & POLLIN)) {
 -					accept_new_connection(&ctx->listening_sockets[i], ctx);
--				}
 +		pfd[listeners].fd = ctx->thread_shutdown_notification_socket;
 +		pfd[listeners].events = POLLIN;
 +
@@ -247,35 +510,47 @@ index 28b040a..79a6ca4 100644
 +			pfd[listeners + 1 + j].fd = pending.so[j].sock;
 +			pfd[listeners + 1 + j].events = POLLIN;
 +		}
-+		if (pending.count > 0) {
-+			now = mg_get_current_time_ns();
-+			wait_ms = (pending.deadline[0] > now)
-+			              ? (int)((pending.deadline[0] - now) / 1000000) + 1
-+			              : 0;
++		count = listeners + 1 + pending.count;
++		shared.sock = (SOCKET)ctx->elinker_shared;
++		if ((shared.sock != 0) && (yield_until == 0)) {
++			shared_index = count++;
++			pfd[shared_index].fd = shared.sock;
++			pfd[shared_index].events = POLLIN;
++		}
++		if ((pending.count > 0)
++		    && ((wake_at == 0) || (pending.deadline[0] < wake_at))) {
++			wake_at = pending.deadline[0];
++		}
++		if (wake_at != 0) {
++			now = GetTickCount64();
++			wait_ms = (wake_at > now) ? (int)(wake_at - now) + 1 : 0;
 +		}
 +
 +		/* The result is not needed: revents is only set for ready sockets. */
-+		(void)mg_poll(pfd,
-+		              listeners + 1 + pending.count,
-+		              wait_ms,
-+		              &(ctx->stop_flag));
++		(void)mg_poll(pfd, count, wait_ms, &(ctx->stop_flag));
 +		if (!STOP_FLAG_IS_ZERO(&ctx->stop_flag)) {
 +			break;
 +		}
 +
-+		/* Hand over connections with data (or closed by the peer). */
-+		now = mg_get_current_time_ns();
++		/* Hand over connections with data. If the peer closed it without
++		 * sending anything, there is nothing to do for a worker. */
++		now = GetTickCount64();
 +		for (j = 0; j < pending.count; j++) {
 +			if (pfd[listeners + 1 + j].revents & POLLIN) {
-+				produce_socket(ctx, &pending.so[j]);
++				char byte;
++				if (recv(pending.so[j].sock, &byte, 1, MSG_PEEK) > 0) {
++					produce_socket(ctx, &pending.so[j]);
++				} else {
++					elinker_drop(ctx, &pending.so[j]);
+ 				}
 +			} else if (pending.deadline[j] <= now) {
-+				closesocket(pending.so[j].sock);
++				elinker_drop(ctx, &pending.so[j]);
 +			} else {
 +				pending.so[kept] = pending.so[j];
 +				pending.deadline[kept] = pending.deadline[j];
 +				kept++;
- 			}
- 		}
++			}
++		}
 +		pending.count = kept;
 +
 +		for (i = 0; i < listeners; i++) {
@@ -285,20 +560,41 @@ index 28b040a..79a6ca4 100644
 +			 * Therefore, we're checking pfd[i].revents & POLLIN, not
 +			 * pfd[i].revents == POLLIN. */
 +			if (pfd[i].revents & POLLIN) {
-+				accept_new_connection(&ctx->listening_sockets[i],
-+				                      ctx,
-+				                      &pending);
++				(void)accept_new_connection(&ctx->listening_sockets[i],
++				                            ctx,
++				                            &pending);
 +			}
 +		}
-+	}
 +
++		/* The shared listener. Our own one is served while we yield. */
++		if ((yield_until != 0) && (yield_until <= now)) {
++			/* Nobody else took these, so do not yield for each of them. */
++			yield_until = 0;
++			while (elinker_has_room(ctx, &pending)
++			       && accept_new_connection(&shared, ctx, &pending)) {
++			}
++		} else if ((shared_index != 0)
++		           && (pfd[shared_index].revents & POLLIN)) {
++			/* Without room, look again after 20 ms: a worker may have become
++			 * free, or another process took the connection. */
++			if (!elinker_has_room(ctx, &pending)
++			    || ctx->elinker_should_yield(ctx)) {
++				yield_until = now + ELINKER_YIELD_MS;
++			} else {
++				(void)accept_new_connection(&shared, ctx, &pending);
+ 			}
+ 		}
+ 	}
+ 
 +	/* ELinker: connections still waiting for their first byte */
 +	for (i = 0; i < (unsigned int)pending.count; i++) {
 +		closesocket(pending.so[i].sock);
- 	}
- 
++	}
++
  	/* Here stop_flag is 1 - Initiate shutdown. */
-@@ -20878,6 +20960,11 @@ free_context(struct mg_context *ctx)
+ 	DEBUG_TRACE("%s", "stopping workers");
+ 
+@@ -20878,6 +21150,11 @@ free_context(struct mg_context *ctx)
  #else
  	(void)pthread_cond_destroy(&ctx->sq_empty);
  	(void)pthread_cond_destroy(&ctx->sq_full);
@@ -310,3 +606,46 @@ index 28b040a..79a6ca4 100644
  	mg_free(ctx->squeue);
  #endif
  
+@@ -21155,7 +21432,14 @@ mg_socketpair(int *sockA, int *sockB)
+ static int
+ mg_start_worker_thread(struct mg_context *ctx, int only_if_no_idle_threads)
+ {
+-	const unsigned int i = ctx->spawned_worker_threads;
++	unsigned int i;
++	/* ELinker: see elinker.patch. Take the place of a worker that exited. */
++	(void)pthread_mutex_lock(&ctx->thread_mutex);
++	for (i = 0; (i < ctx->spawned_worker_threads)
++	            && !ctx->worker_connections[i].elinker_retired;
++	     i++) {
++	}
++	(void)pthread_mutex_unlock(&ctx->thread_mutex);
+ 	if (i >= ctx->cfg_max_worker_threads) {
+ 		return -1; /* Oops, we hit our worker-thread limit!  No more worker
+ 		              threads, ever! */
+@@ -21178,15 +21462,24 @@ mg_start_worker_thread(struct mg_context *ctx, int only_if_no_idle_threads)
+ 	                                    up */
+ 	(void)pthread_mutex_unlock(&ctx->thread_mutex);
+ 
++	const int replaced = i < ctx->spawned_worker_threads;
++	if (replaced) {
++		mg_join_thread(ctx->worker_threadids[i]); /* already returning */
++		ctx->worker_threadids[i] = 0;
++		memset(&ctx->worker_connections[i], 0, sizeof(ctx->worker_connections[i]));
++	}
+ 	ctx->worker_connections[i].phys_ctx = ctx;
+ 	int ret = mg_start_thread_with_id(worker_thread,
+ 	                                  &ctx->worker_connections[i],
+ 	                                  &ctx->worker_threadids[i]);
+ 	if (ret == 0) {
+-		ctx->spawned_worker_threads++; /* note that we've filled another slot in
+-		                                  the table */
++		if (!replaced) {
++			ctx->spawned_worker_threads++; /* note that we've filled another slot
++			                                  in the table */
++		}
+ 		DEBUG_TRACE("Started worker_thread #%i", ctx->spawned_worker_threads);
+ 	} else {
++		ctx->worker_connections[i].elinker_retired = replaced;
+ 		(void)pthread_mutex_lock(&ctx->thread_mutex);
+ 		ctx->idle_worker_thread_count--; /* whoops, roll-back on error */
+ 		(void)pthread_mutex_unlock(&ctx->thread_mutex);

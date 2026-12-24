@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -46,6 +47,11 @@ const std::string& Enable();
 // IDE 的“有工程”标志在打开过程中就已经是 1，不能用来判断。
 // frame 是窗口过程的栈帧，也就是保存的 EBP 所在的位置。
 void NoteCallStack(void* const* frame);
+
+// 出过严重错误（例如访问违规）以后，IDE 的内存可能已经损坏，对工程的访问一律抛 kDisabled，连读取也不行，
+// 原因和恢复的办法见 recovery.h。返回出错时打开的是哪一次的工程，没有出过错时为空。可以在任意线程调用。
+struct Identity;
+std::optional<Identity> CrashedIn();
 
 // 数值和官方 FN_GET_ACTIVE_WND_TYPE 的返回值相同。
 enum class PageType : std::uint32_t {
@@ -112,21 +118,52 @@ struct Identity {
 };
 Identity GetIdentity();
 
-// 工程在内存里的完整映像，内容和存盘得到的 .e 文件等价，包含没保存的改动。可以在任意线程使用和销毁。
+// 两次取到的相同，就说明中间没有人改过工程，用来省掉重复的读取。IDE 没有修改计数，所以看撤销记录：位置和最近的内容。
+// 不进撤销记录的改动（例如增减支持库）只在第一次时看得出来。取的时候只读固定的几处，不检查现在能不能访问，
+// 出过严重错误时除外。
+struct ChangeMark {
+    std::uint32_t position;
+    std::uint32_t recent;  // 最近一段撤销记录的哈希
+    bool forced;           // 有过不能撤销的改动
+    bool encrypted;        // 工程有密码
+    bool operator==(const ChangeMark&) const = default;
+};
+ChangeMark GetChangeMark();
+
+// 看得出存没存过盘的几样。同一次打开里，path 或 position 变了，或者 forced 从有变成没有，中间就一定存过盘；都没变时说不准：
+// 撤销回上次存盘的位置再存一次，这里看不出来。
+struct SaveMark {
+    std::string path;            // 源文件完整路径，还没存过盘时为空
+    std::uint32_t position = 0;  // 上次存盘时的撤销位置
+    bool forced = false;         // IDE 的“强制视为已修改”，存盘时清掉
+};
+// 只读固定的几处，不检查现在能不能访问，出过严重错误时除外。
+SaveMark GetSaveMark();
+// 出严重错误的那一刻记下的。没有出过错时为空。可以在任意线程调用。
+std::optional<SaveMark> SaveMarkAtCrash();
+
+// 工程在内存里的完整映像，包含没保存的改动。bytes 后面接上 tail 就是一个完整的 .e 文件。可以在任意线程使用和销毁。
 class Image {
 public:
-    explicit Image(HGLOBAL memory);  // 接管 memory。内容不是完整的工程时抛 Error
+    // 接管 memory。内容不是完整的工程时抛 Error。page 是打开这个文件时显示的程序集，0 表示不指定。
+    explicit Image(HGLOBAL memory, std::uint32_t page = 0);
     ~Image();
     Image(Image&& other) noexcept;
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;
 
     std::string_view bytes() const { return bytes_; }
+    const std::string& tail() const { return tail_; }
 
 private:
     HGLOBAL memory_;
     std::string_view bytes_;
+    std::string tail_;
 };
+
+// 导出到内存时，IDE 不写“打开着哪些页”。少了这一段，文件里的内容是全的，但打开以后右边一片空白、标题里也没有工程名，
+// 看起来就像打开了一个空白工程。所以在结束段 end 前面补上一段：打开程序集 page。返回补好的这两段。
+std::string OpenPageTail(std::string_view end, std::uint32_t page);
 
 // 导出当前工程。不改变工程路径和“已修改”状态，也不写磁盘；写文件由调用者在其他线程做。
 // 得到的内容没有加密，所以工程有密码时抛 kUnsupported，要改用 SaveEncrypted。

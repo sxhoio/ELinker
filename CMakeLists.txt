@@ -46,12 +46,15 @@ add_library(core STATIC
     src/compile/diagnostics.cpp
     src/compile/ide_run.cpp
     src/compile/link_actions.cpp
+    src/compile/linker.cpp
     src/compile/output_file.cpp
     src/compile/prompts.cpp
+    src/compile_job.cpp
     src/compile_tool.cpp
     src/export_files.cpp
     src/export_text.cpp
     src/export_tool.cpp
+    src/file_id.cpp
     src/form_tool.cpp
     src/form_tool_edit.cpp
     src/form_tool_text.cpp
@@ -78,6 +81,7 @@ add_library(core STATIC
     src/ide/project_save.cpp
     src/ide/record_format.cpp
     src/ide/record_store.cpp
+    src/ide/recovery.cpp
     src/ide/rename.cpp
     src/ide/workspace.cpp
     src/ide/workspace_forms.cpp
@@ -87,17 +91,22 @@ add_library(core STATIC
     src/ide/workspace_save.cpp
     src/ide_info.cpp
     src/ide_title.cpp
+    src/instances.cpp
+    src/line_diff.cpp
     src/line_regex.cpp
+    src/local_http.cpp
     src/main_thread.cpp
     src/mcp.cpp
     src/mcp_service.cpp
     src/module_tool.cpp
     src/page_tool.cpp
+    src/project_router.cpp
     src/quiet_trees.cpp
     src/record_tool.cpp
     src/save_tool.cpp
     src/settings_page.cpp
     src/settings_tab.cpp
+    src/shared_port.cpp
     src/text.cpp
     src/theme.cpp
     src/tool_support.cpp
@@ -129,7 +138,14 @@ add_executable(core_test
 target_link_libraries(core_test PRIVATE core detours)
 add_test(NAME core COMMAND core_test)
 
-foreach(name code_text command_tool export form_tool line_regex module_tool page_tool record_tool save_tool)
+# 几个进程共用一个端口，互相转发请求。
+foreach(name shared_port project_router)
+    add_executable(${name}_test tests/${name}_test.cpp)
+    target_link_libraries(${name}_test PRIVATE core detours)  # 拦住系统函数，装成某一步很慢的电脑
+    add_test(NAME ${name} COMMAND ${name}_test)
+endforeach()
+
+foreach(name code_text command_tool compile_tool entries export form_tool form_units line_diff line_regex module_tool page_tool record_tool recovery save_tool)
     add_executable(${name}_test tests/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE core)
     add_test(NAME ${name} COMMAND ${name}_test)
@@ -163,5 +179,5 @@ add_executable(plugin_test tests/plugin_test.cpp)
 target_link_libraries(plugin_test PRIVATE epl_sdk json civetweb comctl32 detours shell32)
 add_test(NAME plugin COMMAND plugin_test "$<TARGET_FILE:ELinker>")
 
-# 几个测试都会占用 19300 起的端口，不能同时跑。
-set_tests_properties(core plugin PROPERTIES RUN_SERIAL TRUE TIMEOUT 240)
+# 这几个测试要量耗时，不和别的测试同时跑。
+set_tests_properties(core compile_tool plugin project_router shared_port PROPERTIES RUN_SERIAL TRUE TIMEOUT 240)

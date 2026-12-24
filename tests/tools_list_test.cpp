@@ -7,6 +7,7 @@
 #include <sstream>
 
 #include "check.h"
+#include "project_router.h"
 #include "tools.h"
 
 using nlohmann::json;
@@ -49,7 +50,7 @@ constexpr Expected kTools[] = {
     {"add_form", "like name* text", 'w'},
     {"delete_form", "form* form_hash*", 'd'},
     {"save_project", "expected_project_path", 'w'},
-    {"compile", "output_path* static target", 'w'},
+    {"compile", "compile_id output_path static target", 'w'},
     {"search_commands", "library limit query*", 'r'},
     {"export_project", "folder_path*", 'w'},
 };
@@ -105,7 +106,7 @@ int wmain(int argc, wchar_t** argv) {
     while (instructions.ends_with('\n')) instructions.pop_back();
 
     MainThread main_thread(nullptr, std::chrono::milliseconds(100));
-    McpHandler handler(MakeTools(main_thread), [](const std::string&, const std::string&) {});
+    McpHandler handler(ProjectRouter::AddParameter(MakeTools(main_thread)), [](const std::string&, const std::string&) {});
 
     const json initialized = Request(handler,
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})");
@@ -117,7 +118,10 @@ int wmain(int argc, wchar_t** argv) {
         const json& tool = tools[i];
         const Expected& expected = kTools[i];
         const std::string name = tool.at("name");
-        const std::string parameters = Describe(tool.at("inputSchema"));
+        // project 是统一加上的，每个工具都有，都不是必填。文档里单独说明，不在每一行重复。
+        json schema = tool.at("inputSchema");
+        CHECK(schema.at("properties").erase("project") == 1);
+        const std::string parameters = Describe(schema);
         const json& annotations = tool.at("annotations");
         const bool matches = name == expected.name && parameters == expected.parameters &&
                         annotations.at("readOnlyHint") == (expected.kind == 'r') &&

@@ -9,6 +9,7 @@
 #include "ide.h"
 #include "ide/project.h"
 #include "ide_info.h"
+#include "instances.h"
 #include "module.h"
 #include "text.h"
 #include "version.h"
@@ -43,6 +44,19 @@ constexpr COLORREF kRunningColor = RGB(0, 128, 0);
 
 std::wstring Url(int port) {
     return L"http://127.0.0.1:" + std::to_wstring(port) + L"/mcp";
+}
+
+// 地址下面的一行：这个 IDE 自己的地址。用不了共用端口时，说明原因和改用的端口。
+std::wstring PortNote(const ServiceStatus& status) {
+    using shared_port::Problem;
+    const std::wstring shared = std::to_wstring(instances::SharedPort());
+    const std::wstring instead = L"，改用 " + std::to_wstring(status.port);
+    switch (status.problem) {
+        case Problem::kOccupied: return shared + L" 被旧版 ELinker 或别的程序占用" + instead;
+        case Problem::kJoining: return L"正在加入 " + shared + L"，先用 " + std::to_wstring(status.port);
+        case Problem::kRefused: return L"没能和其他易语言共用 " + shared + instead;
+        default: return L"只连这个 IDE：" + Url(status.own_port);
+    }
 }
 
 HMENU ControlId(int id) {
@@ -454,9 +468,7 @@ void SettingsPage::RefreshStatus() {
         case State::kNoPort: SetText(service_text_, L"未启动，端口都被占用"); break;
     }
     SetText(address_text_, running ? Url(status.port) : L"无");
-    SetText(port_note_, running && status.port != McpService::kFirstPort
-                            ? std::to_wstring(McpService::kFirstPort) + L" 被占用，改用 " + std::to_wstring(status.port)
-                            : L"");
+    SetText(port_note_, running ? PortNote(status) : L"");
 
     std::wstring client = L"无";
     if (!status.client.empty()) {
@@ -479,9 +491,9 @@ void SettingsPage::RefreshStatus() {
 
 void SettingsPage::RefreshAccess() {
     const ServiceStatus status = service_.Status();
-    const int port = status.port != 0 ? status.port : McpService::kFirstPort;
-    // 端口不同名字也不同，这样几个 IDE 可以同时配置。
-    const std::wstring name = port == McpService::kFirstPort ? L"elinker" : L"elinker-" + std::to_wstring(port);
+    const int port = status.port != 0 ? status.port : instances::SharedPort();
+    // 用不了共用端口时换个名字，不覆盖已经配好的。
+    const std::wstring name = port == instances::SharedPort() ? L"elinker" : L"elinker-" + std::to_wstring(port);
 
     const LRESULT tool = SendMessageW(tool_, CB_GETCURSEL, 0, 0);
     SetText(hint_, tool == 2 ? L"加到 AI 工具的 MCP 配置里：" : L"在终端执行一次：");
@@ -825,6 +837,11 @@ LRESULT SettingsPage::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             } else if (IsLink(control) && HIWORD(wparam) == BN_CLICKED) {  // 双击时还会再通知一次，不能打开两遍
                 OpenInShell(control == home_ ? kHomeUrl : kReleasesUrl);
             }
+            return 0;
+        case WM_DESTROY:
+            // 提示条是弹出窗口，系统把它的所有者设成 IDE 主窗口，不会随页面一起销毁。留着的话，
+            // 用户取消勾选 ELinker 以后，它收到消息就跳进已经卸载的代码，IDE 直接退出。
+            DestroyWindow(tooltip_);
             return 0;
         case WM_NCDESTROY:
             // 可能是我们自己销毁，也可能是 IDE 退出时随工作夹一起销毁。

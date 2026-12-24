@@ -40,13 +40,13 @@ std::vector<PropertyValue> TryRead(const LIB_DATA_TYPE_INFO& type, const std::ve
     return code == 0 ? values : std::vector<PropertyValue>();
 }
 
-// 设计器里的活动组件，没有时返回 0。
+// 设计器里的活动组件，没有或者已经不在了时返回 0。
 HUNIT ActiveUnit(const void* form, std::uint32_t id, std::uint32_t type) {
     const FormRecords records(form);
     for (std::uint32_t i = 0; i < records.count; ++i) {
         form_format::Item item;
         if (records.ids[i] == id && form_format::Parse(records.at(i), item) && item.type == type) {
-            return item.live;
+            return IsAlive(item.live) ? item.live : 0;
         }
     }
     return 0;
@@ -294,7 +294,7 @@ void PropertyReader::Read(int budget_ms) {
             }
             const std::vector<PropertyValue> values = TryRead(*type, kind.properties, [&] {
                 const HUNIT active = live && unit.live ? ActiveUnit(form, unit.id, kind.type) : 0;
-                return active ? active : host.Create(*type, unit.data, data_.id, unit.id, unit.width, unit.height);
+                return active ? active : host.Create(*type, unit.data, data_.id, unit.width, unit.height);
             });
             if (values.size() == kind.properties.size()) {
                 found_[unit.key] = Pack(values, unit.data);

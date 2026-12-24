@@ -185,7 +185,8 @@ struct Workspace::PreparedRename {
 };
 
 // 读取所有相关的页，并做好写入前的检查和备份。
-Workspace::PreparedRename Workspace::PrepareRename(std::vector<NameChange> changes, bool dry_run, bool keep_dll_entry) {
+Workspace::PreparedRename Workspace::PrepareRename(Writing& writing, std::vector<NameChange> changes, bool dry_run,
+                                                    bool keep_dll_entry) {
     PreparedRename prepared{{std::move(changes), {}, main_thread_.Call(project::GetEditState), dry_run, keep_dll_entry, true}, {}, {}};
     // 参数、局部变量和程序集变量只有自己那一页会用到。
     const NameChange first = prepared.request.changes.front();
@@ -207,14 +208,23 @@ Workspace::PreparedRename Workspace::PrepareRename(std::vector<NameChange> chang
     }
     if (!dry_run) {
         main_thread_.Call([] { return project::CheckWritable(), true; });  // 不能写入时不用做备份
-        prepared.backup = Backup();
+        prepared.backup = writing.Backup();
         RequireIdle();
     }
     return prepared;
 }
 
-Workspace::Renamed Workspace::Summarize(const PreparedRename& prepared, const project::RenameOutcome& outcome,
+Workspace::Renamed Workspace::Summarize(Writing& writing, const PreparedRename& prepared, const project::RenameOutcome& outcome,
                                         const Target& page) {
+    if (prepared.request.changes.front().kind != NameKind::kAssembly) {  // 改它的时候页名也变了
+        std::vector<Writing::Touched> touched;
+        for (std::size_t i = 0; i < prepared.request.pages.size(); ++i) {
+            const project::PageId id = prepared.request.pages[i].id;
+            touched.push_back({id, prepared.names[i],
+                               id.type == PageType::kConstant ? std::string() : GbkToUtf8(outcome.texts[i])});
+        }
+        writing.Only(std::move(touched));
+    }
     Renamed renamed;
     renamed.page = page.name;
     renamed.unclear = outcome.unclear;
@@ -265,7 +275,7 @@ Workspace::Renamed Workspace::Summarize(const PreparedRename& prepared, const pr
 
 Workspace::Renamed Workspace::Rename(const NameRef& what, const std::string& new_name, bool dry_run) {
     const std::string new_gbk = checks::Name(new_name);
-    const std::lock_guard lock(write_mutex_);
+    Writing writing(*this, {});
     for (int attempt = 0;; ++attempt) {
         RequireIdle();
         CheckSession();
@@ -325,10 +335,10 @@ Workspace::Renamed Workspace::Rename(const NameRef& what, const std::string& new
         change.old_name = checks::Gbk(old_name, "名称");
         CheckLibraries(main_thread_, change, page.is_class);
 
-        const PreparedRename prepared = PrepareRename({change}, dry_run, true);
+        const PreparedRename prepared = PrepareRename(writing, {change}, dry_run, true);
         project::RenameOutcome outcome;
         try {
-            outcome = main_thread_.Call([&] { return project::Rename(prepared.request); });
+            outcome = writing.Call([&] { return project::Rename(prepared.request); });
         } catch (const project::Error& error) {
             // 读完以后用户又改了工程。没有写入，在新内容上重来。
             if (error.reason != project::Error::Reason::kChanged) {
@@ -339,7 +349,7 @@ Workspace::Renamed Workspace::Rename(const NameRef& what, const std::string& new
             }
             continue;
         }
-        Renamed renamed = Summarize(prepared, outcome, page);
+        Renamed renamed = Summarize(writing, prepared, outcome, page);
         for (std::size_t i = 0; i < prepared.request.pages.size(); ++i) {
             if (!dry_run && prepared.request.pages[i].id == page.id) {
                 const std::string after = ToText(outcome.texts[i]);
@@ -432,8 +442,8 @@ void Workspace::FindRenames(const Target& page, const std::string& page_text, It
     edit.text = GbkToUtf8(replaced);
 }
 
-bool Workspace::WriteRenamed(const Target& page, const std::string& old_raw, const ItemEdit& edit, bool dry_run,
-                             WriteResult& result, std::string& written) {
+bool Workspace::WriteRenamed(Writing& writing, const Target& page, const std::string& old_raw, const ItemEdit& edit,
+                             bool dry_run, WriteResult& result, std::string& written) {
     const std::string old_text = ToText(old_raw);
     // 假设名称已经改好，看其余的改动能不能写入。
     std::string item = JoinLines(code_text::Lines(old_text), edit.first_line, edit.last_line);
@@ -450,7 +460,7 @@ bool Workspace::WriteRenamed(const Target& page, const std::string& old_raw, con
         throw Problem(problem + "。没有修改");
     }
 
-    PreparedRename prepared = PrepareRename(edit.changes, dry_run, false);
+    PreparedRename prepared = PrepareRename(writing, edit.changes, dry_run, false);
     prepared.request.moves_last = std::ranges::any_of(plan.blocks.subs, [](const project::SubChange& sub) { return !sub.in_place && !sub.unchanged; });
     const auto here = static_cast<std::size_t>(
         std::ranges::find(prepared.request.pages, page.id, &project::RenamePage::id) - prepared.request.pages.begin());
@@ -460,7 +470,7 @@ bool Workspace::WriteRenamed(const Target& page, const std::string& old_raw, con
     project::RenameOutcome outcome;
     try {
         std::vector<std::string> notes;
-        outcome = main_thread_.Call([&] {
+        outcome = writing.Call([&] {
             project::GetIdentity();    // 不能访问时在碰撤销记录之前就抛出
             project::UndoPoint point;  // 改名和写入各提交一次，后一次失败时要一起退回
             project::RenameOutcome renamed = project::Rename(prepared.request);
@@ -504,7 +514,7 @@ bool Workspace::WriteRenamed(const Target& page, const std::string& old_raw, con
         return false;
     }
     result.backup = prepared.backup;
-    result.renamed = Summarize(prepared, outcome, page);
+    result.renamed = Summarize(writing, prepared, outcome, page);
     written = dry_run ? Splice(old_text, edit.first_line, edit.last_line, edit.text) : ToText(outcome.texts[here]);
     return true;
 }

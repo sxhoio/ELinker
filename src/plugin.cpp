@@ -2,11 +2,14 @@
 
 #include "app_data.h"
 #include "background.h"
+#include "compile/compile.h"
 #include "ide.h"
 #include "mcp_service.h"
 #include "settings_tab.h"
+#include "text.h"
 #include "tools.h"
 #include "updater.h"
+#include "version.h"
 
 namespace {
 
@@ -14,7 +17,7 @@ namespace {
 struct Plugin {
     explicit Plugin(HWND ide_window) : Plugin(ide_window, ide::FindWorkBar()) {}
     Plugin(HWND ide_window, HWND work_bar)
-        : service(ide_window, background, MakeTools),
+        : service(ide_window, background, MakeTools, [] { return !compile::Busy().empty(); }),
           tab(ide_window, work_bar, service, background, updater) {}
 
     Background background;
@@ -36,6 +39,10 @@ void plugin::Start() {
     }
     g_plugin = new Plugin(window);
     const Config config = LoadConfig();
+    // 服务找不到时，靠这一行分清是没有收到就绪通知，还是启动以后出的问题。
+    g_plugin->background.Post([allow = config.allow_connections] {
+        Log(L"ELinker " + FromUtf8(kVersion) + L" 开始运行，允许 AI 工具连接：" + (allow ? L"开" : L"关"));
+    });
     if (config.allow_connections) {
         g_plugin->service.Start();
     }

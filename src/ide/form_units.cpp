@@ -7,6 +7,7 @@
 #include <map>
 #include <set>
 
+#include "ide/guard.h"
 #include "module.h"
 
 namespace project::units {
@@ -71,6 +72,12 @@ HWND WindowOf(HUNIT unit) {
     return access::Field<HWND>(reinterpret_cast<const void*>(unit), kWindowHandle);
 }
 
+// 工程里没有的组件编号。最高字节是 IDE 区分种类用的，组件是 0x16，没有哪一种是 0x7F。
+std::uint32_t UnusedId() {
+    static std::uint32_t last = 0;
+    return 0x7F000000 | (++last & 0xFFFFFF);
+}
+
 // ---------------------------------------------------------------- 让 IDE 认得临时组件
 
 std::set<HWND> g_hosted;  // 现在的全部临时组件。组件只在主线程创建，问的也是主线程
@@ -83,6 +90,12 @@ BOOL __fastcall OnIsComponent(void* host, void*, HWND window) {
 }
 
 }  // namespace
+
+bool IsAlive(HUNIT unit) {
+    bool alive = false;
+    guard::Run([&] { alive = unit && IsWindow(WindowOf(unit)); });
+    return alive;
+}
 
 bool RecognizeHosted() {
     static bool ready = false;
@@ -138,7 +151,7 @@ bool OwnsParent(std::uint32_t type) {
     const auto [place, added] = known.emplace(info, false);
     if (added) {
         Host host;
-        if (host.Create(*info, {}, 0, 0, 32, 32)) {
+        if (host.Create(*info, {}, 0, 32, 32)) {
             place->second = host.DestroysWindow();
         }
     }
@@ -160,8 +173,8 @@ Host::~Host() {
     }
 }
 
-HUNIT Host::Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::uint32_t form, std::uint32_t id, int width,
-                   int height) {
+HUNIT Host::Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::uint32_t form, int width, int height,
+                   std::uint32_t id) {
     const auto create = Interface<PFN_CREATE_UNIT>(type, ITF_CREATE_UNIT);
     if (!window_) {
         window_ = CreateWindowExW(0, L"STATIC", nullptr, WS_POPUP, 0, 0, 800, 600, nullptr, nullptr, nullptr, nullptr);
@@ -172,8 +185,8 @@ HUNIT Host::Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::u
     // 支持库不会修改这份数据，参数只是没写 const。
     auto* const bytes = data.empty() ? nullptr : reinterpret_cast<LPBYTE>(const_cast<char*>(data.data()));
     next_id_ += 50;  // 和 IDE 一样每个组件留出一段控件编号
-    const HUNIT unit = create(bytes, static_cast<INT>(data.size()), 0, window_, next_id_, nullptr, 0, 0, width, height, form, id,
-                              window_, TRUE);
+    const HUNIT unit = create(bytes, static_cast<INT>(data.size()), 0, window_, next_id_, nullptr, 0, 0, width, height, form,
+                              id ? id : UnusedId(), window_, TRUE);
     if (unit) {
         made_.push_back(WindowOf(unit));
         g_hosted.insert(made_.back());

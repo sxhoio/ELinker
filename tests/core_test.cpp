@@ -1,18 +1,23 @@
 // 不依赖 IDE 的部分：标题解析、设置和日志、主线程派发、端口选择。协议和 HTTP 在另外两个文件里。
 #include "http_client.h"
 
+#include <detours.h>
+
 #include <algorithm>
 #include <atomic>
 #include <ctime>
 #include <set>
 #include <thread>
+#include <utility>
 
 #include "app_data.h"
 #include "check.h"
 #include "background.h"
+#include "file_id.h"
 #include "hash.h"
 #include "ide/project.h"
 #include "ide_title.h"
+#include "instances.h"
 #include "main_thread.h"
 #include "mcp_service.h"
 #include "text.h"
@@ -50,8 +55,36 @@ void TestTitle() {
           LR"(D:\怪名 - [启动窗口] - x.e)");
     CHECK(parse(LR"(易语言 - \\nas\share\b.e [无编译条件] - Windows动态链接库)") == LR"(\\nas\share\b.e)");
     CHECK(parse(L"易语言-加密狗版 - Windows窗口程序 - [起始页]") == L"-");
-    CHECK(parse(LR"(易语言 - D:\已删除.e [无编译条件] - Windows窗口程序)") == L"-");
     CHECK(parse(L"") == L"-");
+    // 只有一种切法时不查文件：可能在连不上的网络盘上。有几种切法、又都不存在时，不猜。
+    int checks = 0;
+    const auto count = [&](const std::wstring& title) {
+        checks = 0;
+        return ParseProjectPath(title, [&](const std::wstring&) { return ++checks, false; }).value_or(L"-");
+    };
+    CHECK(count(LR"(易语言 [正在运行] - Z:\断开\a.e [无编译条件] - Windows窗口程序 - [程序集: 程序集1])") == LR"(Z:\断开\a.e)");
+    CHECK(checks == 0);
+    CHECK(count(LR"(易语言 - Z:\a [v1] - b.e [无编译条件] - Windows窗口程序 - [常量数据表])") == L"-");
+    CHECK(checks == 2);
+}
+
+// 两种写法是不是同一个文件。文件名不同时不打开，写成短文件名的除外。
+void TestSameFile(const std::filesystem::path& root) {
+    const std::filesystem::path folder = root / L"同一个 文件", other = folder / L"另一个 目录";
+    std::filesystem::create_directories(other);
+    const std::wstring a = (folder / L"很长的工程名字 甲.e").wstring(), same_name = (other / L"很长的工程名字 甲.e").wstring();
+    CHECK(WriteFileBytes(a, "1") && WriteFileBytes(same_name, "2") && WriteFileBytes((folder / L"乙.e").wstring(), "3"));
+    CHECK(IsSameFile(a, a) && IsSameFile((folder / L"乙.E").wstring(), (folder / L"乙.e").wstring()));
+    CHECK(!IsSameFile(a, same_name) && !IsSameFile(a, (folder / L"乙.e").wstring()));
+    CHECK(IsSameFile(a, (other / L".." / L"很长的工程名字 甲.e").wstring()));
+    CHECK(!IsSameFile(a, (folder / L"没有" / L"很长的工程名字 甲.e").wstring()));  // 打不开，当作不是
+    wchar_t short_path[MAX_PATH];
+    CHECK(GetShortPathNameW(a.c_str(), short_path, MAX_PATH) != 0);
+    CHECK(IsSameFile(a, short_path));
+    std::filesystem::remove(same_name);
+    CHECK(CreateHardLinkW(same_name.c_str(), a.c_str(), nullptr) && IsSameFile(a, same_name));
+    CHECK(GetFileId(folder.wstring()) && GetFileId(folder.wstring()) != GetFileId(other.wstring()));
+    CHECK(!GetFileId((folder / L"没有").wstring()));
 }
 
 // 设置的读写、日志的内容和大小限制。用户名是中文时 %LOCALAPPDATA% 里就有中文。
@@ -395,6 +428,68 @@ void TestMainThread(HWND window) {
     CHECK(executed == 2);
 }
 
+// 叫醒主线程的消息没有送到：这次请求超时，下一次照常。主线程长时间没有响应时，也不能越积越多。
+void TestLostWake(HWND window) {
+    constexpr auto kTimeout = 200ms;
+    MainThread main_thread(window, kTimeout);
+    std::atomic<int> executed = 0;
+    // 从队列里取走叫醒主线程的消息，不交给窗口。
+    const auto take = [] {
+        std::vector<MSG> taken;
+        MSG message;
+        while (PeekMessageW(&message, nullptr, WM_APP, WM_APP, PM_REMOVE)) taken.push_back(message);
+        return taken;
+    };
+    const auto call = [&](auto while_waiting) {
+        Outcome outcome;
+        std::thread worker = CallFromWorker(main_thread, executed, outcome);
+        while_waiting();
+        CHECK(Pump([&] { return outcome.finished.load(); }));
+        worker.join();
+        return outcome.text;
+    };
+
+    for (int round = 1; round <= 2; ++round) {  // 丢过一次以后，再丢也一样能恢复
+        CHECK(call([&] { for (int i = 0; i < 100 && take().empty(); ++i) Sleep(1); }) == "busy");
+        CHECK(call([] {}) == std::to_string(round));
+    }
+
+    // 主线程一直不处理消息，几个线程不停地请求。
+    constexpr int kWorkers = 8, kCalls = 8;
+    std::atomic<int> busy = 0;
+    const auto start = Clock::now();
+    std::vector<std::thread> workers;
+    for (int i = 0; i < kWorkers; ++i) {
+        workers.emplace_back([&] {
+            for (int j = 0; j < kCalls; ++j) {
+                Outcome outcome;
+                CallFromWorker(main_thread, executed, outcome).join();
+                busy += outcome.text == "busy";
+            }
+        });
+    }
+    for (std::thread& each : workers) each.join();
+    const auto most = (Clock::now() - start) / (kTimeout / 2) + 1;
+    const std::vector<MSG> posted = take();
+    std::printf("%d requests, %zu messages, limit %lld\n", kWorkers * kCalls, posted.size(), static_cast<long long>(most));
+    CHECK(busy == kWorkers * kCalls && executed == 2);
+    CHECK(posted.size() > 1 && static_cast<long long>(posted.size()) <= most);
+
+    // 恢复以后，多出来的消息什么都不做，也不会再引出新的消息；请求都正常，队列里又最多只有一条。
+    for (const MSG& each : posted) DispatchMessageW(&each);
+    CHECK(executed == 2 && take().empty());
+    for (int i = 3; i <= 5; ++i) {
+        std::size_t waiting = 0;
+        CHECK(call([&] {
+                  Sleep(50);
+                  const std::vector<MSG> queue = take();
+                  waiting = queue.size();
+                  for (const MSG& each : queue) DispatchMessageW(&each);
+              }) == std::to_string(i));
+        CHECK(waiting == 1);
+    }
+}
+
 std::vector<Tool> TestTools(MainThread& main_thread) {
     return {{"port", "", "", [](int port, const nlohmann::json&) { return nlohmann::json{{"port", port}}; }},
             {"wait", "", "", [&main_thread](int, const nlohmann::json&) -> nlohmann::json {
@@ -409,7 +504,10 @@ std::vector<Tool> TestTools(MainThread& main_thread) {
 // 启动是异步的，等到有结果为止。返回是否在监听。
 bool StartAndWait(McpService& service) {
     service.Start();
-    while (service.Status().state == ServiceStatus::State::kStarting) Sleep(1);
+    while (service.Status().state == ServiceStatus::State::kStarting ||
+           service.Status().problem == shared_port::Problem::kJoining) {
+        Sleep(1);
+    }
     return service.Status().state == ServiceStatus::State::kRunning;
 }
 
@@ -425,13 +523,30 @@ SOCKET Occupy(int port) {
 
 void TestService(HWND window) {
     Background background;
-    McpService first(window, background, TestTools), second(window, background, TestTools);
+    const auto never = [] { return false; };
+    McpService first(window, background, TestTools, never), second(window, background, TestTools, never);
+    CHECK(instances::List().empty());
     CHECK(StartAndWait(first) && StartAndWait(second));
-    const int port = first.Status().port;
-    CHECK(port >= McpService::kFirstPort && second.Status().port > port);
-    CHECK(CallTool(port, "port").Json()["result"]["structuredContent"]["port"] == port);
-    CHECK(CallTool(second.Status().port, "port").Json()["result"]["structuredContent"]["port"] == second.Status().port);
+    const int shared = instances::SharedPort();
+    const int port = first.Status().own_port;
+    CHECK(first.Status().port == shared && second.Status().port == shared);  // 两个共用一个端口
+    CHECK(port > shared && second.Status().own_port > port);
+    for (const int each : {port, second.Status().own_port}) {
+        CHECK(CallTool(each, "port").Json()["result"]["structuredContent"]["port"] == each);
+    }
+    CHECK(CallTool(shared, "port").Json()["result"]["isError"] == true);  // 有两个，没说是哪一个。见 project_router_test
     CHECK(first.Status().client == "elinker-test" && first.Status().client_time.wYear > 2000);
+
+    // 互相看得到，不经过主线程。
+    const auto listed = [] {
+        std::set<int> ports;
+        for (const instances::Instance& each : instances::List()) {
+            CHECK(each.process_id == GetCurrentProcessId() && IsWindow(each.ide_window));
+            ports.insert(each.port);
+        }
+        return ports;
+    };
+    CHECK((listed() == std::set{port, second.Status().own_port}));
 
     // 状态变化时投递消息。
     first.Observe(window, WM_APP);
@@ -440,36 +555,82 @@ void TestService(HWND window) {
     CHECK(PeekMessageW(&message, window, WM_APP, WM_APP, PM_REMOVE));
     first.Observe(nullptr, 0);
 
-    // 停止后立即连不上；重新打开恢复原端口，哪怕刚刚有过很多连接。
+    // 停止后自己的端口立即连不上，共用端口不受影响；重新打开恢复原端口，哪怕刚刚有过很多连接。
     for (int i = 0; i < 20; ++i) CallTool(port, "port");
     const SOCKET idle = Connect(port);  // 连上但什么都不发
     first.Stop();
     CHECK(!CanConnect(port) && first.Status().state == ServiceStatus::State::kStopped);
+    CHECK(CallTool(shared, "port").status == 200 && listed() == std::set{second.Status().own_port});
     char byte;
     CHECK(recv(idle, &byte, 1, 0) <= 0);  // 已有连接也断开了
     closesocket(idle);
-    CHECK(StartAndWait(first) && first.Status().port == port);
+    CHECK(StartAndWait(first) && first.Status().own_port == port && first.Status().port == shared);
 
     // 停着的时候原端口被别人占了，就换一个。
     first.Stop();
     const SOCKET other = Occupy(port);
-    CHECK(other != INVALID_SOCKET && StartAndWait(first) && first.Status().port != port);
+    CHECK(other != INVALID_SOCKET && StartAndWait(first) && first.Status().own_port != port);
     closesocket(other);
 
     // 有请求在等主线程时停止服务：不死锁，也不用等满 5 秒。
-    std::thread client([&] { CallTool(first.Status().port, "wait"); });
+    std::thread client([&] { CallTool(first.Status().own_port, "wait"); });
     Sleep(200);
     const auto start = Clock::now();
     first.Stop();
     CHECK(Clock::now() - start < 1s);
     client.join();
 
-    // 所有端口都被占用。
+    // 共用端口被别的程序占着，只用自己的；自己的也一个都没有，就启动不了。
     second.Stop();
-    std::vector<SOCKET> sockets;
-    for (int i = McpService::kFirstPort; i <= McpService::kLastPort; ++i) sockets.push_back(Occupy(i));
+    CHECK(instances::List().empty() && !CanConnect(shared));
+    std::vector<SOCKET> sockets{Occupy(shared)};
+    CHECK(sockets[0] != INVALID_SOCKET && StartAndWait(second));
+    CHECK(second.Status().port == second.Status().own_port && second.Status().problem == shared_port::Problem::kOccupied);
+    CHECK(CallTool(second.Status().port, "port").status == 200);
+    second.Stop();
+    for (int i = shared + 1; i < shared + instances::kPortCount; ++i) sockets.push_back(Occupy(i));
     CHECK(!StartAndWait(second) && second.Status().state == ServiceStatus::State::kNoPort);
     for (const SOCKET socket : sockets) closesocket(socket);
+}
+
+bool g_fail_next_thread = false;
+decltype(&CreateRemoteThreadEx) g_create_thread = nullptr;  // CreateThread 最后也是调用它
+
+HANDLE WINAPI FailingCreateThread(HANDLE process, SECURITY_ATTRIBUTES* security, SIZE_T stack, LPTHREAD_START_ROUTINE start,
+                                  void* argument, DWORD flags, LPPROC_THREAD_ATTRIBUTE_LIST attributes, DWORD* id) {
+    if (std::exchange(g_fail_next_thread, false)) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return g_create_thread(process, security, stack, start, argument, flags, attributes, id);
+}
+
+// 系统建不了线程。异常不能穿过窗口过程，之后也要照常。
+void TestNoThread(HWND window) {
+    g_create_thread = reinterpret_cast<decltype(&CreateRemoteThreadEx)>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CreateRemoteThreadEx")));
+    DetourTransactionBegin();
+    DetourAttach(&g_create_thread, FailingCreateThread);
+    DetourTransactionCommit();
+    {
+        std::vector<int> done;
+        Background background;
+        const instances::Registration registration(window, [&] { background.Post([&] { done.push_back(1); }); });
+        g_fail_next_thread = true;
+        bool escaped = false;
+        try {
+            SendMessageW(registration.window(), instances::Registration::kNotify, 0, 0);
+        } catch (...) {
+            escaped = true;
+        }
+        CHECK(!escaped && !g_fail_next_thread);
+        background.Post([&] { done.push_back(2); });
+        background.Wait();
+        CHECK((done == std::vector{2}));  // 没交出去的那一个不会以后又冒出来
+    }
+    DetourTransactionBegin();
+    DetourDetach(&g_create_thread, FailingCreateThread);
+    DetourTransactionCommit();
 }
 
 void TestBackground() {
@@ -522,12 +683,15 @@ int main() {
     const WinsockScope winsock;
     const HWND window = CreateWindowW(L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     TestTitle();
+    TestSameFile(data.path);
     TestAppData(data.path);
     TestOldWindows(data.path);
     TestHash();
     TestMcp();
     TestMainThread(window);
+    TestLostWake(window);
     TestBackground();
+    TestNoThread(window);
     TestHttp();
     TestService(window);
     return Failures();

@@ -1,12 +1,14 @@
 #include "ide/workspace.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <exception>
 #include <map>
 #include <system_error>
 #include <tuple>
 
-#include "app_data.h"
+#include "export_tool.h"
 #include "ide/checks.h"
 #include "ide/code_text.h"
 #include "ide/gbk.h"
@@ -22,14 +24,21 @@ using project::PageType;
 namespace {
 
 using Problem = Workspace::Problem;
+using line_diff::Diff;
 
 constexpr std::size_t kSnapshotLimit = 2 << 20;  // 全部快照最多占的字节数，最近一份总是保留
-constexpr int kBackupsKept = 10;
 constexpr int kConflictLines = 1000;  // hash 对不上时，最多带上整页开头的这么多行
 constexpr int kRetries = 3;
 
 // 最近备份过的是哪一次打开。用户关掉再打开 AI 连接时 Workspace 会重建，不用因此再备份一份。
 std::optional<project::Identity> g_backed_up;  // 和 Workspace 的 session_ 一样，持有写入锁时才用
+// 恢复文件里是工程的哪个状态，同上。空表示说不准。
+std::optional<project::ChangeMark> g_copied;  // 工程副本里的
+std::optional<project::ChangeMark> g_kept;    // 副本加上代码文件夹里的
+
+std::uint64_t KeyOf(project::PageId id) {
+    return static_cast<std::uint64_t>(id.type) << 32 | id.object;
+}
 
 std::string WithoutReturns(std::string text) {
     std::erase(text, '\r');
@@ -43,60 +52,6 @@ std::string Join(const std::vector<std::string_view>& lines, std::size_t first, 
         text += '\n';
     }
     return text;
-}
-
-// 逐行比较，得出一处处差异。
-std::vector<Workspace::Hunk> Diff(std::string_view old_text, std::string_view new_text) {
-    const auto a = code_text::Lines(old_text);
-    const auto b = code_text::Lines(new_text);
-    std::size_t first = 0;
-    std::size_t a_end = a.size();
-    std::size_t b_end = b.size();
-    while (first < a_end && first < b_end && a[first] == b[first]) {
-        ++first;
-    }
-    while (a_end > first && b_end > first && a[a_end - 1] == b[b_end - 1]) {
-        --a_end;
-        --b_end;
-    }
-    // 中间部分求最长公共子序列。太大时不细分，整段算一处差异。
-    const std::size_t rows = a_end - first;
-    const std::size_t columns = b_end - first;
-    std::vector<std::uint16_t> common;
-    const auto at = [&](std::size_t i, std::size_t j) -> std::uint16_t& { return common[i * (columns + 1) + j]; };
-    const bool detailed = (rows + 1) * (columns + 1) <= 1'000'000 && std::min(rows, columns) < 0xFFFF;
-    if (detailed) {
-        common.assign((rows + 1) * (columns + 1), 0);
-        for (std::size_t i = rows; i-- > 0;) {
-            for (std::size_t j = columns; j-- > 0;) {
-                at(i, j) = a[first + i] == b[first + j] ? static_cast<std::uint16_t>(at(i + 1, j + 1) + 1)
-                                                       : std::max(at(i + 1, j), at(i, j + 1));
-            }
-        }
-    }
-    std::vector<Workspace::Hunk> hunks;
-    bool open = false;
-    const auto hunk = [&](std::size_t i, std::size_t j) -> Workspace::Hunk& {
-        if (!open) {
-            hunks.push_back({static_cast<int>(first + i) + 1, static_cast<int>(first + j) + 1, {}, {}});
-            open = true;
-        }
-        return hunks.back();
-    };
-    for (std::size_t i = 0, j = 0; i < rows || j < columns;) {
-        if (detailed && i < rows && j < columns && a[first + i] == b[first + j]) {
-            open = false;
-            ++i;
-            ++j;
-        } else if (i < rows && (j == columns || !detailed || at(i + 1, j) >= at(i, j + 1))) {
-            hunk(i, j).removed.emplace_back(a[first + i]);
-            ++i;
-        } else {
-            hunk(i, j).added.emplace_back(b[first + j]);
-            ++j;
-        }
-    }
-    return hunks;
 }
 
 // 每一处 needle 开始的行号，互不重叠。
@@ -275,6 +230,44 @@ std::string NarrowPath(const std::filesystem::path& folder, const std::wstring& 
         }
     }
     return {};
+}
+
+std::filesystem::path PathOf(const std::string& gbk) {
+    return FromUtf8(GbkToUtf8(gbk));
+}
+
+// 列出全部的页，窗口也在内，不带文字。
+std::vector<recovery::Page> ListRecoveryPages(const std::vector<project::Page>& pages) {
+    std::vector<recovery::Page> listed;
+    for (const project::Page& page : pages) {
+        if (page.id.type == PageType::kPicture || page.id.type == PageType::kSound) {
+            continue;
+        }
+        const std::string name = page.name.empty() ? project::FixedPageName(page.id.type) : GbkToUtf8(page.name);
+        std::string note = page.is_class ? "类" : "";
+        if (const auto form = std::ranges::find_if(pages, [&](const project::Page& each) {
+                return page.id.type == PageType::kCode && page.peer != 0 && each.id == project::PageId{PageType::kForm, page.peer};
+            }); form != pages.end()) {
+            note = "窗口“" + GbkToUtf8(form->name) + "”的程序集，不用新建，给窗口绑定事件时会自动建好";
+        }
+        listed.push_back({KeyOf(page.id), name, note, page.id.type != PageType::kForm, {}});
+    }
+    return listed;
+}
+
+// 在 catch 里调用：改动没能记进恢复文件的原因。
+std::string WhyMissed() {
+    try {
+        throw;
+    } catch (const project::Error& error) {
+        if (error.reason != project::Error::Reason::kBusy) {
+            return error.what();
+        }
+    } catch (const Problem& problem) {
+        return problem.what();
+    } catch (...) {
+    }
+    return "易语言正忙，没能读取工程";
 }
 
 std::string LineAt(std::string_view text, int line) {
@@ -599,7 +592,7 @@ void Workspace::RequireIdle() const {
 Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run,
                                         FunctionRef<std::string(const Target&, const std::string&)> change,
                                         std::string* written, const ItemEdit* item) {
-    const std::lock_guard lock(write_mutex_);
+    Writing writing(*this, {});
     WriteResult result;
     for (int attempt = 0;; ++attempt) {
         RequireIdle();
@@ -609,7 +602,7 @@ Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run,
         const std::string old_text = WithoutReturns(GbkToUtf8(old_raw));
         const std::string new_text = change(page, old_text);
         if (item && !item->changes.empty()) {
-            if (WriteRenamed(page, old_raw, *item, dry_run, result, *written)) {
+            if (WriteRenamed(writing, page, old_raw, *item, dry_run, result, *written)) {
                 result.hash = checks::Sha256(*written);
                 result.hunks = Diff(old_text, *written);
                 return result;
@@ -637,13 +630,13 @@ Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run,
         const std::string wanted = Utf8ToGbk(new_text, unused).value_or(std::string());
 
         main_thread_.Call([] { return project::CheckWritable(), true; });  // 不能写入时不用做备份
-        if (std::string backup = Backup(); !backup.empty()) {
+        if (std::string backup = writing.Backup(); !backup.empty()) {
             result.backup = std::move(backup);
         }
         RequireIdle();
         project::WriteResult outcome;
         try {
-            outcome = main_thread_.Call([&] { return project::WritePage(page.id, old_raw, plan, wanted); });
+            outcome = writing.Call([&] { return project::WritePage(page.id, old_raw, plan, wanted); });
         } catch (const project::Error& error) {
             // 读完以后用户又改了这一页。没有写入，在新内容上重来。
             if (error.reason != project::Error::Reason::kChanged) {
@@ -658,6 +651,7 @@ Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run,
         if (!outcome.matched) {
             throw Problem(MismatchProblem(new_text, actual));
         }
+        writing.Only({{page.id, page.name, GbkToUtf8(outcome.text)}});
         result.hash = checks::Sha256(actual);
         result.notes = std::move(outcome.notes);
         result.hunks = Diff(old_text, actual);
@@ -776,14 +770,16 @@ Workspace::WriteResult Workspace::RestorePage(const std::string& page, const std
     });
 }
 
-std::string Workspace::Modify(const std::function<void()>& work) {
-    const std::lock_guard lock(write_mutex_);
+std::string Workspace::Modify(const std::string& what, const std::function<bool()>& work) {
+    Writing writing(*this, what);
     RequireIdle();
     CheckSession();
     main_thread_.Call([] { return project::CheckWritable(), true; });  // 不能写入时不用做备份
-    std::string backup = Backup();
+    std::string backup = writing.Backup();
     RequireIdle();
-    work();
+    if (!work()) {
+        writing.Unchanged();
+    }
     return backup;
 }
 
@@ -797,94 +793,231 @@ void Workspace::CheckSession() {
     }
 }
 
-std::wstring Workspace::BackupStamp() {
-    SYSTEMTIME now;
-    GetLocalTime(&now);
-    wchar_t stamp[32];
-    swprintf_s(stamp, L"%04u%02u%02u-%02u%02u%02u-%03u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
-               now.wSecond, now.wMilliseconds);
-    return stamp;
-}
+Workspace::Writing::Writing(Workspace& workspace, std::string beyond_text)
+    : workspace_(workspace), lock_(workspace.write_mutex_), beyond_text_(std::move(beyond_text)),
+      exceptions_(std::uncaught_exceptions()) {}
 
-// 首次写入前的备份和保存前的备份各留最近几份，互不影响：连着保存很多次，也不会挤掉动手之前的那一份。
-void Workspace::PruneBackups() const {
-    namespace fs = std::filesystem;
-    std::error_code ignored;
-    std::vector<fs::path> backups[2];
-    for (const auto& entry : fs::directory_iterator(backup_folder_, ignored)) {
-        if (entry.path().extension() == L".e") {
-            backups[entry.path().filename().wstring().ends_with(kBeforeSave)].push_back(entry.path());
-        } else if (entry.path().extension() == L".tmp" &&
-                   fs::file_time_type::clock::now() - entry.last_write_time(ignored) > std::chrono::minutes(1)) {
-            fs::remove(entry.path(), ignored);  // 易语言中途崩溃时留下的。太新的可能是别的易语言正在写
-        }
+Workspace::Writing::~Writing() {
+    if (!started_ || std::uncaught_exceptions() > exceptions_) {
+        return;  // 没有写，或者没写成
     }
-    for (std::vector<fs::path>& kind : backups) {
-        while (kind.size() > kBackupsKept) {
-            const auto oldest = std::ranges::min_element(kind);
-            fs::remove(*oldest, ignored);
-            kind.erase(oldest);
+    // 不等到下次写入：接下来编译时也可能出错。写入已经成功，这里出错不能报告成失败，由 recovery::Warning 说明。
+    try {
+        if (!KeepOnly()) {
+            workspace_.UpdateRecovery(beyond_text_);
         }
+    } catch (...) {
+        recovery::Missed(WhyMissed());
     }
 }
 
-// 这次打开工程后还没备份过就备份，返回备份文件的路径。失败时抛异常，不能写入。
-std::string Workspace::Backup() {
-    if (!session_ && g_backed_up && *g_backed_up == main_thread_.Call(project::GetIdentity)) {
-        session_ = g_backed_up;
+// 只补这次动到的页。做不到时返回 false：说不准别的页变没变，或者该换副本了。
+bool Workspace::Writing::KeepOnly() {
+    if (!only_ || !after_ || g_kept != before_ || after_->encrypted ||
+        recovery::Due(workspace_.session_->number, false, true)) {
+        return false;
     }
-    if (session_) {
-        return {};
+    std::vector<recovery::Page> pages;
+    for (Touched& page : *only_) {
+        pages.push_back({KeyOf(page.id), page.name, page.note, true,
+                         page.text.empty() ? workspace_.ReadTextPage(page.id) : std::move(page.text)});
     }
-    namespace fs = std::filesystem;
-    std::error_code ignored;
-    fs::create_directories(backup_folder_, ignored);  // 失败时后面写文件也会失败，在那里一起报告
-    const std::wstring stamp = BackupStamp();
-    // 先写成临时文件，不管哪一步出错都删掉。改名以后它就不在了。
-    struct Partial {
-        const fs::path path;
-        ~Partial() {
-            std::error_code gone;
-            fs::remove(path, gone);
+    recovery::CheckSaved(workspace_.session_->number, saving_);
+    recovery::Changed(beyond_text_);
+    if (!recovery::Keep(pages, false)) {
+        return false;
+    }
+    g_kept = after_;
+    return true;
+}
+
+std::string Workspace::Writing::Backup() {
+    Workspace& workspace = workspace_;
+    std::optional<project::Identity>& session = workspace.session_;
+    if (!session && g_backed_up && *g_backed_up == workspace.main_thread_.Call(project::GetIdentity)) {
+        session = g_backed_up;
+    }
+    std::filesystem::path path;
+    if (session) {
+        workspace.UpdateRecovery({});
+    } else {
+        try {
+            session = g_backed_up = workspace.CopyProject(recovery::Kind::kFirst, path);
+        } catch (const Problem& problem) {
+            throw Problem("写入前要先备份工程，但备份没有写成功，所以没有修改。原因：" + std::string(problem.what()) +
+                          "。备份文件夹：" + ToUtf8(workspace.backup_folder_.wstring()));
         }
+    }
+    started_ = true;
+    return ToUtf8(path.wstring());
+}
+
+void Workspace::UpdateRecovery(const std::string& beyond_text) {
+    const auto look = [&] {
+        const auto [identity, mark, saving] = main_thread_.Call([] {
+            const project::Identity identity = project::GetIdentity();
+            return std::tuple(identity, project::GetChangeMark(), project::GetSaveMark());
+        });
+        if (identity != *session_) {
+            throw project::Error(project::Error::Reason::kBusy, "用户刚刚打开了别的工程，没有修改。请重新读取后再试");
+        }
+        recovery::CheckSaved(identity.number, saving);
+        return mark;
     };
-    const std::wstring partial_name = stamp + L".tmp";
-    const Partial partial{backup_folder_ / partial_name};
-    const std::string narrow = NarrowPath(backup_folder_, partial_name);
+    const project::ChangeMark now = look();
+    const bool changed = !beyond_text.empty() || g_kept != now;
+    if (changed) {
+        recovery::Changed(beyond_text);
+    }
+    if (recovery::Due(session_->number, now.encrypted, changed)) {
+        try {
+            std::filesystem::path path;
+            CopyProject(recovery::Kind::kRecovery, path);
+            return;
+        } catch (const project::Error& error) {
+            using Reason = project::Error::Reason;
+            if (error.reason != Reason::kFailed && error.reason != Reason::kUnsupported) {
+                throw;
+            }
+            recovery::Postpone(error.what());
+        } catch (const Problem& problem) {
+            // 多半是磁盘满了。打开工程后的第一份备份还在，不因此拒绝写入。
+            recovery::Postpone(problem.what());
+        }
+    }
+    if (!changed || now.encrypted) {
+        return;
+    }
+    const std::vector<recovery::Page> pages = ReadTextPages();
+    if (look().encrypted) {
+        return;  // 用户刚设了密码，下次写入以前换成加密的副本
+    }
+    if (recovery::Keep(pages, true)) {
+        g_kept = now;
+    }
+}
+
+void Workspace::BeforeCompile() {
+    const std::lock_guard lock(write_mutex_);
+    if (project::CrashedIn()) {
+        return;
+    }
+    try {
+        CheckSession();
+        const auto [identity, mark, saving, modified] = main_thread_.Call([] {
+            const bool modified = project::GetState().modified;
+            return std::tuple(project::GetIdentity(), project::GetChangeMark(), project::GetSaveMark(), modified);
+        });
+        recovery::CheckSaved(identity.number, saving);
+        // 没有没存盘的改动时，原来的工程文件就是最新的。
+        if (modified && recovery::Due(identity.number, mark.encrypted, g_copied != mark, recovery::When::kBeforeCompile)) {
+            try {
+                std::filesystem::path path;
+                CopyProject(recovery::Kind::kRecovery, path);
+            } catch (const Problem& problem) {
+                recovery::Postpone(problem.what());
+                if (session_) {
+                    UpdateRecovery({});  // 至少留下代码
+                }
+            }
+        }
+    } catch (...) {
+        recovery::Missed(WhyMissed());
+    }
+}
+
+std::vector<recovery::Page> Workspace::ReadTextPages() {
+    const std::vector<project::Page> found = main_thread_.Call(project::ListPages);
+    std::vector<recovery::Page> pages = ListRecoveryPages(found);
+    for (recovery::Page& page : pages) {
+        if (page.has_text) {
+            page.text = ReadTextPage({static_cast<PageType>(page.key >> 32), static_cast<std::uint32_t>(page.key)});
+        }
+    }
+    return pages;
+}
+
+std::string Workspace::ReadTextPage(project::PageId id) {
+    std::string text;
+    if (id.type == PageType::kConstant) {
+        // 常量页里长文本只有长度，所以用和 export_project 一样带全文的写法。
+        try {
+            for (const char c : export_text::Constants(ReadConstants({}, true))) {
+                text.append(c == '\n' ? "\r\n" : std::string_view(&c, 1));  // 和别的页一样
+            }
+            return text;
+        } catch (const Problem& problem) {
+            text = "' " + std::string(problem.what()) + "。长文本只有长度，不能照着写回。\r\n";
+        }
+    }
+    return text + GbkToUtf8(main_thread_.Call([&] { return project::ReadPage(id); }));
+}
+
+// 把工程完整地存一份到备份文件夹，恢复文件从它重新开始。path 得到文件的路径。没有写成时抛 Problem，里面只有原因。
+project::Identity Workspace::CopyProject(recovery::Kind kind, std::filesystem::path& path) {
+    recovery::Draft draft(backup_folder_);
+    const std::string narrow = NarrowPath(backup_folder_, draft.path().filename().wstring());
     bool written = false;
+    project::ChangeMark mark{};
+    std::string time;
+    std::vector<project::Page> pages;
+    std::chrono::steady_clock::duration cost{};
     // 没有密码时只在主线程导出到内存。有密码时不能这样，写到磁盘上的必须是 IDE 加密过的内容。
-    auto [identity, project_path, image] = main_thread_.Call([&] {
+    auto [identity, saving, image] = main_thread_.Call([&] {
         std::optional<project::Image> plain;
+        const auto begun = std::chrono::steady_clock::now();
         if (!project::HasPassword()) {
             plain.emplace(project::ExportImage());
         } else if (narrow.empty()) {
-            throw Problem("工程有密码，写入前的备份要由 IDE 加密保存，但它打不开备份文件夹的路径（太长，或者有系统代码页"
-                          "以外的字符），所以没有修改：" + ToUtf8(backup_folder_.wstring()));
+            throw Problem("工程有密码，备份要由 IDE 加密保存，但它打不开备份文件夹的路径（太长，或者有系统代码页以外的字符）");
         } else {
             written = project::SaveEncrypted(narrow);
         }
-        return std::tuple(project::GetIdentity(), project::GetState().path, std::move(plain));
+        cost = std::chrono::steady_clock::now() - begun;
+        mark = project::GetChangeMark();
+        time = recovery::TimeNow();
+        pages = project::ListPages();
+        return std::tuple(project::GetIdentity(), project::GetSaveMark(), std::move(plain));
     });
     if (image) {
-        written = WriteFileBytes(partial.path.wstring(), image->bytes());
-    } else if (written && !project::IsEncryptedFile(partial.path)) {
-        throw Problem("工程有密码，但写出来的备份没有加密，不能留在磁盘上，所以没有修改");
+        written = draft.Write(image->bytes(), image->tail());
     }
-    const std::wstring project_name =
-        project_path.empty() ? L"未保存的工程" : fs::path(FromUtf8(GbkToUtf8(project_path))).stem().wstring();
-    const fs::path path = backup_folder_ / (stamp + L" " + project_name + L".e");
-    std::error_code error;
+    if (written && !project::IsWholeFile(draft.path(), !image)) {
+        if (!image) {
+            throw Problem("工程有密码，但写出来的备份没有加密，不能留在磁盘上");
+        }
+        written = false;
+    }
+    const std::filesystem::path source = PathOf(saving.path);
+    recovery::Backup backup;
     if (written) {
-        fs::rename(partial.path, path, error);
+        backup = draft.Commit(kind, source.empty() ? L"未保存的工程" : source.stem().wstring());
     }
-    if (!written || error) {
-        throw Problem("写入前要先备份工程，但备份没有写成功，所以没有修改。请检查磁盘空间：" +
-                      ToUtf8(backup_folder_.wstring()));
+    path = backup.path;
+    if (path.empty()) {
+        throw Problem(draft.problem().empty() ? "IDE 没有写出完整的文件，可能是磁盘满了" : draft.problem());
     }
-    PruneBackups();
     if (main_thread_.Call(project::GetIdentity) != identity) {
         throw project::Error(project::Error::Reason::kBusy, "用户刚刚打开了别的工程，没有修改。请重新读取后再试");
     }
-    session_ = g_backed_up = identity;
-    return ToUtf8(path.wstring());
+    recovery::Start({kind, std::move(backup), identity.number, !image, std::chrono::ceil<std::chrono::milliseconds>(cost), time,
+                     std::move(saving)},
+                    ListRecoveryPages(pages));
+    g_copied = mark;
+    g_kept.reset();
+    if (!image) {
+        g_kept = mark;
+        return identity;
+    }
+    try {
+        const std::vector<recovery::Page> texts = ReadTextPages();
+        // 刚存完用户就改了的话，分不清哪些页和副本不同，下次写入以前全部留下。
+        if (main_thread_.Call(project::GetChangeMark) == mark) {
+            recovery::SetCopied(texts);
+            g_kept = mark;
+        }
+    } catch (const std::exception&) {
+        // 副本已经写好，读不到时和上面一样处理。
+    }
+    return identity;
 }

@@ -306,7 +306,7 @@ json Run(MainThread& main_thread, Workspace& workspace, const Tool& read_form, c
         if (!written()) {
             throw;
         }
-        throw abort(error.what());
+        throw abort(Describe(error));
     } catch (const MainThreadBusy&) {
         if (!written()) {
             throw;

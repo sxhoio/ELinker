@@ -20,6 +20,12 @@ namespace {
 
 constexpr long long kMaxBodySize = 16 * 1024 * 1024;
 
+// 工作线程最多几个。用到才创建，空闲 5 秒后只留 2 个，加上监听线程共 3 个（见 elinker.patch）。
+constexpr int kMaxThreads = 16;
+// 其中最多几个处理共用端口上的连接，满了就留在队列里，别的 IDE 可以接走。
+// 只有这些请求会转发给别的 IDE、等别的 IDE 回答，所以剩下的线程总能处理别人转来的，几个 IDE 不会互相等死。
+constexpr int kMaxSharedConnections = 10;
+
 bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
     return a.size() == b.size() && _strnicmp(a.data(), b.data(), a.size()) == 0;
 }
@@ -52,9 +58,15 @@ std::optional<std::string> ReadBody(mg_connection* connection, long long content
     }
 }
 
-// 对方还连着没有。CivetWeb 不给出套接字，只能查系统的连接表：对方一关闭，我们这一端就不再是“已建立”。
+struct Connection {
+    int local_port;
+    int remote_port;
+};
+
+// 这些连接的对方是不是都还连着。CivetWeb 不给出套接字，只能查系统的连接表：对方一关闭，监听的那一端就不再是“已建立”。
+// 表是全系统的，别的进程接到的连接也查得到。
 // 只关闭发送方向的客户端也会被当成断开，但 HTTP 客户端都不这样做。查不到表时当作还连着。
-bool IsConnected(int local_port, int remote_port) {
+bool AreConnected(const std::vector<Connection>& connections) {
     std::string table;
     ULONG size = 64 * 1024;
     DWORD error;
@@ -66,10 +78,24 @@ bool IsConnected(int local_port, int remote_port) {
         return true;
     }
     const auto* const rows = reinterpret_cast<const MIB_TCPTABLE*>(table.data());
-    return std::any_of(rows->table, rows->table + rows->dwNumEntries, [&](const MIB_TCPROW& row) {
-        return row.dwState == MIB_TCP_STATE_ESTAB && ntohs(static_cast<u_short>(row.dwLocalPort)) == local_port &&
-               ntohs(static_cast<u_short>(row.dwRemotePort)) == remote_port;
+    return std::ranges::all_of(connections, [&](const Connection& connection) {
+        return std::any_of(rows->table, rows->table + rows->dwNumEntries, [&](const MIB_TCPROW& row) {
+            return row.dwState == MIB_TCP_STATE_ESTAB &&
+                   ntohs(static_cast<u_short>(row.dwLocalPort)) == connection.local_port &&
+                   ntohs(static_cast<u_short>(row.dwRemotePort)) == connection.remote_port;
+        });
     });
+}
+
+// 解析 kOriginHeader，格式不对时返回空。
+std::optional<Connection> ParseOrigin(const std::string& text) {
+    Connection origin{};
+    int used = 0;
+    if (sscanf_s(text.c_str(), "%5d,%5d%n", &origin.local_port, &origin.remote_port, &used) != 2 ||
+        static_cast<std::size_t>(used) != text.size() || origin.local_port <= 0 || origin.remote_port <= 0) {
+        return std::nullopt;
+    }
+    return origin;
 }
 
 int OnLog(const mg_connection*, const char* message) {
@@ -84,21 +110,26 @@ std::optional<std::string> HttpRequest::Header(std::string_view name) const {
     return found == headers.end() ? std::nullopt : std::optional(found->second);
 }
 
-HttpServer::HttpServer(Handler handler) : handler_(std::move(handler)) {
+HttpServer::HttpServer(Handler handler, std::function<bool()> should_yield)
+    : handler_(std::move(handler)), should_yield_(std::move(should_yield)) {
     mg_init_library(0);
 }
 
 HttpServer::~HttpServer() {
     mg_stop(context_);
+    if (shared_ != 0) {
+        closesocket(shared_);  // 要等所有线程都退出：它们可能正在用它
+    }
     mg_exit_library();
 }
 
 bool HttpServer::Listen(int port) {
     port_ = port;  // 监听一成功就可能收到请求，所以要先记下来
     const std::string address = "127.0.0.1:" + std::to_string(port);
+    const std::string threads = std::to_string(kMaxThreads);
     const char* options[] = {
         "listening_ports", address.c_str(),  // CivetWeb 在 Windows 上固定使用 SO_EXCLUSIVEADDRUSE
-        "num_threads", "2",  // 工作线程按需创建，之后不会退出；加上监听线程共 3 个
+        "num_threads", threads.c_str(),
         // 连续这么久收不到数据就放弃。本机的客户端总是一口气发完，停这么久说明卡住了。
         "request_timeout_ms", "5000",
         // 这几项默认是 *，会加到它自己生成的错误页上。我们不返回任何跨域头。
@@ -114,11 +145,26 @@ bool HttpServer::Listen(int port) {
     return context_ != nullptr;
 }
 
+void HttpServer::Share(std::uintptr_t socket) {
+    shared_ = socket;
+    mg_elinker_share(context_, socket, kMaxSharedConnections, ShouldYield);
+}
+
+int HttpServer::ShouldYield(const mg_context* context) {
+    const auto* const server = static_cast<const HttpServer*>(mg_get_user_data(context));
+    return server->active_ >= kMaxThreads || server->should_yield_();
+}
+
 int HttpServer::OnRequest(mg_connection* connection) {
     // 每个连接只处理一个请求。不说明的话，CivetWeb 会为了复用连接去读完剩下的内容，
     // 对方卡住时又要多等一个超时。
     mg_disable_connection_keep_alive(connection);
-    const auto* server = static_cast<const HttpServer*>(mg_get_user_data(mg_get_context(connection)));
+    auto* const server = static_cast<HttpServer*>(mg_get_user_data(mg_get_context(connection)));
+    struct Active {
+        explicit Active(std::atomic<int>& count) : count(count) { ++count; }
+        ~Active() { --count; }
+        std::atomic<int>& count;
+    } const active(server->active_);
     HttpResponse response;
     try {
         response = server->Respond(connection);
@@ -144,7 +190,7 @@ int HttpServer::OnRequest(mg_connection* connection) {
 
 HttpResponse HttpServer::Respond(mg_connection* connection) const {
     const mg_request_info* info = mg_get_request_info(connection);
-    HttpRequest request{port_, {}, {}};
+    HttpRequest request{info->server_port, {}, {}, info->remote_port};
     for (int i = 0; i < info->num_headers; ++i) {
         request.headers.emplace_back(info->http_headers[i].name, info->http_headers[i].value);
     }
@@ -153,7 +199,7 @@ HttpResponse HttpServer::Respond(mg_connection* connection) const {
     const auto host_count = std::ranges::count_if(
         request.headers, [](const auto& item) { return EqualsIgnoreCase(item.first, "Host"); });
     const std::string host = request.Header("Host").value_or("");
-    const std::string port = ":" + std::to_string(port_);
+    const std::string port = ":" + std::to_string(info->server_port);
     if (host_count != 1 || (host != "127.0.0.1" + port && !EqualsIgnoreCase(host, "localhost" + port))) {
         return Reject(403, "Host 不对，只接受 127.0.0.1 和 localhost");
     }
@@ -161,7 +207,8 @@ HttpResponse HttpServer::Respond(mg_connection* connection) const {
         return Reject(403, "不接受来自网页的请求");
     }
 
-    if (!info->local_uri || std::strcmp(info->local_uri, "/mcp") != 0) {
+    const std::string_view uri = info->local_uri ? info->local_uri : "";
+    if (uri != "/mcp") {
         return Reject(404, "没有这个地址，MCP 服务的地址是 /mcp");
     }
     if (std::strcmp(info->request_method, "POST") != 0) {
@@ -188,7 +235,13 @@ HttpResponse HttpServer::Respond(mg_connection* connection) const {
         return Reject(400, "请求没有发完整");
     }
     request.body = std::move(*body);
-    const auto connected = [&] { return IsConnected(port_, info->remote_port); };
+    // 转来的请求有两个连接：转发的 IDE 和原来的 AI，断了哪个都没有人要结果了。
+    // 我们只监听 127.0.0.1，这个头只可能来自本机；写错了只会让请求自己作废。
+    std::vector<Connection> connections{{info->server_port, info->remote_port}};
+    if (const auto origin = info->server_port == port_ ? ParseOrigin(request.Header(kOriginHeader).value_or("")) : std::nullopt) {
+        connections.push_back(*origin);
+    }
+    const auto connected = [&] { return AreConnected(connections); };
     const RequestScope scope(connected);
     return handler_(request);
 }

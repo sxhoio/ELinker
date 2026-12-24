@@ -37,6 +37,10 @@ extern const char kMainThreadBusy[];
 extern const char kServiceStopping[];
 // 错误里直接带上最新的内容，AI 不用再读一次。
 [[noreturn]] void ThrowConflict(const Workspace::Conflict& conflict);
+// 出过严重错误时，接上怎么保住没存盘的改动。
+std::string Describe(const project::Error& error);
+// 没存盘的改动没能留进恢复文件时，在结果里加上 recovery_warning，说明原因。
+void AddRecoveryWarning(nlohmann::json& result);
 [[noreturn]] void ThrowProjectError(const project::Error& error);
 
 // 在 catch 里调用：把正在处理的底层错误换成 ToolError 抛出，不认识的原样抛出。

@@ -6,10 +6,12 @@
 #include <cstring>
 #include <utility>
 
+#include "app_data.h"
 #include "ide/access.h"
 #include "ide/code_text.h"
 #include "ide/entries.h"
 #include "ide_info.h"
+#include "text.h"
 
 namespace project {
 
@@ -22,12 +24,35 @@ constexpr std::uintptr_t kMainFrame = 0x67602C;  // 主框架对象指针，对�
 constexpr std::uintptr_t kPreviewForm = 0x675F84;
 constexpr std::uintptr_t kStaticCompiling = 0x676190;
 constexpr std::uintptr_t kPackageCompiling = 0x67615C;
+constexpr char kCorrupted[] = "之前发生过严重错误，修改、编译和保存都已停用";
+constexpr int kIdentityShift = 16;  // 工程标志的高 16 位放我们的编号，见 GetIdentity
 
 std::atomic<bool> g_enabled = false;
-bool g_corrupted = false;  // 这两项只在主线程使用
-bool g_from_main_loop = false;
+std::atomic<bool> g_corrupted = false;
+std::atomic<std::uint32_t> g_crashed_in = 0;
+SaveMark g_crash_mark;          // g_corrupted 变成真以后不再变
+bool g_from_main_loop = false;  // 只在主线程使用
+
+// 直接看内存，不调用 IDE 的函数，所以出错以后也能取。路径读不出来时留空。
+SaveMark ReadSaveMark() {
+    SaveMark mark;
+    guard::Run([&] {
+        mark.position = Field<std::uint32_t>(kProject, kSavedUndoPosition);
+        mark.forced = Field<int>(kProject, kForceModified) == 1;
+        mark.path = Text(kProject, kPath);
+    });
+    return mark;
+}
 
 }  // namespace
+
+void MarkCorrupted() {
+    if (!g_corrupted) {
+        g_crashed_in = Field<std::uint32_t>(kProject, kFlags) >> kIdentityShift;
+        g_crash_mark = ReadSaveMark();
+        g_corrupted = true;
+    }
+}
 
 void Fail(const char* action, DWORD code, bool fatal) {
     ClearBusyFlags();
@@ -37,9 +62,8 @@ void Fail(const char* action, DWORD code, bool fatal) {
         throw Error(Reason::kFailed, message);
     }
     // 内存访问出错，说明数据和预期不同或已经损坏，继续调用只会更糟。
-    g_corrupted = true;
-    std::snprintf(message, sizeof(message), "%s时发生严重错误（0x%08lX），已停用读写功能。请保存工程并重新启动易语言",
-                  action, code);
+    MarkCorrupted();
+    std::snprintf(message, sizeof(message), "%s时发生严重错误（0x%08lX），修改、编译和保存都已停用", action, code);
     throw Error(Reason::kDisabled, message);
 }
 
@@ -78,7 +102,7 @@ void CheckAccess() {
         throw Error(Reason::kDisabled, "没有通过主程序核对，读写功能没有启用");
     }
     if (g_corrupted) {
-        throw Error(Reason::kDisabled, "之前发生过严重错误，读写功能已停用。请保存工程并重新启动易语言");
+        throw Error(Reason::kDisabled, kCorrupted);
     }
     if (!g_from_main_loop) {
         throw Error(Reason::kBusy, "IDE 正在打开工程，或者正在执行别的操作，请等几秒再试",
@@ -160,7 +184,8 @@ void NoteCallStack(void* const* frame) {
             return;
         }
         void* const* const next = static_cast<void* const*>(frame[0]);
-        if (next <= frame) {
+        // 没有标准栈帧的函数会把 EBP 挪作他用，这里可能是任意值，例如 0xFFFFFFFF。
+        if (next <= frame || next >= end) {
             return;
         }
         frame = next;
@@ -180,6 +205,12 @@ const char* FixedPageName(PageType type) {
 }
 
 namespace {
+
+// 隐藏的和没有名称的程序集，程序树里也不显示。
+bool IsShown(const void* assembly) {
+    constexpr std::uint32_t kHidden = 2;
+    return !Text(assembly, 0).empty() && !(Field<std::uint32_t>(assembly, 8) & kHidden);
+}
 
 // ---------------------------------------------------------------- 工程文件格式
 
@@ -205,7 +236,7 @@ std::size_t ImageSize(const char* data, std::size_t capacity) {
         }
         position += size;
         if (type == kEndSection) {
-            return position;
+            return size == 0 ? position : 0;  // 它只有段头，见 Image 的构造函数
         }
     }
     return 0;
@@ -215,10 +246,13 @@ std::size_t ImageSize(const char* data, std::size_t capacity) {
 
 const std::string& Enable() {
     static const std::string problem = [] {
-        std::string mismatch = entries::Mismatch();
-        if (mismatch.empty()) {
+        const entries::CheckResult check = entries::Check();
+        if (check.problem.empty()) {
             g_enabled = true;
-            return mismatch;
+            if (!check.hooked.empty()) {
+                Log(L"这些内部函数被挂了钩子，不影响使用：" + FromUtf8(check.hooked));
+            }
+            return std::string();
         }
         std::string hash;
         try {
@@ -226,8 +260,7 @@ const std::string& Enable() {
         } catch (const std::exception&) {
             hash = "读不出来";
         }
-        return "主程序和易语言 5.95 不同，或者被别的插件改过，读写和编译已停用。" + mismatch + "。e.exe 的 SHA-256：" + hash +
-               "。请把这段话发给 ELinker 的作者";
+        return "读写和编译已停用，以免弄坏工程。" + check.problem + "。e.exe 的 SHA-256：" + hash;
     }();
     return problem;
 }
@@ -239,12 +272,10 @@ std::vector<Page> ListPages() {
         const Table assemblies(Part(kAssemblies));
         for (std::uint32_t i = 0; i < assemblies.count; ++i) {
             const void* assembly = assemblies.object(i);
-            const std::string_view name = Text(assembly, 0);
-            constexpr std::uint32_t kHidden = 2;
-            if (name.empty() || Field<std::uint32_t>(assembly, 8) & kHidden) {
-                continue;  // 程序树也不显示
+            if (!IsShown(assembly)) {
+                continue;
             }
-            pages.push_back({{PageType::kCode, assemblies.ids[i]}, std::string(name),
+            pages.push_back({{PageType::kCode, assemblies.ids[i]}, std::string(Text(assembly, 0)),
                              Field<std::uint32_t>(assembly, 0x44) != 0, Field<std::uint32_t>(assembly, 0x40)});
         }
         const Table forms(Part(kForms));
@@ -341,20 +372,98 @@ State GetState() {
 Identity GetIdentity() {
     CheckAccess();
     // IDE 只用标志的最低 3 位，而且只按位读写；它不存进文件。
-    constexpr int kShift = 16;
     static std::uint32_t last = 0;  // 重新加载 ELinker 后从 0 数起，所以先看工程里已有的
     auto& flags = Field<std::uint32_t>(kProject, kFlags);
-    if (const std::uint32_t number = flags >> kShift) {
+    if (const std::uint32_t number = flags >> kIdentityShift) {
         last = number;
     } else {
-        flags |= ++last << kShift;
+        flags |= ++last << kIdentityShift;
     }
     return {last};
 }
 
-Image::Image(HGLOBAL memory) : memory_(memory) {
+std::optional<Identity> CrashedIn() {
+    return g_corrupted ? std::optional<Identity>({g_crashed_in}) : std::nullopt;
+}
+
+std::optional<SaveMark> SaveMarkAtCrash() {
+    return g_corrupted ? std::optional(g_crash_mark) : std::nullopt;
+}
+
+SaveMark GetSaveMark() {
+    if (g_corrupted) {
+        throw Error(Reason::kDisabled, kCorrupted);
+    }
+    return ReadSaveMark();
+}
+
+ChangeMark GetChangeMark() {
+    if (g_corrupted) {
+        throw Error(Reason::kDisabled, kCorrupted);
+    }
+    ChangeMark mark{};
+    mark.encrypted = true;  // 万一读不出来，宁可当成有密码，不写没加密的内容
+    guard::Run([&] {
+        constexpr std::size_t kLog = 0x0C;     // 撤销对象里已经提交的记录
+        constexpr std::uint32_t kRecent = 512;
+        const entries::Buffer& log = Field<entries::Buffer>(entries::kUndo, kLog);
+        mark.position = std::min(At<std::uint32_t>(kUndoPosition), log.length);
+        mark.recent = 2166136261u;  // FNV-1a
+        for (std::uint32_t i = mark.position - std::min(mark.position, kRecent); i < mark.position; ++i) {
+            mark.recent = (mark.recent ^ static_cast<unsigned char>(log.data[i])) * 16777619u;
+        }
+        mark.forced = Field<int>(kProject, kForceModified) == 1;
+        mark.encrypted = !Text(kProject, kPassword).empty();
+    });
+    return mark;
+}
+
+std::string OpenPageTail(std::string_view end, std::uint32_t page) {
+    if (page == 0) {
+        return std::string(end);
+    }
+    constexpr std::size_t kHead = 8;  // 标记和校验在前面，校验是后面整个段头按 4 字节异或
+    constexpr std::size_t kSequence = kHead + 0x24;
+    const auto put = [](std::string& text, std::size_t at, std::uint32_t value) { std::memcpy(text.data() + at, &value, 4); };
+    const auto fold = [](std::string_view text) {
+        std::uint32_t folded = 0;
+        for (std::size_t i = 0; i < text.size(); i += 4) {
+            std::uint32_t part = 0;
+            std::memcpy(&part, text.data() + i, std::min<std::size_t>(4, text.size() - i));
+            folded ^= part;
+        }
+        return folded;
+    };
+    const auto sign = [&](std::string& section) { put(section, 4, fold(std::string_view(section).substr(kHead, 0x5C))); };
+
+    // 照 IDE 从程序树打开一页以后存出来的样子：哪一页在最前面，然后是每一页的长度、类型、编号和光标位置。
+    std::string data("\0\0\0\0\x14\0\0\0\x01\0\0\0\0\xFF\xFF\0\0\0\x80\0\0\0\0\0\0\0\0\0", 28);
+    put(data, 9, page);
+    std::string open(kHead + 0x5C, '\0');
+    std::memcpy(open.data(), end.data(), 4);
+    // 段的类型 0x09007319，后面是 IDE 编过码的段名。
+    constexpr char kName[] = "\x19\x73\0\x09\xC2\xE0\xB5\xB4\xA3\xC5\xC6\xBB\xC5\xCE\x3B\x19\x73\0\x09\x19\x73\0\x09\x19\x73\0\x09\x19\x73\0\x09\x19\x73";
+    std::memcpy(open.data() + kHead, kName, sizeof(kName) - 1);
+    const std::uint32_t sequence = Field<std::uint32_t>(end.data(), kSequence);
+    put(open, kSequence, sequence);
+    put(open, kHead + 0x28, 1);  // 可以没有的段
+    put(open, kHead + 0x2C, fold(data));
+    put(open, kHead + 0x30, static_cast<std::uint32_t>(data.size()));
+    sign(open);
+    std::string last(end);
+    put(last, kSequence, sequence + 1);
+    sign(last);
+    return open + data + last;
+}
+
+Image::Image(HGLOBAL memory, std::uint32_t page) : memory_(memory) {
+    constexpr std::size_t kEnd = 8 + 0x5C;  // 结束段只有段头
     const char* data = static_cast<const char*>(GlobalLock(memory_));
     bytes_ = {data, data ? ImageSize(data, GlobalSize(memory_)) : 0};
+    if (!bytes_.empty()) {
+        tail_ = OpenPageTail(bytes_.substr(bytes_.size() - kEnd), page);
+        bytes_.remove_suffix(kEnd);
+    }
     if (bytes_.empty()) {
         GlobalUnlock(memory_);
         GlobalFree(memory_);
@@ -370,7 +479,8 @@ Image::~Image() {
 }
 
 Image::Image(Image&& other) noexcept
-    : memory_(std::exchange(other.memory_, nullptr)), bytes_(std::exchange(other.bytes_, {})) {}
+    : memory_(std::exchange(other.memory_, nullptr)), bytes_(std::exchange(other.bytes_, {})),
+      tail_(std::move(other.tail_)) {}
 
 namespace {
 
@@ -412,7 +522,8 @@ bool SaveEncrypted(const std::string& path) {
         const bool had_errors = Field<int>(errors, kErrorCount) != 0;
         void* old_path = nullptr;
         entries::CopyString(&old_path, Part(kPath));
-        guard::Finally([&] { saved = entries::SaveProject(kProject, path.c_str(), 0) == 1; },
+        // 最后一个参数是要不要写“打开着哪些页”，不写的后果见 OpenPageTail。
+        guard::Finally([&] { saved = entries::SaveProject(kProject, path.c_str(), 1) == 1; },
                        [&] {
                            entries::AssignString(Part(kPath), &old_path);
                            entries::FreeString(&old_path);
@@ -427,11 +538,18 @@ bool SaveEncrypted(const std::string& path) {
 
 Image ExportImage() {
     HGLOBAL memory = nullptr;
-    Export("导出工程", false, [&] { memory = entries::SerializeProject(kProject); });
+    std::uint32_t page = 0;
+    Export("导出工程", false, [&] {
+        memory = entries::SerializeProject(kProject);
+        const Table assemblies(Part(kAssemblies));
+        for (std::uint32_t i = 0; i < assemblies.count && page == 0; ++i) {
+            page = IsShown(assemblies.object(i)) ? assemblies.ids[i] : 0;
+        }
+    });
     if (!memory) {
         throw Error(Reason::kFailed, "IDE 导出工程失败");
     }
-    return Image(memory);
+    return Image(memory, page);
 }
 
 }  // namespace project

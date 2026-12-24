@@ -43,15 +43,30 @@ public:
         }
     }
 
+    // 当前线程的请求只能在这个条件下执行：不符合时 check 抛出异常，说明原因。它在主线程上调用，紧接着就执行任务，
+    // 所以中间不会再变。动手之前的每一次 Call 都检查，动手以后不再检查。check 要很快返回；空的表示没有条件。
+    static void Expect(std::function<void()> check) {
+        if (current_) {
+            current_->expected_ = std::move(check);
+        }
+    }
+    // 当前线程的请求的条件，没有时为空。
+    static std::function<void()> expected() { return current_ ? current_->expected_ : nullptr; }
+
+    // 当前线程正在处理的请求，没有时为空。它在处理请求的线程的栈上，交给别的线程用时，要保证那个线程还没离开。
+    static const RequestScope* current() { return current_; }
+    // 对方还在等，也没有拖得太久。
+    bool wanted() const { return std::chrono::steady_clock::now() < deadline_ && connected_(); }
+
 private:
     friend class MainThread;
-
-    bool wanted() const { return std::chrono::steady_clock::now() < deadline_ && connected_(); }
 
     static inline thread_local RequestScope* current_ = nullptr;
     const FunctionRef<bool()> connected_;
     const std::chrono::steady_clock::time_point deadline_;
     bool confirm_ = false;
+    bool acted_ = false;  // 已经有一次 Call 是动手
+    std::function<void()> expected_;
     std::optional<std::chrono::milliseconds> patience_;  // 还能等多久，空表示还没等过
 };
 
@@ -93,14 +108,17 @@ private:
     struct Job {
         enum class State { kWaiting, kRunning, kDone, kCancelled };
         FunctionRef<void()> work;  // 指向调用方的局部变量。只有调用方还在等时才会调用
-        const RequestScope* request = nullptr;  // 不为空时，执行前先确认请求方还在等。也属于调用方
+        // 这两项不为空时，执行前先核对。也属于调用方。
+        const RequestScope* request = nullptr;             // 请求方还在等
+        const std::function<void()>* expected = nullptr;  // 请求的条件，见 RequestScope::Expect
         State state = State::kWaiting;
         std::exception_ptr error;
     };
 
     void Run(FunctionRef<void()> work);
-    // 排一次队。request 不为空时，执行前先确认请求方还在等。
-    void RunOnce(FunctionRef<void()> work, const RequestScope* request, std::chrono::milliseconds timeout);
+    // 排一次队。后两项的含义见 Job。
+    void RunOnce(FunctionRef<void()> work, std::chrono::milliseconds timeout, const RequestScope* request,
+                 const std::function<void()>* expected);
     void Wake();  // 让主线程来取任务。要先拿到 mutex_
     void RunJobs(void* const* frame);
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
@@ -117,4 +135,5 @@ private:
     std::deque<std::shared_ptr<Job>> jobs_;
     bool stopped_ = false;
     bool awake_ = false;  // 已经投了消息，主线程还没处理
+    std::chrono::steady_clock::time_point posted_at_;  // 最近一次投消息的时间
 };

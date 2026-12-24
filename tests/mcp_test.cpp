@@ -144,7 +144,7 @@ void TestLegacy() {
     CHECK(initialize("2025-11-25").body["result"]["protocolVersion"] == "2025-11-25");
     CHECK(initialize("2025-06-18").body["result"]["protocolVersion"] == "2025-06-18");
     CHECK(initialize("2024-11-05").body["result"]["protocolVersion"] == "2025-11-25");
-    CHECK(initialize("2025-11-25").body["result"]["serverInfo"]["version"] == "1.5.6");
+    CHECK(initialize("2025-11-25").body["result"]["serverInfo"]["version"] == "1.6.0");
     CHECK(initialize("2025-11-25").body["id"] == 0);
     CHECK(g_client == "old/1");
 

@@ -477,16 +477,18 @@ private:
     bool incomplete_ = false;
 };
 
-// 设计器开着，但有组件没有显示出来：IDE 刚弹过“创建组件失败”，或者用户删掉了扩展界面里最先创建的那个，窗口跟着没了。
-// 这时 IDE 的刷新函数会用到空指针或者已经释放的组件。
+// 设计器开着，但有组件没有显示出来：IDE 刚弹过“创建组件失败”，用户删掉了扩展界面里最先创建的那个，窗口跟着没了，或者
+// 支持库自己关掉了组件的窗口。这时 IDE 的刷新函数会用到空指针或者已经释放的组件，例如 0x5193E0 不检查组件有没有上级窗口。
 bool DesignerIsBroken(void* form) {
     bool broken = false;
     const DWORD code = guard::Run([&] {
         const FormRecords records(form);
         for (std::uint32_t i = 0; i < records.count && !broken; ++i) {
             Item item;
-            broken = form_format::Parse(records.at(i), item) && !item.is_menu() &&
-                     (!item.live || (i == 0 && !IsWindow(ItemRecords::Window(item))));
+            if (form_format::Parse(records.at(i), item) && !item.is_menu()) {
+                const HWND window = ItemRecords::Window(item);
+                broken = i == 0 ? !IsWindow(window) : !GetParent(window);
+            }
         }
     });
     return broken || code != 0;

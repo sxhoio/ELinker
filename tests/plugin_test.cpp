@@ -9,6 +9,7 @@
 #include <tlhelp32.h>
 #include <winhttp.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -181,10 +182,10 @@ Reply CallWhile(int port, const std::string& tool, bool pump) {
     return reply;
 }
 
-// 和真实客户端一样，靠返回的 pid 找到自己的端口。启动是异步的，先等一会儿。没有时返回 0。
+// 端口段的第一个是共用端口。启动是异步的，先等一会儿。没有时返回 0。
 int FindPort() {
     PumpFor(300ms);
-    for (int port = 19300; port <= 19319; ++port) {
+    for (int port = TestData::first_port; port < TestData::first_port + 20; ++port) {
         if (!CanConnect(port)) continue;
         const auto json = CallWhile(port, "get_current_eide_info", true).Json();
         if (json.is_object() && json.value("/result/structuredContent/pid"_json_pointer, 0u) == GetCurrentProcessId()) return port;
@@ -243,7 +244,7 @@ void TestLifecycle(const wchar_t* path, const std::string& project) {
     CHECK(library.notify(NL_ADD_NEW_ELEMENT, NAN_NEW_SUB, 0) == 0);
 
     const auto info = CallWhile(port, "get_current_eide_info", true).Json()["result"]["structuredContent"];
-    CHECK(info["port"] == port && info["project_path"] == project && info["plugin_version"] == "1.5.6");
+    CHECK(info["gateway_port"] == port && info["port"] > port && info["project_path"] == project && info["plugin_version"] == "1.6.0");
     CHECK(info["ide_supported"] == false && info["ide_sha256"].get<std::string>().size() == 64);
     CHECK(info["window_title"].get<std::string>().starts_with("易语言 - "));
 
@@ -466,6 +467,71 @@ void TestDialogManager(const wchar_t* path) {
     FreeLibrary(library.module);
 }
 
+// 本线程的全部窗口：顶层的（包括隐藏的）、消息窗口，以及它们里面的所有子窗口。
+std::vector<HWND> ThreadWindows() {
+    std::vector<HWND> windows;
+    const auto add = [](HWND window, LPARAM list) -> BOOL {
+        reinterpret_cast<std::vector<HWND>*>(list)->push_back(window);
+        return TRUE;
+    };
+    EnumThreadWindows(GetCurrentThreadId(), add, reinterpret_cast<LPARAM>(&windows));
+    for (HWND window = nullptr; (window = FindWindowExW(HWND_MESSAGE, window, nullptr, nullptr)) != nullptr;) {
+        if (GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId()) windows.push_back(window);
+    }
+    for (const HWND top : std::vector(windows)) EnumChildWindows(top, add, reinterpret_cast<LPARAM>(&windows));
+    return windows;
+}
+
+// 其中由插件创建的，返回它们的窗口类。
+std::vector<std::wstring> PluginWindows(HMODULE plugin) {
+    std::vector<std::wstring> classes;
+    for (const HWND window : ThreadWindows()) {
+        if (reinterpret_cast<HMODULE>(GetWindowLongPtrW(window, GWLP_HINSTANCE)) != plugin) continue;
+        wchar_t class_name[64];
+        GetClassNameW(window, class_name, 64);
+        classes.emplace_back(class_name);
+    }
+    return classes;
+}
+
+// 打开过设置页以后卸载，不能留下插件的窗口，也不能留下还挂着插件窗口过程的窗口。
+// 曾经留下了提示条：它的所有者是 IDE 主窗口，不随设置页销毁，卸载后收到下一条消息 IDE 就崩溃。
+// bar_first：工作夹（连同设置页）先被销毁，主窗口还在。
+void TestNothingLeft(const wchar_t* path, const fs::path& data, bool bar_first) {
+    std::ofstream(data / "config.json") << R"({"check_updates": false})";
+    const HWND bar = CreateWorkBar();
+    const HWND tab = GetDlgItem(bar, 1000);
+    Library library(path);
+    library.notify(NL_IDE_READY, 0, 0);
+    SelectTab(tab, 3);
+    const HWND page = FindWindowExW(tab, nullptr, L"ELinkerSettingsPage", nullptr);
+    const HWND menu = GetWindow(page, GW_CHILD);
+    for (const WPARAM section : {1, 2, 0}) {
+        SendMessageW(menu, LB_SETCURSEL, section, 0);
+        SendMessageW(page, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(menu), LBN_SELCHANGE), reinterpret_cast<LPARAM>(menu));
+        PumpFor(50ms);
+    }
+    const auto before = PluginWindows(library.module);
+    const auto has = [&](const wchar_t* class_name) { return std::ranges::count(before, std::wstring(class_name)) == 1; };
+    CHECK(has(L"ELinkerSettingsPage") && has(L"ELinkerMainThread") && has(L"ELinkerInstance") && has(TOOLTIPS_CLASSW));
+
+    if (bar_first) DestroyWindow(bar);
+    library.notify(NL_UNLOAD_FROM_IDE, 0, 0);
+    const auto left = PluginWindows(library.module);
+    for (const std::wstring& class_name : left) std::printf("     留下了 %ls\n", class_name.c_str());
+    CHECK(left.empty());
+    library.notify(NL_FREE_LIB_DATA, 0, 0);
+    CHECK(PluginThreadsAtMost(0));
+    CHECK(FreeLibrary(library.module) && GetModuleHandleW(L"ELinker.fne") == nullptr);
+
+    // IDE 自己的窗口上也不能还挂着：现在给每个窗口发消息，挂着的会跳进没有了的代码。
+    if (left.empty()) {
+        for (const HWND window : ThreadWindows()) SendMessageW(window, WM_NULL, 0, 0);
+        PumpFor(50ms);
+    }
+    if (!bar_first) DestroyWindow(bar);
+}
+
 std::wstring TextOf(HWND window) {
     wchar_t text[256];
     GetWindowTextW(window, text, 256);
@@ -631,6 +697,8 @@ int wmain(int argc, wchar_t** argv) {
     TestQuietTrees(argv[1]);
     TestNeighborTab(argv[1]);
     TestDialogManager(argv[1]);
+    TestNothingLeft(argv[1], data.path / "ELinker", false);
+    TestNothingLeft(argv[1], data.path / "ELinker", true);
     TestAbout(argv[1], data.path / "ELinker");
     TestConfig(argv[1], data.path / "ELinker");
     return Failures();

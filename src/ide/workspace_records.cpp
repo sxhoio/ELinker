@@ -209,8 +209,8 @@ std::string LoadFile(const std::filesystem::path& path) {
 // 由 plan() 读取最新的内容、核对并得出改动，再写入。读完以后又变了就重来，所以 plan 可能调用几次。
 // 返回这次新做的工程备份的路径。
 template <class Plan>
-std::string Workspace::ChangeRecords(PageType type, Plan plan) {
-    const std::lock_guard lock(write_mutex_);
+std::string Workspace::ChangeRecords(PageType type, const std::string& beyond_text, Plan plan) {
+    Writing writing(*this, beyond_text);
     std::string backup;
     for (int attempt = 0;; ++attempt) {
         RequireIdle();
@@ -220,12 +220,22 @@ std::string Workspace::ChangeRecords(PageType type, Plan plan) {
             return backup;
         }
         main_thread_.Call([] { return project::CheckWritable(), true; });  // 不能写入时不用做备份
-        if (std::string path = Backup(); !path.empty()) {
+        if (std::string path = writing.Backup(); !path.empty()) {
             backup = std::move(path);
         }
         RequireIdle();
         try {
-            main_thread_.Call([&] { return project::ChangeRecords(type, changes), true; });
+            writing.Call([&] { return project::ChangeRecords(type, changes), true; });
+            // 名称没有改也没有删，代码里的文字就不会变。
+            if (std::ranges::all_of(changes, [&](const project::RecordChange& change) {
+                    record_format::Record old, now;
+                    return !change.id || (record_format::Split(type, change.expected, old) &&
+                                          record_format::Split(type, change.content, now) && old.name == now.name);
+                })) {
+                writing.Only(type == PageType::kConstant
+                                 ? std::vector<Writing::Touched>{{{type, 0}, project::FixedPageName(type)}}
+                                 : std::vector<Writing::Touched>());
+            }
             return backup;
         } catch (const project::Error& error) {
             if (error.reason != project::Error::Reason::kChanged) {
@@ -258,7 +268,7 @@ records::ConstantsWritten Workspace::WriteConstants(const std::vector<records::C
         throw Problem("items 不能为空");
     }
     records::ConstantsWritten written;
-    written.backup = ChangeRecords(PageType::kConstant, [&] {
+    written.backup = ChangeRecords(PageType::kConstant, {}, [&] {
         const std::vector<project::Record> constants = main_thread_.Call(project::ReadConstants);
         std::vector<project::RecordName> names = main_thread_.Call(project::ListRecords);
         const std::vector<project::RecordName> old_names = names;
@@ -365,7 +375,7 @@ std::vector<records::Resource> Workspace::ListResources(std::optional<PageType> 
 records::ResourceWritten Workspace::AddResource(const records::ResourceFile& file) {
     const std::string data = LoadFile(file.file);
     records::ResourceWritten written{};
-    written.backup = ChangeRecords(file.type, [&] {
+    written.backup = ChangeRecords(file.type, std::string("加入") + KindName(file.type) + "“" + file.name + "”", [&] {
         std::vector<project::RecordName> names = main_thread_.Call(project::ListRecords);
         const std::vector<std::uint32_t> ids = Find(names, file.type, file.name);
         record_format::Record record;
@@ -433,7 +443,7 @@ records::Resource Workspace::ExportResource(PageType type, const std::string& na
 }
 
 std::string Workspace::DeleteResource(PageType type, const std::string& name, const std::string& hash) {
-    return ChangeRecords(type, [&] {
+    return ChangeRecords(type, std::string("删除") + KindName(type) + "“" + name + "”", [&] {
         const std::vector<std::uint32_t> ids = Find(main_thread_.Call(project::ListRecords), type, name);
         if (ids.empty()) {
             throw Problem(std::string("没有名为“") + name + "”的" + KindName(type) + "，没有删除");

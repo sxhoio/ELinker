@@ -121,30 +121,30 @@ std::string IsoTime(const FILETIME& time) {
 }  // namespace
 
 // 把磁盘上的旧文件原样复制到备份文件夹。最近一份已经和它相同时直接用那一份。
-fs::path Workspace::BackUpOldFile(const fs::path& file) {
+recovery::Backup Workspace::BackUpOldFile(const fs::path& file) {
     std::error_code ignored;
-    fs::create_directories(backup_folder_, ignored);
-    const std::wstring ending = L" " + file.stem().wstring() + kBeforeSave;
+    const std::wstring name = file.stem().wstring();
+    const std::wstring ending = L" " + recovery::PlainName(name) + L"（保存前）.e";
     fs::path newest;
     for (const auto& entry : fs::directory_iterator(backup_folder_, ignored)) {
         if (entry.path().filename().wstring().ends_with(ending)) {
             newest = std::max(newest, entry.path());
         }
     }
-    if (!newest.empty() && SameContent(newest, file)) {
-        return newest;
+    if (recovery::Hold hold(newest); hold && SameContent(newest, file)) {
+        return {newest, std::move(hold)};
     }
-    const std::wstring stamp = BackupStamp();
-    const fs::path partial = backup_folder_ / (stamp + L".tmp");
-    const fs::path path = backup_folder_ / (stamp + ending);
-    if (!CopyFileW(file.c_str(), partial.c_str(), TRUE) || !SameContent(partial, file) ||
-        !MoveFileExW(partial.c_str(), path.c_str(), 0)) {
-        DeleteFileW(partial.c_str());
-        throw Problem("保存前要先备份磁盘上的旧文件，但备份没有写成功，所以没有保存，文件没有变。请检查磁盘空间：" +
+    recovery::Draft draft(backup_folder_);
+    recovery::Backup backup;
+    if (CopyFileW(file.c_str(), draft.path().c_str(), TRUE) && SameContent(draft.path(), file)) {
+        backup = draft.Commit(recovery::Kind::kBeforeSave, name);
+    }
+    if (backup.path.empty()) {
+        throw Problem("保存前要先备份磁盘上的旧文件，但备份没有写成功，所以没有保存，文件没有变。" +
+                      (draft.problem().empty() ? "请检查磁盘空间" : "原因：" + draft.problem()) + "。备份文件夹：" +
                       ToUtf8(backup_folder_.wstring()));
     }
-    PruneBackups();
-    return path;
+    return backup;
 }
 
 Workspace::SaveResult Workspace::Save(const std::string& expected_path) {
@@ -159,7 +159,9 @@ Workspace::SaveResult Workspace::Save(const std::string& expected_path) {
                       expected_path + "”。可能连到了别的 IDE，或者用户换了工程，请先核对");
     }
     const bool existed = CheckReplaceable(file.wstring(), result.path);
-    const fs::path backup = existed ? BackUpOldFile(file) : fs::path();
+    // 保存完以前一直占着这一份，还原要用它。
+    const recovery::Backup old = existed ? BackUpOldFile(file) : recovery::Backup();
+    const fs::path& backup = old.path;
     result.backup = ToUtf8(backup.wstring());
 
     // 没写成时调用：旧文件变了或者没了就还原。返回接在错误后面的说明。
@@ -195,6 +197,7 @@ Workspace::SaveResult Workspace::Save(const std::string& expected_path) {
         }
         throw Problem("IDE 没有把工程写成功，可能是磁盘满了、文件夹不能写，或者文件刚好被别的程序占用。没有保存，IDE 里的修改都还在。" + restore());
     }
+    recovery::ProjectSaved();
     WIN32_FILE_ATTRIBUTE_DATA info{};
     GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &info);
     result.size = static_cast<unsigned long long>(info.nFileSizeHigh) << 32 | info.nFileSizeLow;

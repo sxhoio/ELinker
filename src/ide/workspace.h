@@ -17,7 +17,9 @@
 #include "ide/project.h"
 #include "ide/record_store.h"
 #include "ide/records.h"
+#include "ide/recovery.h"
 #include "ide/rename.h"
+#include "line_diff.h"
 #include "main_thread.h"
 
 namespace project {
@@ -57,6 +59,7 @@ struct FormServices;
 //   - 只替换有变化的子程序，整个写入是一步撤销，不切换用户的界面。没有变化时不写，也不产生快照。
 //   - 程序集名称、基类、公开和备注（“.程序集”行）、支持库、常量、图片、声音不能改，会抛 Problem。
 //   - 每次打开工程后的第一次写入之前先备份工程，大工程约占用主线程 0.3 秒。备份不成功就不写。
+//     以后每次写入前后，把变过的代码页写进恢复文件夹，隔一段时间换一份完整的副本，见 recovery.h。
 //     工程有密码时，备份由 IDE 自己的存盘函数写出，带同样的密码，在主线程上写磁盘。
 class Workspace {
 public:
@@ -136,12 +139,7 @@ public:
         std::string new_text;
         bool replace_all = false;
     };
-    struct Hunk {
-        int old_line;
-        int new_line;
-        std::vector<std::string> removed;
-        std::vector<std::string> added;
-    };
+    using Hunk = line_diff::Hunk;
     struct Renamed {
         struct Page {
             std::string name;
@@ -205,8 +203,12 @@ public:
     WriteResult DeletePage(const std::string& page, const std::string& base_hash);
 
     // 别的模块要改工程时（例如导入模块）走这里：和上面的写入排队，检查能不能写、没备份过就先备份，再调用 work。
-    // work 在调用线程执行。返回这次新做的工程备份的路径，没有新做时为空。
-    std::string Modify(const std::function<void()>& work);
+    // work 在调用线程执行，返回工程有没有改动。what 是这次要做的事，例如“添加易模块“甲””，出错以后用来告诉用户要重做什么。
+    // 返回这次新做的工程备份的路径，没有新做时为空。
+    std::string Modify(const std::string& what, const std::function<bool()>& work);
+    // 编译之前调用：编译也会出严重错误，工程有没存盘的改动时，先保证磁盘上有一份跟得上的完整副本。不抛异常，
+    // 没留成时照样可以编译，原因见 recovery::Warning。
+    void BeforeCompile();
 
     struct SaveResult {
         std::string path;
@@ -258,6 +260,7 @@ private:
         std::string name;
         bool is_class;
     };
+    class Writing;
     struct Snapshot {
         std::string id;
         project::PageId page;
@@ -290,11 +293,12 @@ private:
     // 找出一个声明改了哪些名称。只有它自己用的（参数和局部变量）直接在 edit.text 里改好，其余的放进 edit.changes。
     void FindRenames(const Target& page, const std::string& page_text, ItemEdit& edit);
     struct PreparedRename;
-    PreparedRename PrepareRename(std::vector<project::NameChange> changes, bool dry_run, bool keep_dll_entry);
-    Renamed Summarize(const PreparedRename& prepared, const project::RenameOutcome& outcome, const Target& page);
+    PreparedRename PrepareRename(Writing& writing, std::vector<project::NameChange> changes, bool dry_run, bool keep_dll_entry);
+    Renamed Summarize(Writing& writing, const PreparedRename& prepared, const project::RenameOutcome& outcome,
+                      const Target& page);
     // 改名，再写入声明的其他改动，合成一步撤销。读完以后工程又变了就返回 false，没有改动。
-    bool WriteRenamed(const Target& page, const std::string& old_raw, const ItemEdit& edit, bool dry_run, WriteResult& result,
-                      std::string& written);
+    bool WriteRenamed(Writing& writing, const Target& page, const std::string& old_raw, const ItemEdit& edit, bool dry_run,
+                      WriteResult& result, std::string& written);
     // 以下几个在 workspace_forms.cpp。
     Target FindForm(const std::string& name);
     void Remember(forms::Version version);
@@ -303,19 +307,65 @@ private:
                            const std::set<std::uint32_t>* used);
     project::FormServices FormServicesOf();
     void CheckSession();
-    std::string Backup();
-    std::filesystem::path BackUpOldFile(const std::filesystem::path& file);  // 在 workspace_save.cpp
-    static constexpr wchar_t kBeforeSave[] = L"（保存前）.e";  // 保存前的备份，文件名都这样结尾
-    static std::wstring BackupStamp();  // 备份文件名开头的时间，按名称排序就是按时间排序
-    void PruneBackups() const;
+    // 一次写入，从排队到结束。所有写入都用它：要先有它才能调用 Backup，写成功离开时由它把改动补进恢复文件，所以不会漏。
+    class Writing {
+    public:
+        // beyond_text 是代码文字里看不出来的改动，写成要做的事，例如“改窗口“登录””，没有就给空串。
+        Writing(Workspace& workspace, std::string beyond_text);
+        ~Writing();
+        Writing(const Writing&) = delete;
+        Writing& operator=(const Writing&) = delete;
+        // 每次修改之前都要调用，保证磁盘上有能找回全部改动的文件，见 recovery.h。
+        // 打开工程后第一次调用时做一份完整的备份并返回它的路径，以后返回空。失败时抛异常，不能写入。
+        std::string Backup();
+        // 在主线程执行这次修改，返回 work 的结果。
+        template <class Work>
+        auto Call(Work work) {
+            return workspace_.main_thread_.Call([&] {
+                before_ = project::GetChangeMark();
+                auto result = work();
+                after_ = project::GetChangeMark();
+                saving_ = project::GetSaveMark();
+                return result;
+            });
+        }
+        // 这次修改只会动到这些页的文字，离开时就不用把别的页都读一遍。没有调用过时当作每一页都可能变。
+        struct Touched {
+            project::PageId id;
+            std::string name;
+            std::string text = {};  // UTF-8，空的到时候再读
+            std::string note = {};  // 见 recovery::Page
+        };
+        void Only(std::vector<Touched> pages) { only_ = std::move(pages); }
+        // 其实没有改动，离开时不用补。
+        void Unchanged() { started_ = false; }
+
+    private:
+        bool KeepOnly();
+
+        Workspace& workspace_;
+        const std::lock_guard<std::mutex> lock_;
+        const std::string beyond_text_;
+        const int exceptions_;
+        bool started_ = false;
+        std::optional<project::ChangeMark> before_, after_;  // 最近一次修改前后的状态
+        project::SaveMark saving_;                           // 最近一次修改以后的
+        std::optional<std::vector<Touched>> only_;
+    };
+    // 让恢复文件跟上工程现在的样子。
+    void UpdateRecovery(const std::string& beyond_text);
+    project::Identity CopyProject(recovery::Kind kind, std::filesystem::path& path);
+    std::vector<recovery::Page> ReadTextPages();
+    std::string ReadTextPage(project::PageId id);
+    recovery::Backup BackUpOldFile(const std::filesystem::path& file);  // 在 workspace_save.cpp
     template <class Plan>
-    std::string ChangeRecords(project::PageType type, Plan plan);
+    std::string ChangeRecords(project::PageType type, const std::string& beyond_text, Plan plan);
 
     MainThread& main_thread_;
     const HWND ide_window_;
     const std::filesystem::path backup_folder_;
 
-    std::mutex write_mutex_;  // 一次只做一个写入；以下成员只在持有它时使用
+    std::mutex write_mutex_;  // 一次只做一个写入，由 Writing 锁住；以下成员只在持有它时使用
     std::optional<project::Identity> session_;  // 已经备份过的那次打开
     std::list<Snapshot> snapshots_;             // 旧的在前
     int next_snapshot_ = 1;

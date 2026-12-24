@@ -2,10 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
+#include <string_view>
 
 // 易语言 5.95 主程序的内部入口。
-// 主程序没有重定位表，地址是固定的。Mismatch() 返回空之前，这里的任何入口都不能调用。
+// 主程序没有重定位表，地址是固定的。Check() 没有发现问题之前，这里的任何入口都不能调用。
 namespace entries {
 
 // IDE 的字节缓冲区。内存来自 IDE 自己的池，只能用 FreeBuffer 释放。
@@ -168,7 +170,23 @@ inline const auto CommitUndo = reinterpret_cast<void(__thiscall*)(void* undo, Bu
 // 撤销（undo 为 1）或重做一步。quiet 为 1 时只还原数据，不恢复光标，也不打开或切换页。
 inline const auto StepUndo = reinterpret_cast<void(__thiscall*)(void* host, int undo, int quiet)>(0x4AE040);
 
-// 逐个核对上面的入口，以及源码其他地方写死的主程序地址。全部一致返回空，否则说明第一处不符（UTF-8）。
-std::string Mismatch();
+// ---------------------------------------------------------------- 核对
+
+struct Entry {
+    const char* name;
+    const void* address;
+    std::string_view signature;  // 空格分隔的十六进制字节，?? 不比较
+    // 0 表示开头不能变。否则允许开头是别的插件挂钩写的跳转，值是被它换掉的几条指令一共多少字节，不少于 5。
+    int hook_size = 0;
+};
+
+struct CheckResult {
+    std::string problem;  // 哪里不符、是谁改的、怎么办，给用户看。空表示都能用
+    std::string hooked;   // 被挂了钩子但不影响使用的入口，写日志用。没有就为空
+};
+
+// 逐个核对上面的入口，以及源码其他地方写死的主程序地址。文字都是 UTF-8。
+CheckResult Check();
+CheckResult Check(std::span<const Entry> entries);
 
 }  // namespace entries

@@ -43,7 +43,8 @@ Tool MakeSaveTool(MainThread& main_thread, const std::shared_ptr<Workspace>& wor
     Tool tool = std::move(tools.front());
     tool.call = [save = std::move(tool.call)](int port, const json& arguments) {
         // 每次都读磁盘：几个 IDE 共用一份设置，用户可能是在别的 IDE 里改的。
-        if (!LoadConfig().allow_save) {
+        // 出过严重错误时先说这件事：不能叫用户自己去保存。
+        if (!project::CrashedIn() && !LoadConfig().allow_save) {
             throw ToolError("用户没有允许 AI 保存工程，没有保存，文件没有变。需要保存时，请让用户在 ELinker 设置页的“状态”里"
                             "勾选“允许 AI 保存工程”，或者自己按 Ctrl+S 保存。");
         }

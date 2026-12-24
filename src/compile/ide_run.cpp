@@ -14,12 +14,14 @@
 #include "app_data.h"
 #include "compile/error.h"
 #include "compile/link_actions.h"
+#include "compile/linker.h"
 #include "compile/prompts.h"
 #include "ide/access.h"
 #include "ide/entries.h"
 #include "ide/guard.h"
 #include "ide/page_writer.h"
 #include "ide/project.h"
+#include "ide/recovery.h"
 #include "ide/rename.h"
 #include "ide_info.h"
 #include "text.h"
@@ -68,6 +70,7 @@ auto real_go_to = reinterpret_cast<int(__thiscall*)(void* editor, int sub, int r
 auto real_check_text = entries::CheckText;
 auto real_message_box_a = MessageBoxA;
 auto real_message_box_w = MessageBoxW;
+auto real_create_process = CreateProcessA;  // tools\link.dll 用它启动链接器和链接后动作
 
 struct Entry {
     std::uintptr_t address;
@@ -160,6 +163,9 @@ private:
                                    void* error, void* formatted, int a, int b, int c, int d, int e);
     static int WINAPI OnMessageBoxA(HWND owner, LPCSTR text, LPCSTR caption, UINT type);
     static int WINAPI OnMessageBoxW(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type);
+    static BOOL WINAPI OnCreateProcess(LPCSTR program, LPSTR command, LPSECURITY_ATTRIBUTES process, LPSECURITY_ATTRIBUTES thread,
+                                       BOOL inherit, DWORD flags, LPVOID environment, LPCSTR directory, LPSTARTUPINFOA startup,
+                                       LPPROCESS_INFORMATION information);
     static LRESULT CALLBACK OnDialog(int code, WPARAM wparam, LPARAM lparam);
     static LONG Hook(bool install);
 
@@ -167,6 +173,7 @@ private:
     void Dismiss(HWND dialog);
 
     const DWORD thread_ = GetCurrentThreadId();
+    const std::string path_;
     const ULONGLONG begin_ = GetTickCount64();
     FILETIME begin_time_;         // 和 begin_ 是同一时刻，用来和进程的启动时间比
     ULONGLONG dialog_since_ = 0;  // 从什么时候起，正在等的程序开着对话框；0 是没有
@@ -178,6 +185,7 @@ private:
     CString output_name_{};
     HHOOK dialog_hook_ = nullptr;
     std::vector<HWND> dialogs_;  // 编译期间新建、还没处理的对话框
+    HeldLibraries libraries_;
 };
 
 LONG Takeover::Hook(bool install) {
@@ -190,6 +198,7 @@ LONG Takeover::Hook(bool install) {
         {reinterpret_cast<void**>(&real_check_text), reinterpret_cast<void*>(OnCheckText)},
         {reinterpret_cast<void**>(&real_message_box_a), reinterpret_cast<void*>(OnMessageBoxA)},
         {reinterpret_cast<void**>(&real_message_box_w), reinterpret_cast<void*>(OnMessageBoxW)},
+        {reinterpret_cast<void**>(&real_create_process), reinterpret_cast<void*>(OnCreateProcess)},
     };
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
@@ -203,7 +212,7 @@ LONG Takeover::Hook(bool install) {
     return DetourTransactionCommit();  // 前面任何一步失败，这里都会全部取消并返回错误
 }
 
-Takeover::Takeover(const std::string& path) {
+Takeover::Takeover(const std::string& path) : path_(path) {
     GetSystemTimeAsFileTime(&begin_time_);
     if (Hook(true) != NO_ERROR) {
         throw Error("不能接管 IDE 的输出，没有开始编译");
@@ -297,6 +306,22 @@ int WINAPI Takeover::OnMessageBoxW(HWND owner, LPCWSTR text, LPCWSTR caption, UI
     return takeover ? takeover->Reply(text ? ToGbk(text) : "", type) : real_message_box_w(owner, text, caption, type);
 }
 
+// 几个易语言同时链接时，互相不能影响。链接器的临时文件放进输出文件所在的目录，那是这次编译专用的，结束后整个删除。
+// 只改链接器的环境变量，不改 IDE 自己的：链接后动作可以写 $(OS_TEMP)，它启动的程序也可能一直开着，都不能用会被删掉的目录。
+BOOL WINAPI Takeover::OnCreateProcess(LPCSTR program, LPSTR command, LPSECURITY_ATTRIBUTES process, LPSECURITY_ATTRIBUTES thread,
+                                      BOOL inherit, DWORD flags, LPVOID environment, LPCSTR directory, LPSTARTUPINFOA startup,
+                                      LPPROCESS_INFORMATION information) {
+    std::wstring own;
+    if (Takeover* const takeover = Current(); takeover && command && IsLinker(command, takeover->path_)) {
+        takeover->libraries_.Hold(command);
+        if (!environment && !(own = LinkerEnvironment(takeover->path_)).empty()) {
+            environment = own.data();
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+    }
+    return real_create_process(program, command, process, thread, inherit, flags, environment, directory, startup, information);
+}
+
 // 消息框以外的对话框，例如易模块的密码框、支持库自己的窗口。一律取消，并把编译当作失败。
 LRESULT CALLBACK Takeover::OnDialog(int code, WPARAM wparam, LPARAM lparam) {
     if (Takeover* const takeover = Current()) {
@@ -379,9 +404,14 @@ IdeOutcome CompileInIde(const std::string& path, Target target, bool static_link
         project::access::ClearBusyFlags();
         guard::Run([&] { point.Return(); });
         char message[200];
-        std::snprintf(message, sizeof(message), "编译中 IDE 内部出错（0x%08lX）%s", exception,
-                      exception == guard::kCppException ? "，可能是内存不足" : "。请保存工程并重新启动易语言");
+        std::snprintf(message, sizeof(message), "编译中 IDE 内部出错（0x%08lX）", exception);
         outcome.crash = message;
+        if (exception == guard::kCppException) {
+            outcome.crash += "，可能是内存不足";
+        } else {
+            project::access::MarkCorrupted();
+            outcome.crash += "。" + recovery::CrashAdvice();
+        }
     } else if (editor) {
         outcome.jump = host.locate(editor, Field<int>(editor, kCaretRow));
     }

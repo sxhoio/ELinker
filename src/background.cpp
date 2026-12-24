@@ -7,14 +7,14 @@
 
 void Background::Post(std::function<void()> work) {
     const std::lock_guard lock(mutex_);
-    queue_.push_back(std::move(work));
     if (!active_) {
         if (thread_.joinable()) {
             thread_.join();  // 上一个线程已经做完，马上就会结束
         }
+        thread_ = std::thread([this] { Run(); });  // 建不了线程时抛出异常，什么都没有改。它要等这里放开锁才取工作
         active_ = true;
-        thread_ = std::thread([this] { Run(); });
     }
+    queue_.push_back(std::move(work));
 }
 
 void Background::Wait() {

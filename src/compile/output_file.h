@@ -1,6 +1,9 @@
 #pragma once
 
+#include <windows.h>
+
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "compile/compile.h"
@@ -13,6 +16,7 @@ namespace compile {
 class OutputFile {
 public:
     // 检查 path 能不能写，并建好临时目录。不行就抛 Error，此时磁盘没有任何变化。
+    // 另一个易语言正在编译到同一个文件时也不行，不管两边的路径怎么写。
     OutputFile(const std::wstring& path, Target target);
     ~OutputFile();  // 删除临时目录和里面的一切
     OutputFile(const OutputFile&) = delete;
@@ -26,7 +30,12 @@ public:
     std::uint64_t Commit();
 
 private:
+    struct CloseClaim {
+        void operator()(void* claim) const { CloseHandle(claim); }
+    };
+
     const Target target_;
+    std::unique_ptr<void, CloseClaim> claim_;  // 占住 path_，别的易语言这时不能编译到它。进程退出时系统会放开
     std::wstring path_;
     std::wstring directory_;
     std::wstring temporary_;

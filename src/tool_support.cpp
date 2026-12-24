@@ -70,12 +70,24 @@ void ThrowConflict(const Workspace::Conflict& conflict) {
     throw ToolError(conflict.what(), std::move(latest));
 }
 
-void ThrowProjectError(const project::Error& error) {
+std::string Describe(const project::Error& error) {
     std::string text = Sentence(error.what());
     if (error.reason == project::Error::Reason::kNoProject) {
         text += "请让用户在易语言里打开工程后重试。";
+    } else if (error.reason == project::Error::Reason::kDisabled || error.reason == project::Error::Reason::kFailed) {
+        text += recovery::CrashAdvice();
     }
-    throw ToolError(text);
+    return text;
+}
+
+void AddRecoveryWarning(json& result) {
+    if (std::string warning = recovery::Warning(); !warning.empty()) {
+        result["recovery_warning"] = std::move(warning);
+    }
+}
+
+void ThrowProjectError(const project::Error& error) {
+    throw ToolError(Describe(error));
 }
 
 void AddWorkspaceTools(std::vector<Tool>& tools, std::span<const WorkspaceTool> added, MainThread& main_thread,

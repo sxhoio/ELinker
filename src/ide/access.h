@@ -114,6 +114,9 @@ inline void ClearBusyFlags() {
     At<int>(kQuiet) = 0;
 }
 
+// 以后不再访问工程，见 CrashedIn。
+void MarkCorrupted();
+
 // 把 guard::Run 的异常码变成 Error 抛出。fatal 表示中途失败会留下不一致的数据，以后不能再访问。
 [[noreturn]] void Fail(const char* action, DWORD code, bool fatal);
 

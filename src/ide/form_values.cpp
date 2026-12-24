@@ -151,18 +151,19 @@ void WithHost(Work work) {
     WithHosts([&](Hosts& hosts) { work(hosts.emplace_back()); });
 }
 
-HUNIT CreateUnit(units::Host& host, const UnitData& unit, std::string_view data) {
+HUNIT CreateUnit(units::Host& host, const UnitData& unit, std::string_view data, std::uint32_t id) {
     const LIB_DATA_TYPE_INFO* const type = FindComponentType(unit.type);
-    return type ? host.Create(*type, data, unit.form, unit.id, unit.width, unit.height) : 0;
+    return type ? host.Create(*type, data, unit.form, unit.width, unit.height, id) : 0;
 }
 
 // 连同它的选择夹和里面的组件一起创建，步骤和 IDE 打开设计器时（0x515E50）一样：先都建在窗口上，再移进容器，最后各发两个消息。
+// 选择夹把里面的组件的编号记进自己的数据，所以这时要用真的编号。别的支持库的组件它不记，不能用，原因见 Host::Create。
 HUNIT CreateInPlace(units::Host& host, const UnitData& unit, std::string_view data) {
     std::vector<HUNIT> made;
     for (const UnitData& container : unit.container) {
-        made.push_back(CreateUnit(host, container, container.data));
+        made.push_back(CreateUnit(host, container, container.data, container.id));
     }
-    const HUNIT created = made.emplace_back(CreateUnit(host, unit, data));
+    const HUNIT created = made.emplace_back(CreateUnit(host, unit, data, unit.id));
     if (std::ranges::find(made, 0) != made.end()) {
         return 0;
     }
@@ -173,7 +174,7 @@ HUNIT CreateInPlace(units::Host& host, const UnitData& unit, std::string_view da
         if (!FindComponentType(each.type)) {  // 所在的支持库没有载入，设计器里也不会有它
             continue;
         }
-        const HUNIT child = CreateUnit(host, each, each.data);
+        const HUNIT child = CreateUnit(host, each, each.data, HIWORD(each.type) == HIWORD(unit.type) ? each.id : 0);
         if (!child) {
             return 0;
         }
@@ -390,7 +391,7 @@ std::vector<PropertyValue> ReadData(const UnitData& unit) {
     const LIB_DATA_TYPE_INFO& type = RequireType(unit);
     std::vector<PropertyValue> values;
     WithHost([&](units::Host& host) {
-        if (const HUNIT created = host.Create(type, unit.data, unit.form, unit.id, unit.width, unit.height)) {
+        if (const HUNIT created = host.Create(type, unit.data, unit.form, unit.width, unit.height)) {
             values = units::ReadValues(type, units::Describe(type), created);
         }
     });
@@ -412,7 +413,7 @@ int CountTabs(const UnitData& unit) {
     const LIB_DATA_TYPE_INFO& type = RequireType(unit);
     int count = -1;
     WithHost([&](units::Host& host) {
-        if (const HUNIT created = host.Create(type, unit.data, unit.form, unit.id, unit.width, unit.height)) {
+        if (const HUNIT created = host.Create(type, unit.data, unit.form, unit.width, unit.height)) {
             constexpr std::size_t kWindowHandle = 0x1C;  // IDE 也是这样取得选择夹的当前子夹
             count = static_cast<int>(SendMessageA(Field<HWND>(reinterpret_cast<const void*>(created), kWindowHandle),
                                                   TCM_GETITEMCOUNT, 0, 0));
@@ -508,7 +509,7 @@ ChangedData ChangeProperties(const UnitData& unit, const std::vector<PropertyEdi
         const auto notify = units::Interface<PFN_NOTIFY_PROPERTY_CHANGED>(type, ITF_NOTIFY_PROPERTY_CHANGED);
         const auto get_all = units::Interface<PFN_GET_ALL_PROPERTY_DATA>(type, ITF_GET_ALL_PROPERTY_DATA);
         const auto create = [&](std::string_view data) {
-            return host.Create(type, data, unit.form, unit.id, unit.width, unit.height);
+            return host.Create(type, data, unit.form, unit.width, unit.height);
         };
         // 要改的那个。读属性做比较的总是单独创建的：子夹归属里有活动组件的指针，每次都不同。
         const auto place = [&](std::string_view data) {

@@ -13,7 +13,7 @@ target_include_directories(civetweb SYSTEM PUBLIC civetweb/include)
 target_compile_definitions(civetweb PRIVATE NO_SSL NO_CGI NO_FILES NO_CACHING NO_THREAD_NAME ELINKER_CALLBACK_ONLY
                            SOCKET_TIMEOUT_QUANTUM=0x7fffffff)
 target_compile_options(civetweb PRIVATE /W0)
-target_link_libraries(civetweb PUBLIC ws2_32)
+target_link_libraries(civetweb PUBLIC ws2_32 mswsock)
 
 # 编译期间接管 IDE 的输出和提示框要用它挂钩。
 add_library(detours STATIC detours/detours.cpp detours/disasm.cpp detours/modules.cpp)

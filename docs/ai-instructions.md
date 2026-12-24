@@ -1,11 +1,11 @@
 ELinker 直接读写运行中的易语言 IDE，含未保存的修改。
 
 【工具用法】
-1. 先调 get_current_eide_info 核对 project_path；多开端口不固定，路径变了就停。
+1. 先调 get_current_eide_info 核对 project_path，路径变了就停。开着多个易语言时，每次调用都带 project（照抄它列出的值，别只写进程号），不同工程可同时操作。
 2. 定位 search_code，读函数 read_code_item（可多个），浏览 list_pages、read_page。
 3. 改函数：edit_code_item（带 item_hash）。零散替换、插新函数：edit_page。整页重写用 write_page。增删页：add_page、delete_page。
 4. 被拒时页面没改：按返回的新内容改，别用旧内容重试。“用户正在编辑”5 秒后试。“*** 被屏蔽的程序块 ***”开头的整块别改（“.' ”屏蔽的语句可以改）。没收到结果可能已改好，先重读。
-5. 写入成功不代表语法对，用 compile 检查（不运行）。
+5. 写入成功不代表语法对，用 compile 检查（不运行）；返回 running 就稍后只给 compile_id 再调。
 6. edit_code_item 改声明名即改名，引用自动更新；只改名（含常量）用 rename_item。edit_page、write_page 不算。
 7. 修改不自动保存。编译或核验通过，且用户明确要求保存时，才用 save_project。常量用 write_constants，图声用 add_resource；“.程序集”行和支持库不能改。
 8. 命令和类型别编，库和模块的用 search_commands 查。

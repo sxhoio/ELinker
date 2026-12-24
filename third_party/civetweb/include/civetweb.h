@@ -449,6 +449,23 @@ CIVETWEB_API struct mg_context *mg_start(const struct mg_callbacks *callbacks,
                                          const char **configuration_options);
 
 
+/* ELinker: see elinker.patch. Also accept connections from sock, a listening
+   socket that other processes accept from as well. It has to be non-blocking,
+   and it must stay open until mg_stop() returned; mg_stop() does not close it.
+   Call this at most once for a running server.
+   When a connection arrives while should_yield returns nonzero, the other
+   processes get 20 ms to take it first. should_yield runs in the master
+   thread.
+   Never holds more than max_connections of them at the same time, so the other
+   worker threads always remain available to our own listener. The rest stays in
+   the queue of the shared listener, where any process may take them. */
+CIVETWEB_API void
+mg_elinker_share(struct mg_context *ctx,
+                 uintptr_t sock,
+                 int max_connections,
+                 int (*should_yield)(const struct mg_context *ctx));
+
+
 /* Stop the web server.
 
    Must be called last, when an application wants to stop the web server and
