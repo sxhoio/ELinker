@@ -196,7 +196,7 @@ bool CanCopy(const Answer& answer) {
 
 class Projects {
 public:
-    explicit Projects(const std::filesystem::path& folder) : folder_(folder / L"工程") {
+    explicit Projects(const std::filesystem::path& folder, const wchar_t* name = L"工程") : folder_(folder / name) {
         std::filesystem::create_directories(folder_ / L"另一个");
     }
     std::filesystem::path Create(const std::filesystem::path& name) const {
@@ -205,7 +205,8 @@ public:
     }
     // 指向同一个文件夹的另一种写法。
     std::filesystem::path OtherSpelling() const {
-        const std::filesystem::path link = folder_.parent_path() / L"链接";
+        std::filesystem::path link = folder_;
+        link += L"-link";
         const std::wstring command = L"mklink /J \"" + link.wstring() + L"\" \"" + folder_.wstring() + L"\" >nul 2>nul";
         _wsystem(command.c_str());
         return link;
@@ -619,8 +620,17 @@ void TestInterrupted(const Projects& projects) {
     }
 }
 
-// 编译：按编号转发，状态，同一个输出文件。
-void TestCompile(const Projects& projects) {
+// 易语言用 ANSI 接口打开文件：路径里有系统代码页表示不了的字符时，不能编译到那里。
+bool SystemCanSpell(const std::wstring& text) {
+    if (GetACP() == CP_UTF8) return true;
+    BOOL replaced = FALSE;
+    WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, &replaced);
+    return !replaced;
+}
+
+// 编译：按编号转发，状态，同一个输出文件。输出目录用英文名，这些和系统代码页无关。
+void TestCompile(const std::filesystem::path& folder) {
+    const Projects projects(folder, L"compile");
     const auto a = projects.Create(L"甲.e"), b = projects.Create(L"乙.e");
     const Children ides = StartIdes({a, b});
     const int gateway = Gateway();
@@ -646,6 +656,12 @@ void TestCompile(const Projects& projects) {
     CHECK(Use(ides[1]->port(), "compile", {{"compile_id", id}}).Refused("没有这个 compile_id"));
     CHECK(Use(gateway, "get_current_eide_info").content["ides"][0]["state"] == "idle");
     CHECK(Use(gateway, "compile", {{"project", "乙"}, {"output_path", spelled}}).content.value("running", false));
+
+    // 中文目录：中文系统上能编译，系统代码页表示不了时要拒绝并说清原因。
+    const std::filesystem::path chinese = folder / L"中文输出";
+    std::filesystem::create_directories(chinese);
+    const Answer there = Use(gateway, "compile", {{"project", "甲"}, {"output_path", Text(chinese / L"Out.exe")}});
+    CHECK(SystemCanSpell(chinese.wstring()) ? there.content.value("running", false) : there.Refused("系统代码页"));
 }
 
 }  // namespace
@@ -665,7 +681,7 @@ int main(int argc, char** argv) {
     TestMovedPort(projects);
     TestNoGateway(projects);
     TestParallel(projects);
-    TestCompile(projects);
+    TestCompile(data.path);
     TestFlood(projects);
     TestInterrupted(projects);
     return Failures();
