@@ -116,7 +116,7 @@ void CheckStartLog(PFN_NOTIFY_LIB notify) {
             std::ifstream file(log, std::ios::binary);
             text.assign(std::istreambuf_iterator<char>(file), {});
         }
-        const std::u8string line = std::u8string(u8"] ELinker 1.6.0 开始运行，允许 AI 工具连接：") + (allow ? u8"开" : u8"关") + u8"\r\n";
+        const std::u8string line = std::u8string(u8"] ELinker 1.6.1 开始运行，允许 AI 工具连接：") + (allow ? u8"开" : u8"关") + u8"\r\n";
         const std::string expected(line.begin(), line.end());
         const std::size_t first = text.find(expected);
         Report(allow ? "start is logged, connections on" : "start is logged, connections off",

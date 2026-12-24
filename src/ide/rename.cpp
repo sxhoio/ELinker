@@ -649,7 +649,10 @@ Parsed Check(const Sub& sub, const std::string& text) {
     const ExactNames exact;
     entries::Buffer buffer;
     entries::InitBuffer(&buffer);
-    const bool ok = entries::CheckText(sub.id, sub.object, 0, text.c_str(), 1, &buffer, nullptr, nullptr, 0, 0, 0, 0, 0) != 0;
+    bool ok = false;
+    entries::WithOriginalCheck([&] {
+        ok = entries::CheckText(sub.id, sub.object, 0, text.c_str(), 1, &buffer, nullptr, nullptr, 0, 0, 0, 0, 0) != 0;
+    });
     Parsed parsed{ok && buffer.length > 0, {buffer.data, buffer.length}};
     entries::FreeBuffer(&buffer);
     return parsed;
@@ -1822,12 +1825,17 @@ void Binder::CheckAt(const Sub& sub, int offset) {
     const int count = sub.statements();
     const ULONGLONG started = GetTickCount64();
     // 和编译前的检查走同一条路：没有结果缓冲区时直接写入，并记入撤销。安静方式下，不通过也不提示。
-    entries::CheckText(sub.id, sub.object, offset, text.c_str(), 1, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0);
+    const auto check = [&] {
+        entries::WithOriginalCheck([&] {
+            entries::CheckText(sub.id, sub.object, offset, text.c_str(), 1, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0);
+        });
+    };
+    check();
     if (sub.statements() == count && !sub.loose_at(offset).empty() && CallsMethod(subs_, text)) {
         if (!methods_) {
             methods_.emplace();
         }
-        methods_->During([&] { entries::CheckText(sub.id, sub.object, offset, text.c_str(), 1, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0); });
+        methods_->During(check);
     }
     result_.ok = result_.ok && sub.statements() == count;
     if (!result_.ok) {

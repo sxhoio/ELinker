@@ -3,6 +3,8 @@
 #include <windows.h>
 
 #include <cstdio>
+#include <cstring>
+#include <stdexcept>
 #include <utility>
 
 #include "ide/guard.h"
@@ -23,6 +25,12 @@ const void* At(std::uintptr_t address) {
 // 能不能用只看这张表，不看主程序文件的哈希：加密狗版、学习版的文件各不相同，我们用到的地方一样就能用。
 // 所以源码里新写一个主程序的地址，必须同时加到这里。只取和我们有关的字节；绝对地址和跳转距离一般不比较，
 // 除非要靠它确认数据的位置，或者区分开头相同的两个函数。
+
+// 检查语句时补丁会改写文字的两处，见 WithOriginalCheck。
+const Entry kCheckingCode[] = {
+    {"检查语句的实现", At(0x4D8BD9), "55 8B EC 6A FF 68 86 0A 5F 00 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC 94 02 00 00", 5, 10},
+    {"数语句的参数", At(0x4E18E9), "8B 4D 0C 8B 11 83 C2 01 8B 45 0C 89 10", 5},
+};
 
 const Entry kEntries[] = {
     // 一、可以被挂钩。查询、界面、内存和字符串：IDE 自己也从这里进去，经过别人的钩子和用户自己操作时一样。
@@ -67,7 +75,7 @@ const Entry kEntries[] = {
     {"重建菜单", At(0x51D690), "51 56 8B F1 8D 44 24 04 8B 4E 4C 50 83 C1 14 E8 ?? ?? ?? ??", 8},
     {"输出一行", At(0x473EC0),
      "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 08 53 56 57 8B F9 B8 01 00 "
-     "00 00 39 87 04 0A 00 00", 5},
+     "00 00 39 87 04 0A 00 00", 5, 16},
     {"跳到代码行", At(0x4D0FE0), "51 8B 44 24 08 56 8B F1 33 C9 85 C0 89 4C 24 04", 5},
     {"清空错误列表", Address(ClearErrors), "56 6A FF 8B F1 6A 00 E8 ?? ?? ?? ?? 8D 4E 14 E8 ?? ?? ?? ?? 5E C3", 5},
     {"内存导出", Address(SerializeProject),
@@ -75,6 +83,8 @@ const Entry kEntries[] = {
     {"存成文件", Address(SaveProject),
      "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC A8 00 00 00 53 56 8B D9", 5},
     {"宿主命令", Address(RunHostCommand), "55 8B EC 8B 81 A4 08 00 00 53 85 C0 74 0A B8 01 00 00 00", 9},
+    kCheckingCode[0],
+    kCheckingCode[1],
     // 二、不可以，下面几组都是。这一组会改工程的内容或撤销记录，别人的钩子多做一步，就可能丢代码，撤销也不能复原。
     {"解析文本", Address(ParseText),
      "8B 44 24 04 C7 05 ?? ?? ?? ?? 01 00 00 00 50 E8 ?? ?? ?? ?? C7 05 ?? ?? ?? ?? 00 00 00 00"},
@@ -200,6 +210,8 @@ const Entry kEntries[] = {
     {"易包编译标志", At(0x4187F1), "A1 5C 61 67 00 64 89 25 00 00 00 00 56 8B F1"},
     {"正在解析标志", At(0x4D59B4), "C7 05 60 26 68 00 01 00 00 00 50"},
     {"安静检查标志", At(0x4D02D4), "8B 1D 94 61 67 00 51 8B 4C 24 40 52"},
+    // 调用检查语句实现的唯一一处：换成别的调用，说明有人在这里改写 AI 写入的语句，写后核对只比行数，看不出来。
+    {"检查语句的调用点", At(0x4D02FD), "E8 D7 88 00 00"},
     {"正在导出标志", At(0x4592BE), "C7 05 4C 53 67 00 01 00 00 00 8B 11"},
     {"撤销事务标志", At(0x50E21E), "A1 5C 62 67 00"},
     {"撤销位置", At(0x4AE071), "8B 0D 60 62 67 00 33 C0 85 C9 0F 9E C0"},
@@ -224,42 +236,21 @@ const Entry kEntries[] = {
      "FF 75 14 FF 75 10 FF 75 0C 57 FF 75 E8 FF 15 ?? ?? ?? ?? 89 45 EC E9 ?? ?? ?? ??"},
     {"派发消息的返回地址", At(0x5C18DD),
      "56 8B F1 33 C0 57 50 8D 7E 30 50 50 57 FF 15 ?? ?? ?? ?? 85 C0 74 26 81 7E 34 6A 03 00 00 74 1A 8B 06 "
-     "57 8B CE FF 50 58 85 C0 75 0E 57 FF 15 ?? ?? ?? ?? 57 FF 15 ?? ?? ?? ?? 6A 01 58 5F 5E"},
+     "57 8B CE FF 50 58 85 C0 75 0E 57 FF 15 ?? ?? ?? ?? 57 FF 15 ?? ?? ?? ?? 6A 01 58 5F 5E", 0, 0, true},
     {"取消息的返回地址", At(0x47DC0B), "8B 06 8B CE FF 50 5C 85 C0 74 2D"},
 };
 
 constexpr unsigned char kJump = 0xE9;
+constexpr unsigned char kNop = 0x90;
 constexpr std::size_t kJumpSize = 5;
 
-int HexDigit(char digit) {
-    return digit <= '9' ? digit - '0' : digit - 'A' + 10;
+bool g_swap_failed = false;  // 见 TakeSwapFailure，只在主线程使用
+
+// 两个十六进制数字。
+int Byte(const char* hex) {
+    const auto digit = [](char each) { return each <= '9' ? each - '0' : each - 'A' + 10; };
+    return digit(hex[0]) * 16 + digit(hex[1]);
 }
-
-// 第一个不符的字节的位置，全部一致返回 npos。
-std::size_t Compare(const Entry& entry) {
-    const auto* const code = static_cast<const unsigned char*>(entry.address);
-    const bool hooked = entry.hook_size != 0 && code[0] == kJump;
-    for (std::size_t i = hooked ? kJumpSize : 0; i * 3 < entry.signature.size(); ++i) {
-        // 跳转只占 5 个字节，最后一条指令剩下的部分，挂钩工具会填成 int 3 或 nop，也可能不动它。
-        if (hooked && i < static_cast<std::size_t>(entry.hook_size) && (code[i] == 0xCC || code[i] == 0x90)) {
-            continue;
-        }
-        const char* const hex = &entry.signature[i * 3];
-        if (hex[0] != '?' && code[i] != HexDigit(hex[0]) * 16 + HexDigit(hex[1])) {
-            return i;
-        }
-    }
-    return std::string_view::npos;
-}
-
-// ---------------------------------------------------------------- 是谁改的
-
-enum class Place { kPlugin, kIde, kNoFile, kNowhere };
-
-struct Target {
-    Place place;
-    std::string text;  // 给用户看的，插件只写文件名
-};
 
 // code 处是跳转就返回它的目的地，不是就返回空。
 const unsigned char* JumpTarget(const unsigned char* code) {
@@ -271,6 +262,37 @@ const unsigned char* JumpTarget(const unsigned char* code) {
     }
     return nullptr;
 }
+
+// address 在不在主程序的文件里，包括补丁新加的部分。
+bool InIde(const unsigned char* address) {
+    HMODULE module = nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              reinterpret_cast<const wchar_t*>(address), &module) &&
+           module == GetModuleHandleW(nullptr);
+}
+
+// 开头是补丁写的跳转。
+bool IsPatched(const unsigned char* code) {
+    return code[0] == kJump && InIde(JumpTarget(code));
+}
+
+// code 处原来是“call [导入表]”，被补丁换成了“call e.exe 里的函数”加一个 nop。
+bool IsPatchedCall(const unsigned char* code) {
+    return code[0] == 0xE8 && code[5] == kNop && InIde(code + 5 + *reinterpret_cast<const int*>(code + 1));
+}
+
+int PatchSize(const Entry& entry) {
+    return entry.patch_size ? entry.patch_size : entry.hook_size;
+}
+
+// ---------------------------------------------------------------- 是谁改的
+
+enum class Place { kPlugin, kIde, kNoFile, kNowhere };
+
+struct Target {
+    Place place;
+    std::string text;  // 给用户看的，插件只写文件名
+};
 
 // 从 code 的跳转一路跟下去，看落在哪里。插件可能先跳到自己申请的一小段内存，再从那里跳进它的文件。
 Target Follow(const unsigned char* code) {
@@ -299,6 +321,28 @@ Target Follow(const unsigned char* code) {
 }
 
 }  // namespace
+
+std::size_t Compare(const Entry& entry) {
+    const auto* const code = static_cast<const unsigned char*>(entry.address);
+    const bool hooked = entry.hook_size != 0 && code[0] == kJump;
+    const bool patched = hooked && IsPatched(code);
+    const int replaced = !hooked ? 0 : patched ? PatchSize(entry) : entry.hook_size;
+    for (std::size_t i = hooked ? kJumpSize : 0; i * 3 < entry.signature.size(); ++i) {
+        // 跳转只占 5 个字节，最后一条指令剩下的部分，挂钩工具会填成 int 3 或 nop，也可能不动它。补丁只用 nop。
+        if (i < static_cast<std::size_t>(replaced) && (code[i] == kNop || (code[i] == 0xCC && !patched))) {
+            continue;
+        }
+        const char* const hex = &entry.signature[i * 3];
+        if (entry.patched_calls && entry.signature.substr(i * 3).starts_with("FF 15 ") && IsPatchedCall(code + i)) {
+            i += 5;
+            continue;
+        }
+        if (hex[0] != '?' && code[i] != Byte(hex)) {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
 
 CheckResult Check(std::span<const Entry> entries) {
     constexpr int kShown = 8;
@@ -378,6 +422,50 @@ CheckResult Check() {
         return {"主程序没有装在 0x400000，不是易语言 5.95 的 e.exe。请把这段话发给 ELinker 的作者", {}};
     }
     return Check(kEntries);
+}
+
+std::span<const Entry> Table() {
+    return kEntries;
+}
+
+std::span<const Entry> CheckingCode() {
+    return kCheckingCode;
+}
+
+bool TakeSwapFailure() {
+    return std::exchange(g_swap_failed, false);
+}
+
+OriginalCode::OriginalCode(std::span<const Entry> entries) {
+    sites_.reserve(entries.size());  // 开始改以后不能再分配内存，失败了就没有人还原
+    for (const Entry& entry : entries) {
+        Site site{static_cast<unsigned char*>(const_cast<void*>(entry.address)), static_cast<std::size_t>(PatchSize(entry)), 0, {}};
+        if (!IsPatched(site.code)) {
+            continue;
+        }
+        // 一直可写到换回来为止，这样换回来时不会失败。
+        if (site.size > site.patched.size() || !VirtualProtect(site.code, site.size, PAGE_EXECUTE_READWRITE, &site.protect)) {
+            Restore();
+            g_swap_failed = true;
+            throw std::runtime_error(kSwapFailed);
+        }
+        std::memcpy(site.patched.data(), site.code, site.size);
+        sites_.push_back(site);
+        for (std::size_t i = 0; i < site.size; ++i) {
+            site.code[i] = static_cast<unsigned char>(Byte(&entry.signature[i * 3]));
+        }
+        FlushInstructionCache(GetCurrentProcess(), site.code, site.size);
+    }
+}
+
+void OriginalCode::Restore() {
+    for (; !sites_.empty(); sites_.pop_back()) {  // 倒着来：两处可能在同一页，最后要还原成最初的保护
+        const Site& site = sites_.back();
+        std::memcpy(site.code, site.patched.data(), site.size);
+        FlushInstructionCache(GetCurrentProcess(), site.code, site.size);
+        DWORD ignored;
+        VirtualProtect(site.code, site.size, site.protect, &ignored);
+    }
 }
 
 }  // namespace entries

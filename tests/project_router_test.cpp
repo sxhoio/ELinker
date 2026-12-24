@@ -558,8 +558,13 @@ void TestFlood(const Projects& projects) {
     std::printf("     300 requests of 100 ms from 60 clients: %.0f ms, failed %d\n", Milliseconds(Clock::now() - start), failed.load());
     CHECK(failed == 0);
     const int busy = ThreadCount(ides[0]->id()) - 2;
-    Sleep(6500);
-    const int idle = ThreadCount(ides[0]->id()) - 2;
+    // 多开的线程空闲 5 秒后退出，机器忙时会晚一些，最多等 15 秒。
+    const auto deadline = Clock::now() + 15s;
+    int idle = ThreadCount(ides[0]->id()) - 2;
+    while (idle > 4 && Clock::now() < deadline) {
+        Sleep(200);
+        idle = ThreadCount(ides[0]->id()) - 2;
+    }
     std::printf("     service threads: %d after the flood, %d when idle\n", busy, idle);
     // 比只开一个时多 1 个：向别的 IDE 发起不阻塞的连接时，Windows 的网络组件会给进程留一个线程，它一直睡着。
     CHECK(busy <= 18 && idle <= 4);

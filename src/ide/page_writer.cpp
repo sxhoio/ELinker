@@ -1087,13 +1087,13 @@ std::string MaskFlows(void* editor, const Slot& slot, const std::vector<int>& li
         }
         const int row = first_row + static_cast<int>(found - rows);
         const std::string text = RowTextOf(editor, row);
-        entries::CheckStatement(editor, row, 0, 0, 1);
+        entries::WithOriginalCheck([&] { entries::CheckStatement(editor, row, 0, 0, 1); });
         if (Field<std::uint16_t>(CodeOf(slot.sub).data() + offset, kStatementFlags) & kUncheckedFlag) {
             return text;
         }
         entries::ClearSelection(editor, nullptr, 1, 0);
         entries::SelectRows(editor, row, row);
-        entries::MaskStatements(editor, 1);
+        entries::WithOriginalCheck([&] { entries::MaskStatements(editor, 1); });  // 它也会检查还是原文的语句
         entries::ClearSelection(editor, nullptr, 1, 0);  // 还选着的话，下一处改动会把这一行也删掉
     }
     return {};

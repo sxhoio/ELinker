@@ -5,9 +5,11 @@
 
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 #include <vector>
 
 #include "check.h"
+#include "ide/guard.h"
 
 namespace {
 
@@ -61,6 +63,187 @@ bool Has(const std::string& text, const char* part) {
 }
 
 void Self() {}
+
+int __cdecl Two() {
+    return 2;
+}
+
+DWORD Protection(const void* code) {
+    MEMORY_BASIC_INFORMATION info{};
+    VirtualQuery(code, &info, sizeof(info));
+    return info.Protect;
+}
+
+// 增强补丁直接改 e.exe 文件：开头跳到文件里新加的代码，系统函数的调用转到它自己的函数。
+void TestPatched(const void* plugin) {
+    const auto* const self = reinterpret_cast<const void*>(Self);
+    // 和“输出一行”一样：跳转写在 5 个字节的边界上，后面的 nop 停在第三条长指令中间。
+    constexpr char kSignature[] = "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64";
+    const auto code = [] {
+        return Put({0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 1, 2, 3, 4, 0x64, 0xA1, 0, 0, 0, 0, 0x50, 0x64});
+    };
+    const auto check = [&](const void* address, int patch_size) {
+        const Entry entry{"某函数", address, kSignature, 5, patch_size};
+        return entries::Check({&entry, 1});
+    };
+    constexpr int kNop = 0x90;
+    const std::initializer_list<int> seven = {kNop, kNop, kNop, kNop, kNop, kNop, kNop};
+
+    CHECK(check(code(), 16).problem.empty());
+    CHECK(check(Hook(code(), self), 16).problem.empty());
+    const CheckResult patched = check(Hook(code(), self, seven), 16);
+    CHECK(patched.problem.empty() && patched.hooked == "某函数（e.exe 自己）");
+    // 没有写明能被补丁换掉多少的，和以前一样
+    CHECK(Has(check(Hook(code(), self, seven), 0).problem, "偏移 5 应为 68，实际是 90"));
+    // nop 不够，后面是别的内容；太多，盖住了下一条指令；填的不是 nop
+    CHECK(Has(check(Hook(code(), self, {kNop, kNop, kNop, kNop, kNop, 0x12}), 16).problem, "偏移 10 应为 64，实际是 12"));
+    CHECK(Has(check(Hook(code(), self, {kNop, kNop, kNop, kNop, kNop, kNop, kNop, kNop, kNop, kNop, kNop, kNop}), 16).problem,
+              "偏移 16 应为 50，实际是 90"));
+    CHECK(Has(check(Hook(code(), self, {0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}), 16).problem, "偏移 5 应为 68，实际是 CC"));
+    // 跳到插件和不属于任何文件的内存，不能多换
+    CHECK(Has(check(Hook(code(), plugin, seven), 16).problem, "偏移 5 应为 68，实际是 90"));
+    CHECK(Has(check(Hook(code(), Put({0xC3}), seven), 16).problem, "偏移 5 应为 68，实际是 90"));
+
+    constexpr char kCall[] = "57 FF 15 ?? ?? ?? ?? 57 FF 15 ?? ?? ?? ?? 6A 01";
+    const auto original = [] { return Put({0x57, 0xFF, 0x15, 1, 2, 3, 4, 0x57, 0xFF, 0x15, 5, 6, 7, 8, 0x6A, 0x01}); };
+    const auto call = [&](const void* target, int next) {
+        unsigned char* const at = Hook(original() + 8, target, {next});
+        at[0] = 0xE8;
+        return at - 8;
+    };
+    const auto check_call = [&](const void* address, bool patched_calls) {
+        const Entry entry{"某处", address, kCall, 0, 0, patched_calls};
+        return entries::Check({&entry, 1}).problem;
+    };
+    CHECK(check_call(original(), true).empty() && check_call(original(), false).empty());
+    CHECK(check_call(call(self, kNop), true).empty());
+    CHECK(Has(check_call(call(self, kNop), false), "偏移 8 应为 FF，实际是 E8"));
+    CHECK(Has(check_call(call(self, 0xCC), true), "偏移 8 应为 FF，实际是 E8"));       // 后面不是 nop
+    CHECK(Has(check_call(call(self, 0x57), true), "偏移 8 应为 FF，实际是 E8"));
+    CHECK(Has(check_call(call(plugin, kNop), true), "偏移 8 应为 FF，实际是 E8"));      // 目标不在主程序里
+    CHECK(Has(check_call(call(Put({0xC3}), kNop), true), "偏移 8 应为 FF，实际是 E8"));
+}
+
+// 表里要有检查语句的调用点：它调用的必须是检查语句的实现，不许挂钩，换了目标就不符。
+void TestCheckingCall() {
+    const Entry* found = nullptr;
+    for (const Entry& entry : entries::Table()) {
+        if (reinterpret_cast<std::uintptr_t>(entry.address) == 0x4D02FD) {
+            found = &entry;
+        }
+    }
+    CHECK(found != nullptr);
+    if (!found) {
+        return;
+    }
+    CHECK(found->hook_size == 0 && found->signature == "E8 D7 88 00 00");
+    CHECK(reinterpret_cast<std::uintptr_t>(entries::CheckingCode()[0].address) == 0x4D02FD + 5 + 0x88D7);
+    Entry copy = *found;
+    copy.address = Put({0xE8, 0xD7, 0x88, 0x00, 0x00});
+    CHECK(entries::Check({&copy, 1}).problem.empty());
+    copy.address = Put({0xE8, 0xD8, 0x88, 0x00, 0x00});
+    CHECK(Has(entries::Check({&copy, 1}).problem, "偏移 1 应为 D7，实际是 D8"));
+}
+
+// 检查语句期间临时换回原版的字节，无论怎样结束都要还原。
+void TestOriginalCode(const void* plugin) {
+    constexpr std::size_t kSize = 64;
+    auto* const page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    // 两个函数都返回 1，第二个的开头是 7 个字节。
+    constexpr char kFirst[] = "B8 01 00 00 00 C3";
+    constexpr char kSecond[] = "55 8B EC 6A 01 58 5D C3";
+    unsigned char* const first = page;
+    unsigned char* const second = page + kSize;
+    const std::vector<Entry> sites = {{"甲", first, kFirst, 5}, {"乙", second, kSecond, 5, 7}};
+    const auto fill = [&](const void* first_target, const void* second_target) {
+        DWORD ignored;
+        VirtualProtect(page, 0x1000, PAGE_EXECUTE_READWRITE, &ignored);
+        std::memcpy(first, "\xB8\x01\x00\x00\x00\xC3", 6);
+        std::memcpy(second, "\x55\x8B\xEC\x6A\x01\x58\x5D\xC3", 8);
+        if (first_target) {
+            Hook(first, first_target);
+        }
+        if (second_target) {
+            Hook(second, second_target, {0x90, 0x90});
+        }
+        VirtualProtect(page, 0x1000, PAGE_EXECUTE_READ, &ignored);
+        return std::vector<unsigned char>(page, page + 2 * kSize);
+    };
+    const auto call = [](const unsigned char* code) { return reinterpret_cast<int(__cdecl*)()>(const_cast<unsigned char*>(code))(); };
+    const auto same = [&](const std::vector<unsigned char>& before) {
+        return std::memcmp(page, before.data(), before.size()) == 0 && Protection(page) == PAGE_EXECUTE_READ;
+    };
+    const auto* const two = reinterpret_cast<const void*>(Two);
+
+    {  // 原版：什么都不动，连保护都不改
+        const auto before = fill(nullptr, nullptr);
+        bool ran = false;
+        entries::OriginalCode::During(sites, [&] { ran = same(before) && call(first) == 1 && call(second) == 1; });
+        CHECK(ran && same(before));
+    }
+    {  // 补丁版：期间是原版的，之后还是补丁的
+        const auto before = fill(two, two);
+        CHECK(entries::Check(sites).problem.empty());
+        CHECK(call(first) == 2 && call(second) == 2);
+        bool ran = false;
+        entries::OriginalCode::During(sites, [&] {
+            ran = call(first) == 1 && call(second) == 1 && std::memcmp(second, "\x55\x8B\xEC\x6A\x01\x58\x5D\xC3", 8) == 0;
+            entries::OriginalCode::During(sites, [&] { ran = ran && call(first) == 1; });  // 套着用，里面的那次不能提前还原
+            ran = ran && call(first) == 1 && call(second) == 1;
+        });
+        CHECK(ran && same(before) && call(first) == 2 && call(second) == 2);
+    }
+    {  // 只改了一处
+        const auto before = fill(nullptr, two);
+        bool ran = false;
+        entries::OriginalCode::During(sites, [&] { ran = call(first) == 1 && call(second) == 1; });
+        CHECK(ran && same(before) && call(second) == 2);
+    }
+    {  // 中途抛异常
+        const auto before = fill(two, two);
+        bool caught = false;
+        try {
+            entries::OriginalCode::During(sites, [&] {
+                CHECK(call(first) == 1);
+                throw std::runtime_error("出错");
+            });
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        CHECK(caught && same(before));
+        CHECK(guard::Run([&] { entries::OriginalCode::During(sites, [] { throw 1; }); }) == guard::kCppException);
+        CHECK(same(before));
+    }
+    {  // 中途访问违规：析构函数不执行，也要还原
+        const auto before = fill(two, two);
+        const DWORD code = guard::Run([&] {
+            entries::OriginalCode::During(sites, [&] {
+                CHECK(call(second) == 1);
+                *static_cast<volatile int*>(nullptr) = 1;
+            });
+        });
+        CHECK(code == EXCEPTION_ACCESS_VIOLATION && same(before) && call(second) == 2);
+    }
+    {  // 别的插件挂的钩子不动
+        const auto before = fill(plugin, nullptr);
+        bool ran = false;
+        entries::OriginalCode::During(sites, [&] { ran = same(before); });
+        CHECK(ran && same(before));
+    }
+    {  // 第二处改不了：第一处已经还原，work 没有执行
+        const auto before = fill(two, nullptr);
+        const std::vector<Entry> bad = {sites[0], {"丙", Hook(Code(), two), kCode, 5, 17}};
+        bool ran = false;
+        bool caught = false;
+        try {
+            entries::OriginalCode::During(bad, [&] { ran = true; });
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        CHECK(caught && !ran && same(before));
+        CHECK(entries::TakeSwapFailure() && !entries::TakeSwapFailure());
+    }
+}
 
 }  // namespace
 
@@ -159,5 +342,8 @@ int main() {
         const std::string problem = entries::Check(many).problem;
         CHECK(Has(problem, "不符的有 10 处") && problem.ends_with("；还有 2 处没有列出"));
     }
+    TestPatched(plugin);
+    TestOriginalCode(plugin);
+    TestCheckingCall();
     return Failures();
 }

@@ -75,6 +75,7 @@ auto real_create_process = CreateProcessA;  // tools\link.dll 用它启动链接
 struct Entry {
     std::uintptr_t address;
     const char* code;  // 十六进制，?? 不比较
+    int patch_size = 0;  // 见 entries::Entry
 };
 constexpr Entry kEntries[] = {
     {0x5BC196, "56 8B F1 8B 4C 24 08 8B 01 83 78 F4 00 7C 0E 89 06"},
@@ -82,7 +83,7 @@ constexpr Entry kEntries[] = {
     {0x5BC5AA, "56 57 8B 7C 24 0C 8B F1 85 FF 75 04 33 C0 EB 07 57 FF 15 ?? ?? ?? ?? 57 50 8B CE E8 63 FF FF FF"},
     {0x5BC421, "56 8B F1 8B 06 8D 48 F4 3B 0D ?? ?? ?? ?? 74 18"},
     {0x473EC0, "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 08 53 56 57 8B F9 B8 01 00 "
-               "00 00 39 87 04 0A 00 00"},
+               "00 00 39 87 04 0A 00 00", 16},
     {0x4D0290, "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 53 56 57 8B 7C 24 30"},
     {0x4D0FE0, "51 8B 44 24 08 56 8B F1 33 C9 85 C0 89 4C 24 04 7D 04 33 C0 EB 16 8D 4C 24 04"},
     // 下面两处不调用，只确认 IDE 确实按上面说的方式使用这两个变量。
@@ -90,23 +91,15 @@ constexpr Entry kEntries[] = {
     {0x475123, "39 3D AC 56 67 00 0F 85 CB 04 00 00"},
 };
 
-int HexDigit(char digit) {
-    return digit <= '9' ? digit - '0' : digit - 'A' + 10;
-}
-
 // 核对上面的入口。开头是跳转说明有别的插件挂了钩子，它和我们的钩子可以共存，不算不符。
 void CheckEntries() {
     for (const Entry& entry : kEntries) {
-        const auto* code = reinterpret_cast<const BYTE*>(entry.address);
-        constexpr BYTE kJump = 0xE9;
         constexpr int kJumpSize = 5;
-        for (int i = code[0] == kJump ? kJumpSize : 0; i == 0 || entry.code[i * 3 - 1] != '\0'; ++i) {
-            const char* hex = &entry.code[i * 3];
-            if (hex[0] != '?' && code[i] != HexDigit(hex[0]) * 16 + HexDigit(hex[1])) {
-                char message[100];
-                std::snprintf(message, sizeof(message), "主程序的入口 0x%zX 和预期不同，不能编译", entry.address);
-                throw Error(message);
-            }
+        if (entries::Compare({"", reinterpret_cast<const void*>(entry.address), entry.code, kJumpSize, entry.patch_size}) !=
+            std::string_view::npos) {
+            char message[100];
+            std::snprintf(message, sizeof(message), "主程序的入口 0x%zX 和预期不同，不能编译", entry.address);
+            throw Error(message);
         }
     }
 }
@@ -395,7 +388,7 @@ IdeOutcome CompileInIde(const std::string& path, Target target, bool static_link
     project::UndoPoint point;
     {
         Takeover takeover(path);
-        exception = guard::Run([&] { host.run_function(function, nullptr, nullptr); });
+        exception = guard::Run([&] { entries::WithOriginalCheck([&] { host.run_function(function, nullptr, nullptr); }); });
         outcome = std::move(takeover.outcome);
         editor = takeover.jumped;
     }
@@ -407,7 +400,7 @@ IdeOutcome CompileInIde(const std::string& path, Target target, bool static_link
         std::snprintf(message, sizeof(message), "编译中 IDE 内部出错（0x%08lX）", exception);
         outcome.crash = message;
         if (exception == guard::kCppException) {
-            outcome.crash += "，可能是内存不足";
+            outcome.crash += std::string("，") + (entries::TakeSwapFailure() ? entries::kSwapFailed : "可能是内存不足");
         } else {
             project::access::MarkCorrupted();
             outcome.crash += "。" + recovery::CrashAdvice();

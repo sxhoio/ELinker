@@ -1,10 +1,15 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
+
+#include "ide/guard.h"
 
 // 易语言 5.95 主程序的内部入口。
 // 主程序没有重定位表，地址是固定的。Check() 没有发现问题之前，这里的任何入口都不能调用。
@@ -178,6 +183,11 @@ struct Entry {
     std::string_view signature;  // 空格分隔的十六进制字节，?? 不比较
     // 0 表示开头不能变。否则允许开头是别的插件挂钩写的跳转，值是被它换掉的几条指令一共多少字节，不少于 5。
     int hook_size = 0;
+    // 有的 e.exe 被“增强补丁”直接改过文件：开头换成跳转，跳到文件里新加的代码，后面用 nop 填。
+    // 值是这时被换掉的几条指令一共多少字节，0 表示和 hook_size 相同。跳到别处的不算。
+    int patch_size = 0;
+    // 里面调用系统函数的“call [导入表]”，可以被这种补丁换成“call e.exe 里的函数”加一个 nop，长度不变。
+    bool patched_calls = false;
 };
 
 struct CheckResult {
@@ -188,5 +198,51 @@ struct CheckResult {
 // 逐个核对上面的入口，以及源码其他地方写死的主程序地址。文字都是 UTF-8。
 CheckResult Check();
 CheckResult Check(std::span<const Entry> entries);
+// Check() 核对的那张表。
+std::span<const Entry> Table();
+// 第一个不符的字节的位置，全部一致返回 npos。
+std::size_t Compare(const Entry& entry);
+
+// ---------------------------------------------------------------- 增强补丁
+
+inline constexpr char kSwapFailed[] = "不能临时换回原版的代码";
+// 换回原版的字节是不是失败过，问过就清掉。异常经过 guard::Run 只剩异常码，报错的地方靠它说清原因。
+bool TakeSwapFailure();
+
+// 把补丁改过的几处临时换回原版的字节，Restore 时再换回补丁的。只换跳到 e.exe 自己的，原版的 e.exe 上什么都不做；
+// 别的插件挂的钩子也不动。entries 要先通过核对，被换掉的是开头 patch_size 个字节。只能在主线程用。
+class OriginalCode {
+public:
+    explicit OriginalCode(std::span<const Entry> entries);  // 改不了就抛 std::runtime_error，此时都已还原
+    ~OriginalCode() { Restore(); }
+    OriginalCode(const OriginalCode&) = delete;
+    OriginalCode& operator=(const OriginalCode&) = delete;
+    void Restore();
+
+    // 执行 work 期间生效。访问违规经过时析构函数不执行，所以用 Finally。
+    template <class Work>
+    static void During(std::span<const Entry> entries, Work work) {
+        OriginalCode code(entries);
+        guard::Finally(std::move(work), [&code] { code.Restore(); });
+    }
+
+private:
+    struct Site {
+        unsigned char* code;
+        std::size_t size;
+        unsigned long protect;
+        std::array<unsigned char, 16> patched;  // 补丁的字节
+    };
+    std::vector<Site> sites_;
+};
+
+// 补丁在检查语句时会先改写文字（文本里的引号自动转成用“#引号”拼接、转换表情、补上省略的参数），写进工程的就不是我们给的内容了。
+// 凡是我们让 IDE 检查语句的地方（CheckText、CheckStatement、MaskStatements、编译）都要包在里面，范围只到那一次调用，
+// 用户自己打字、自己编译时补丁照常工作。
+std::span<const Entry> CheckingCode();
+template <class Work>
+void WithOriginalCheck(Work work) {
+    OriginalCode::During(CheckingCode(), std::move(work));
+}
 
 }  // namespace entries

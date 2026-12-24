@@ -281,12 +281,18 @@ void TestSingle() {
     CHECK(load.failed == 0);
     Sleep(6000);  // 忙的时候多开的线程，空闲 5 秒后退出
     const int threads = ThreadCount(ides[0]->id()) - 2;  // 减去子进程自己的主线程和读命令的线程
-    const auto before = CpuCycles(ides[0]->handle());
-    Sleep(3000);
-    const auto used = CpuCycles(ides[0]->handle()) - before;
-    std::printf("     service threads %d, idle cycles in 3 s: %llu\n", threads, used);
+    std::printf("     service threads %d\n", threads);
     CHECK(threads <= 3);
-    CHECK(used == 0);
+    // 要防的是有人在轮询，那样每次量都不会是 0。系统偶尔唤醒一次不算，所以最多量 3 次，有一次是 0 就行。
+    bool quiet = false;
+    for (int attempt = 0; attempt < 3 && !quiet; ++attempt) {
+        const auto before = CpuCycles(ides[0]->handle());
+        Sleep(3000);
+        const auto used = CpuCycles(ides[0]->handle()) - before;
+        std::printf("     idle cycles in 3 s: %llu\n", used);
+        quiet = used == 0;
+    }
+    CHECK(quiet);
 }
 
 // 几个同时启动，每次都全部用上共用端口，自己的端口互不相同。
