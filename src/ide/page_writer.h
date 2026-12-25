@@ -101,7 +101,8 @@ public:
     // 要在 guard::Run 里调用。IDE 撤销时不报告失败，所以调用后必须核对内容，才能说已经恢复。
     void Return();
     // guard::Run 返回异常码以后调用：先退回，再抛出 Error，说明有没有恢复。same 核对内容是否和写入前一样。
-    [[noreturn]] void Crashed(const char* action, DWORD code, FunctionRef<bool()> same);
+    // put_back 恢复撤销记录管不到的东西，退回时又出错了也会执行。
+    [[noreturn]] void Crashed(const char* action, DWORD code, FunctionRef<bool()> same, FunctionRef<void()> put_back = [] {});
     // 建立时用户正在里面打字的编辑器，没有时为空。
     void* typing() const { return typing_; }
 

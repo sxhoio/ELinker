@@ -19,6 +19,7 @@
 #include "ide/access.h"
 #include "ide/code_text.h"
 #include "ide/entries.h"
+#include "ide/folds.h"
 #include "ide/gbk.h"
 #include "ide/rename.h"
 #include "text.h"
@@ -514,6 +515,11 @@ public:
         Move(first, MatchRows(before, after), static_cast<int>(after.size()));
     }
 
+    // 第 first 行起的 count 行要改了，从行的文字上却看不出来（折叠着），选中了也不再选着。
+    void Deselect(int first, int count) {
+        std::erase_if(selected_, [&](const auto& each) { return each.first < first + count && each.second >= first; });
+    }
+
     int row() const { return row_; }
 
     void Restore() const {
@@ -685,6 +691,14 @@ Slots BlockSlots(PageId id, void* editor) {
     return slots;
 }
 
+// 折叠的一组里，占着行的是第一个。
+const Slot& HeadOf(const Slots& slots, int index) {
+    while (index > 0 && slots[static_cast<std::size_t>(index)].folded && slots[static_cast<std::size_t>(index)].rows == 0) {
+        --index;
+    }
+    return slots[static_cast<std::size_t>(index)];
+}
+
 int EndRow(const Slots& slots, int empty) {
     return slots.empty() ? empty : slots.back().row + slots.back().rows;
 }
@@ -747,8 +761,8 @@ void ChangeVars(void* editor, const Slots& slots, Range range, int head, bool in
 void ChangeSubs(void* editor, const Slots& slots, Range range, bool insert, Package& package) {
     DeleteSlots(editor, slots, range);
     if (insert) {
-        // 新子程序总是插在光标所在的子程序后面；光标在表头时插在最前面。
-        InsertAt(editor, range.begin == 0 ? 0 : slots[range.begin - 1].row, false, package);
+        // 新子程序总是插在光标所在的子程序后面，那里折叠着就插在整组后面；光标在表头时插在最前面。
+        InsertAt(editor, range.begin == 0 ? 0 : HeadOf(slots, range.begin - 1).row, false, package);
     }
 }
 
@@ -1385,16 +1399,93 @@ void ChangeObjects(PageId id, void* editor, Slots slots, Range range, bool inser
     entries::ReplaceSelection(editor, insert ? package.get() : nullptr, 0, 0, insert ? 1 : 0);
 }
 
-// 被折叠成一组的子程序不能只动其中一部分。
-std::string CheckFolded(const Slots& slots, Range range) {
-    const auto folded = [&](int i) { return i >= 0 && i < static_cast<int>(slots.size()) && slots[i].folded; };
-    for (int i = range.begin; i < range.end; ++i) {
-        if (folded(i)) {
-            return "要修改的子程序在 IDE 里被折叠成了一组，请让用户先展开";
+// ---------------------------------------------------------------- 折叠的子程序
+
+// 用户单独收缩的子程序照常改，改完还是收缩的。IDE 不把收缩记进撤销，但是删掉和插入子程序的记录里带着标志，所以删的时候不展开、
+// 插入的带上标志，撤销和重做以后标志也对。子程序包不能动：写入以后用户展开它再撤销，就只剩一半标志，后面的子程序全被收进去。
+
+constexpr std::size_t kSubFlags = 0x10;
+
+std::uint32_t& FlagsOf(void* sub) {
+    return Field<std::uint32_t>(sub, kSubFlags);
+}
+
+// 页里依次的折叠标志。
+std::vector<std::uint32_t> FoldsOf(const Slots& slots) {
+    std::vector<std::uint32_t> flags;
+    for (const Slot& slot : slots) {
+        flags.push_back(slot.sub ? FlagsOf(slot.sub) & folds::kMask : 0);
+    }
+    return flags;
+}
+
+// 有折叠标志的子程序：编号和它的标志。用编号，因为子程序可能被删掉、撤销以后又是另一个对象。
+using Folds = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+
+Folds FoldedIn(const Slots& slots) {
+    Folds folded;
+    for (const Slot& slot : slots) {
+        if (const std::uint32_t flags = slot.sub ? FlagsOf(slot.sub) & folds::kMask : 0) {
+            folded.emplace_back(slot.id, flags);
         }
     }
-    return folded(range.begin - 1) && folded(range.end) ? "不能在 IDE 里折叠成一组的子程序中间插入，请让用户先展开"
-                                                        : std::string();
+    return folded;
+}
+
+// 摘掉这些子程序的折叠标志，或者照记下的放回去。已经不在的跳过。
+void TakeFolds(const Folds& folded) {
+    for (const auto& [id, flags] : folded) {
+        if (void* const sub = Table(Part(kSubs)).find(id)) {
+            FlagsOf(sub) &= ~folds::kMask;
+        }
+    }
+}
+
+void PutFolds(const Folds& folded) {
+    for (const auto& [id, flags] : folded) {
+        if (void* const sub = Table(Part(kSubs)).find(id)) {
+            FlagsOf(sub) = (FlagsOf(sub) & ~folds::kMask) | flags;
+        }
+    }
+}
+
+// 换掉 range 里的子程序，或者在它前面插入，会动到子程序包时返回原因。
+std::string CheckFolded(const Slots& slots, const std::vector<std::uint32_t>& flags, Range range) {
+    const std::optional<folds::Pack> pack = folds::Touched(flags, range.begin, range.end);
+    if (!pack) {
+        return {};
+    }
+    const auto name = [&](int index) { return "“" + GbkToUtf8(Text(slots[static_cast<std::size_t>(index)].sub, 0)) + "”"; };
+    const bool insert = range.begin == range.end;
+    const std::string where = insert ? "要插入的位置" : "要修改的子程序" + name(std::max(range.begin, pack->first));
+    const std::string problem = where + "在 IDE 里一个收缩着的子程序包中（从" + name(pack->first) + "到" +
+                                (pack->open ? "页尾" : name(pack->last)) + "收成了一行），没有修改。";
+    if (!pack->open) {
+        return problem + "请让用户先在 IDE 里展开这个包，展开后不能再收成一组";
+    }
+    return problem + "这个包缺少结束标志，IDE 自己也展不开它，里面的子程序目前只能读，请告诉用户" +
+           (insert ? "。新的子程序可以加在" + name(pack->first) + "前面" : "");
+}
+
+// 新文本里的每个子程序该带的折叠标志：由原来的改来的，和原来一样；新加的没有。range 里的换成了 subs，它们解析以后在 parsed 里。
+// 要在改动以前算。
+std::vector<std::uint32_t> KeptFolds(const Slots& slots, const std::vector<std::uint32_t>& flags, Range range,
+                                     const std::vector<SubChange>& subs, const Package& parsed) {
+    std::vector<std::uint32_t> kept(subs.size());
+    for (std::size_t j = 0; j < subs.size(); ++j) {
+        const int old = subs[j].old;
+        if (old < 0) {
+            continue;
+        }
+        // SubChange::old 会把“去掉一个、别处又加一个”也当成改名，好沿用语句。这里名称变了时，前后两个也还挨着才算。
+        const int before = j == 0 ? -1 : subs[j - 1].old;
+        const int after = j + 1 < subs.size() ? subs[j + 1].old : range.end - range.begin;
+        const auto index = static_cast<std::size_t>(range.begin + old);
+        if ((before == old - 1 && after == old + 1) || Text(slots[index].sub, 0) == Text(parsed.sub(static_cast<int>(j)), 0)) {
+            kept[j] = flags[index];
+        }
+    }
+    return kept;
 }
 
 int UndoPosition() {
@@ -1635,13 +1726,12 @@ void UndoPoint::Return() {
     }
 }
 
-void UndoPoint::Crashed(const char* action, DWORD code, FunctionRef<bool()> same) {
+void UndoPoint::Crashed(const char* action, DWORD code, FunctionRef<bool()> same, FunctionRef<void()> put_back) {
     ClearBusyFlags();
     bool restored = false;
-    guard::Run([&] {
-        Return();
-        restored = same();
-    });
+    const bool returned = guard::Run([&] { Return(); }) == 0;
+    const bool complete = guard::Run([&] { put_back(); }) == 0;
+    guard::Run([&] { restored = same() && returned && complete; });
     try {
         Fail(action, code, !restored);
     } catch (const Error& error) {
@@ -1681,6 +1771,23 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
     const auto unchanged = [&] {
         std::string text;
         return FormatPage(id, text) && text == expected;
+    };
+    // 出错时在下面的 Run 外面用。访问违规时析构函数不执行，所以这些也放在外面。
+    std::optional<PauseDrawing> pause;
+    std::optional<Position> original;  // 用户的光标、选区和滚动位置。页没有打开时为空
+    void* shown = nullptr;             // 打开着的编辑器
+    Folds folded;                      // 改动以前的折叠标志，不包括 strays
+    // 前面没有开始的结束标志，IDE 不当作折叠，可是按行找子程序时（0x4F0310）会越过它后面的几个，改动就落错地方。所以改的时候先去掉。
+    Folds strays;
+    const auto put_back = [&] {
+        PutFolds(folded);
+        TakeFolds(strays);
+        entries::RefreshEditors(kHost, 0, nullptr, 0, 0);
+        if (original) {
+            entries::ClearSelection(shown, nullptr, 1, 0);
+            original->Restore();
+        }
+        PutFolds(strays);
     };
     const DWORD code = guard::Run([&] {
         // 到 touched 为止都不会改动工程。
@@ -1731,6 +1838,8 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
         std::vector<SubChange> subs = change.blocks.subs;
         OldSubs old;
         std::vector<SubStep> steps;
+        const std::vector<std::uint32_t> flags = FoldsOf(slots);
+        std::vector<std::uint32_t> kept;
         const auto slots_of = [&](const SubStep& step) {
             return Range{range->begin + step.removed.begin, range->begin + step.removed.end};
         };
@@ -1738,8 +1847,11 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
             steps = PlanSteps(change.blocks, subs, slots, range->begin, expected, wanted, blocks, old, problem);
             for (const SubStep& step : steps) {
                 if (problem.empty()) {
-                    problem = CheckFolded(slots, slots_of(step));
+                    problem = CheckFolded(slots, flags, slots_of(step));
                 }
+            }
+            if (problem.empty()) {
+                kept = KeptFolds(slots, flags, *range, subs, blocks);
             }
             if (!problem.empty()) {
                 return;
@@ -1761,8 +1873,17 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
         const std::vector<Declared> declared = DeclaredIn(id);
         BindRequest names;
         touched = true;
-        const PauseDrawing pause(editor);
+        pause.emplace(editor);
         Position position(editor);
+        if (!page.hidden()) {
+            shown = editor;
+            original.emplace(position);
+        }
+        for (const int i : folds::Strays(flags)) {
+            strays.emplace_back(slots[static_cast<std::size_t>(i)].id, folds::kEnd);
+        }
+        TakeFolds(strays);
+        folded = FoldedIn(slots);
         {
             ViewState view(editor);
             BeginOwnStep(view.get());
@@ -1800,8 +1921,20 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
         std::string unchecked;
         // 没有要屏蔽的语句时什么都不做。前面的改动会让行号变化，所以重新数一遍。
         const auto mask = [&](int index, const Composed& code) {
-            if (!code.unmasked.empty() && unchecked.empty()) {
-                unchecked = MaskFlows(editor, BlockSlots(id, editor)[static_cast<std::size_t>(index)], code.unmasked);
+            if (code.unmasked.empty() || !unchecked.empty()) {
+                return;
+            }
+            // 屏蔽要选中那一行，所以它不能折叠着。别的也要展开：IDE 的 0x511B50 遇到子程序包的开头会一直数到页尾，包后面的什么也不屏蔽。
+            // 中途出错时由 put_back 放回去。
+            const Folds now = FoldedIn(BlockSlots(id, editor));
+            if (!now.empty()) {
+                TakeFolds(now);
+                RefreshEditor(editor, 0, 0);
+            }
+            unchecked = MaskFlows(editor, BlockSlots(id, editor)[static_cast<std::size_t>(index)], code.unmasked);
+            if (!now.empty()) {
+                PutFolds(now);
+                RefreshEditor(editor, 0, 0);
             }
         };
         // 从后往前改，前面的行号和下标就一直有效。
@@ -1809,9 +1942,14 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
             const Range part = slots_of(*step);
             if (step->code) {
                 const Slot& slot = slots[static_cast<std::size_t>(part.begin)];
-                const int rows = CodeRows(slot.sub);
-                follow(slot.row + slot.rows - rows, rows, [&](int, int) { return CodeKeys(slot.sub); },
-                       [&] { return CodeRows(slot.sub); }, [&] { ReplaceCode(slot, step->code->code); });
+                if (slot.folded) {  // 占的行不变
+                    position.Deselect(slot.row, slot.rows);
+                    ReplaceCode(slot, step->code->code);
+                } else {
+                    const int rows = CodeRows(slot.sub);
+                    follow(slot.row + slot.rows - rows, rows, [&](int, int) { return CodeKeys(slot.sub); },
+                           [&] { return CodeRows(slot.sub); }, [&] { ReplaceCode(slot, step->code->code); });
+                }
                 if (!step->code->fresh.empty() && step->code->unmasked.empty()) {
                     names.code.push_back({slot.id, step->code->fresh});
                 } else if (!step->code->fresh.empty()) {
@@ -1821,11 +1959,28 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
                 mask(part.begin, *step->code);
                 continue;
             }
+            for (int i = part.begin; i < part.end; ++i) {
+                if (const Slot& slot = slots[static_cast<std::size_t>(i)]; slot.folded) {
+                    position.Deselect(slot.row, slot.rows);
+                }
+            }
             apply(slots, part, RowCount(editor), [&] {
-                ChangeSubs(editor, slots, part, step->added.end > step->added.begin, step->package ? *step->package : blocks);
+                Package& package = step->package ? *step->package : blocks;
+                for (int j = step->added.begin; j < step->added.end; ++j) {
+                    FlagsOf(package.sub(step->package ? j - step->added.begin : j)) |= kept[static_cast<std::size_t>(j)];
+                }
+                ChangeSubs(editor, slots, part, step->added.end > step->added.begin, package);
                 for (int j = step->added.begin; j < step->added.end; ++j) {
                     const int index = part.begin + j - step->added.begin;
-                    const Slot slot = BlockSlots(id, editor)[static_cast<std::size_t>(index)];
+                    const Slots now = BlockSlots(id, editor);
+                    if (static_cast<std::size_t>(index) >= now.size()) {
+                        break;  // IDE 没有插进去，下面核对结果时会发现
+                    }
+                    const Slot slot = now[static_cast<std::size_t>(index)];
+                    if (kept[static_cast<std::size_t>(j)] == folds::kEnd) {
+                        FlagsOf(slot.sub) &= ~folds::kEnd;
+                        strays.emplace_back(slot.id, folds::kEnd);
+                    }
                     const std::optional<Composed> code =
                         Compose(CodeOf(slot.sub), subs[static_cast<std::size_t>(j)].lines, old, slot);
                     if (code) {  // 对不上时不用管，下面核对结果时会发现
@@ -1871,12 +2026,18 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
         if (!page.hidden()) {
             position.Restore();
         }
+        PutFolds(strays);
         {
             ViewState view(editor);
             entries::CommitUndo(entries::kUndo, view.get());
         }
-        if (!result.matched) {
+        // 撤销，把用户的光标、选区和滚动位置也放回去。
+        const auto go_back = [&] {
             point.Return();
+            put_back();
+        };
+        if (!result.matched) {
+            go_back();
             if (!unchanged()) {
                 reason = Reason::kFailed;
                 problem = "写入的结果不对，而且没能恢复原来的内容。请让用户检查这一页，必要时用备份恢复";
@@ -1890,17 +2051,18 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
             }
         } else if (result.text == expected) {
             // IDE 排版以后和原来一样。把这一步撤销掉，不留下什么也没变的撤销步骤。
-            point.Return();
+            go_back();
             result.notes.clear();
             if (!unchanged()) {
                 reason = Reason::kFailed;
                 problem = "撤销没有变化的写入时内容变了。请让用户检查这一页，必要时用备份恢复";
             }
         }
+        pause.reset();
     });
     if (code != 0) {
         if (touched) {
-            point.Crashed("修改页", code, unchanged);
+            point.Crashed("修改页", code, unchanged, put_back);
         }
         Fail("修改页", code, false);
     }

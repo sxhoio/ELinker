@@ -6,6 +6,7 @@
 
 #include "check.h"
 #include "ide/code_text.h"
+#include "ide/folds.h"
 #include "ide/gbk.h"
 #include "ide/rename.h"
 #include "text.h"
@@ -318,6 +319,46 @@ void TestMismatchProblem() {
     }
 }
 
+// 哪些改动会动到子程序包。标志的写法：[ 是开始，] 是结束，x 是单独收缩的，- 是没有折叠的。
+void TestFolds() {
+    const auto touched = [](std::string_view text, int begin, int end) {
+        std::vector<std::uint32_t> flags;
+        for (const char c : text) {
+            flags.push_back(c == '[' ? folds::kStart : c == ']' ? folds::kEnd : c == 'x' ? folds::kMask : 0);
+        }
+        const std::optional<folds::Pack> pack = folds::Touched(flags, begin, end);
+        return pack ? std::to_string(pack->first) + (pack->open ? "~" : "-") + std::to_string(pack->last) : std::string();
+    };
+    CHECK(touched("xxx", 0, 3).empty());  // 都是单独收缩的
+    CHECK(touched("xxx", 1, 1).empty());
+    CHECK(touched("-[-]-", 0, 1).empty());  // 包外面的
+    CHECK(touched("-[-]-", 4, 5).empty());
+    CHECK(touched("-[-]-", 1, 1).empty());  // 在包的前后插入
+    CHECK(touched("-[-]-", 4, 4).empty());
+    CHECK(touched("-[-]", 4, 4).empty());
+    for (int i = 1; i < 4; ++i) {
+        CHECK(touched("-[-]-", i, i + 1) == "1-3");
+    }
+    CHECK(touched("-[-]-", 0, 5) == "1-3");
+    CHECK(touched("-[-]-", 2, 2) == "1-3");
+    CHECK(touched("-[-]-", 3, 3) == "1-3");
+    CHECK(touched("[[]]-", 3, 3) == "0-3");  // 嵌套的，按最外层算
+    CHECK(touched("[[]]-", 4, 5).empty());
+    CHECK(touched("[x]x", 1, 2) == "0-2");  // 包里单独收缩的
+    CHECK(touched("[x]x", 3, 4).empty());
+    CHECK(touched("[][]", 2, 2).empty());  // 两个包之间
+    CHECK(touched("[][]", 3, 3) == "2-3");
+    CHECK(touched("--[", 3, 3) == "2~2");  // 没有结束的，加在页尾也会收进去
+    CHECK(touched("--[", 2, 3) == "2~2");
+    CHECK(touched("-[--", 4, 4) == "1~3");
+    CHECK(touched("-[--", 1, 1).empty());
+    CHECK(touched("-]-]", 0, 4).empty());  // 没有开始的，不算折叠
+    CHECK(touched("-]-]", 4, 4).empty());
+    CHECK(touched("", 0, 0).empty());
+    CHECK(folds::Strays({folds::kEnd, folds::kStart, folds::kMask, folds::kEnd, folds::kEnd, folds::kMask, 0}) == (std::vector<int>{0, 4}));
+    CHECK(folds::Strays({folds::kMask, 0, folds::kStart, folds::kStart, folds::kEnd, folds::kEnd}).empty());
+}
+
 }  // namespace
 
 // 语句的文字里注释从哪里开始。
@@ -494,5 +535,6 @@ int main() {
     TestBlankExact();
     TestBlankItems();
     TestBlankRewrites();
+    TestFolds();
     return Failures();
 }
