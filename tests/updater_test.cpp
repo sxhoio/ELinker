@@ -73,6 +73,35 @@ std::string Read(const fs::path& path) {
     return ReadFileBytes(path.wstring(), 16 * 1024 * 1024);
 }
 
+// 能通过 IsPluginFile 的最小内容。Debug 版的插件超过自动更新的大小上限，装不上，安装测试用它代替。
+std::string SmallPlugin() {
+    constexpr DWORD kRaw = 0x200, kAddress = 0x1000;
+    std::string bytes(2 * kRaw, '\0');
+    const auto put = [&](size_t at, const auto& value) { std::memcpy(bytes.data() + at, &value, sizeof(value)); };
+    IMAGE_DOS_HEADER dos{};
+    dos.e_magic = IMAGE_DOS_SIGNATURE;
+    dos.e_lfanew = sizeof(dos);
+    put(0, dos);
+    IMAGE_NT_HEADERS32 nt{};
+    nt.Signature = IMAGE_NT_SIGNATURE;
+    nt.FileHeader = {IMAGE_FILE_MACHINE_I386, 1, 0, 0, 0, sizeof(nt.OptionalHeader), IMAGE_FILE_DLL};
+    nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+    nt.OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress = kAddress;
+    put(sizeof(dos), nt);
+    IMAGE_SECTION_HEADER section{};
+    section.VirtualAddress = kAddress;
+    section.SizeOfRawData = section.PointerToRawData = kRaw;
+    put(sizeof(dos) + sizeof(nt), section);
+    IMAGE_EXPORT_DIRECTORY exports{};
+    exports.NumberOfNames = 1;
+    exports.AddressOfNames = kAddress + sizeof(exports);
+    put(kRaw, exports);
+    put(kRaw + sizeof(exports), static_cast<DWORD>(kAddress + sizeof(exports) + sizeof(DWORD)));
+    std::memcpy(bytes.data() + kRaw + sizeof(exports) + sizeof(DWORD), "GetNewInf", 10);
+    return bytes;
+}
+
 // 一个放着插件的 lib 文件夹，加上假的发布。
 struct Scene {
     explicit Scene(const fs::path& root) {
@@ -301,7 +330,8 @@ void TestInstall(const TestData& data, const std::string& plugin) {
         CHECK(Read(scene.plugin) == plugin && scene.Count(L".old") == 1 && scene.Count(L".tmp") == 0);
         CHECK(scene.Count(L".fne") == 1);
         int backups = 0;
-        for (const auto& entry : fs::directory_iterator(InstallBackupFolder())) {
+        std::error_code missing;  // 没装上时这个文件夹不存在，算检查失败
+        for (const auto& entry : fs::directory_iterator(InstallBackupFolder(), missing)) {
             backups += Read(entry.path() / "ELinker.fne") == "old plugin";
         }
         CHECK(backups == 1);
@@ -404,11 +434,11 @@ void TestInstall(const TestData& data, const std::string& plugin) {
     }
 }
 
-// 几个 IDE 都加载着插件，同时更新。
-void TestSeveralIdes(const TestData& data, const std::string& plugin) {
+// 几个 IDE 都加载着插件，同时更新。loadable 是真的插件，update 是要换上的内容。
+void TestSeveralIdes(const TestData& data, const std::string& loadable, const std::string& update) {
     Scene scene(data.path);
-    WriteFileBytes(scene.plugin.wstring(), plugin);
-    const std::string next = plugin + "newer";
+    WriteFileBytes(scene.plugin.wstring(), loadable);
+    const std::string next = update + "newer";
     scene.Publish(L"v1.7", next);
     const HMODULE loaded = LoadLibraryW(scene.plugin.c_str());
     CHECK(loaded != nullptr);
@@ -636,8 +666,11 @@ int wmain(int argc, wchar_t** argv) {
     TestConfig();
     TestCheck(data);
     TestDaily(data);
-    TestInstall(data, plugin);
-    TestSeveralIdes(data, plugin);
+    // 和 updater.cpp 的 kMaxPlugin 一样。
+    const std::string update = plugin.size() > 4 * 1024 * 1024 ? SmallPlugin() : plugin;
+    CHECK(IsPluginFile(SmallPlugin()));
+    TestInstall(data, update);
+    TestSeveralIdes(data, plugin, update);
     TestCancel(data);
     TestWinHttp();
     return Failures();

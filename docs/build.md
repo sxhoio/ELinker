@@ -15,10 +15,16 @@
 ```powershell
 .\scripts\build.ps1                                 # Debug 配置 + 编译 + 测试
 .\scripts\build.ps1 -Config Release                 # Release 配置 + 编译 + 测试
-.\scripts\build.ps1 -Config Release -NoTest         # 仅编译（日常开发用）
+.\scripts\build.ps1 -Config Dev -NoTest             # 日常改代码：只编 ELinker.fne，改一行几秒
+.\scripts\build.ps1 -Config Dev -NoTest -Target ELinker,core_test   # 顺带编一个测试
+.\scripts\build.ps1 -Config Release -NoTest         # 只编发布版的 ELinker.fne
 .\scripts\build.ps1 -Config Release -Clean          # 清理后重新构建
 .\scripts\build.ps1 -SdkDir "E:\e\sdk\cpp\elib"     # 首次指定 SDK 路径
 ```
+
+`Dev` 和 `Release` 只差全程序优化，产物在 `build\dev`，可以装进 IDE 试用，但发布和量体积只用 `Release`（导入表检查 `imports` 也只在它里面跑）。脚本记着上次的配置和 `vcvars32.bat` 的结果（`build\vcvars*.json`），工具集、Visual Studio、Windows SDK 或预设变了会自动重来。
+
+全套单元测试同时跑，约 50 秒。测试程序出错（断言、`abort()`、没接住的异常、访问违规、要弹消息框）只写 stderr 并以失败退出，不弹框，见 `tests\no_dialogs.cpp`。
 
 构建脚本以低于正常优先级运行（最多 16 并发），编译和链接警告均视为错误，且不会自动复制到易语言 `lib` 目录。
 

@@ -41,6 +41,19 @@ public:
         std::filesystem::remove_all(path, ignored);
     }
     const std::filesystem::path path;
+private:
+    // 同时跑的测试不能选到同一段：用命名互斥量占住，进程结束时系统收回。
+    static int ClaimPorts() {
+        int block = static_cast<int>(GetCurrentProcessId() / 4 % 500);
+        for (int i = 0; i < 500; ++i, block = (block + 1) % 500) {
+            const HANDLE claim = CreateMutexW(nullptr, FALSE, (L"Local\\ELinker-test-ports-" + std::to_wstring(block)).c_str());
+            if (claim && GetLastError() != ERROR_ALREADY_EXISTS) break;
+            if (claim) CloseHandle(claim);
+        }
+        return 20000 + block * 20;
+    }
+
+public:
     // 每个测试进程用自己的端口段，不碰用户正在用的 IDE，几个测试也能同时跑。
-    static inline const int first_port = 20000 + static_cast<int>(GetCurrentProcessId() / 4 % 500) * 20;
+    static inline const int first_port = ClaimPorts();
 };

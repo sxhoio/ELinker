@@ -279,8 +279,10 @@ void TestSingle() {
     Load load = Send(300);
     load.Print("1 process");
     CHECK(load.failed == 0);
-    Sleep(6000);  // 忙的时候多开的线程，空闲 5 秒后退出
-    const int threads = ThreadCount(ides[0]->id()) - 2;  // 减去子进程自己的主线程和读命令的线程
+    // 忙的时候多开的线程，空闲 5 秒后退出。退完就继续，最多等 6 秒。
+    const auto service_threads = [&] { return ThreadCount(ides[0]->id()) - 2; };  // 减去子进程自己的主线程和读命令的线程
+    for (const auto deadline = Clock::now() + 6s; service_threads() > 3 && Clock::now() < deadline;) Sleep(100);
+    const int threads = service_threads();
     std::printf("     service threads %d\n", threads);
     CHECK(threads <= 3);
     // 要防的是有人在轮询，那样每次量都不会是 0。系统偶尔唤醒一次不算，所以最多量 3 次，有一次是 0 就行。

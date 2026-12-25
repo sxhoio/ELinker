@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -38,9 +39,13 @@ public:
     // 会在多个工作线程里同时调用。
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
 
+    // 连续这么久收不到数据就放弃。本机的客户端总是一口气发完，停这么久说明卡住了。测试用短的。
+    static constexpr std::chrono::milliseconds kRequestTimeout{5000};
+
     // should_yield 返回 true 或者工作线程都在忙时，共用端口上的连接先让给别的进程，20 毫秒后还没人接才自己接。
     // 它会在监听线程调用，要很快返回。
-    explicit HttpServer(Handler handler, std::function<bool()> should_yield = [] { return false; });
+    explicit HttpServer(Handler handler, std::function<bool()> should_yield = [] { return false; },
+                        std::chrono::milliseconds request_timeout = kRequestTimeout);
     // 停止监听，断开所有连接，并等工作线程全部退出。
     ~HttpServer();
     HttpServer(const HttpServer&) = delete;
@@ -59,6 +64,7 @@ private:
 
     const Handler handler_;
     const std::function<bool()> should_yield_;
+    const std::chrono::milliseconds request_timeout_;
     std::atomic<int> active_ = 0;  // 工作线程正在处理几个请求
     int port_ = 0;
     std::uintptr_t shared_ = 0;  // 共用的监听套接字，0 表示没有

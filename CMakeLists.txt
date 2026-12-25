@@ -15,7 +15,9 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 # Release 优先减小体积，并去掉没用到的代码。
 set(CMAKE_C_FLAGS_RELEASE "/O1 /Gw /DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELEASE "/O1 /Gw /DNDEBUG")
-set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+# 全程序优化让改一行也要重新优化、链接一遍。开发预设 dev 关掉它；发布和量体积用 release。
+option(ELINKER_LTO "Release 构建开全程序优化" ON)
+set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ${ELINKER_LTO})
 add_link_options($<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 
 # 下面三项是为了减小体积，说明见 docs/build.md。必须对所有目标生效，所以放在第三方库之前。
@@ -164,8 +166,8 @@ add_executable(lib_info_test tests/lib_info_test.cpp)
 target_link_libraries(lib_info_test PRIVATE epl_sdk)
 add_test(NAME lib_info COMMAND lib_info_test "$<TARGET_FILE:ELinker>")
 
-# 导入表里不能有 Windows 7 没有的函数。Debug 版不发布，用的也是另一种运行库，不查。
-if(CMAKE_BUILD_TYPE STREQUAL "Release")
+# 导入表里不能有 Windows 7 没有的函数。只查要发布的构建：Debug 用另一种运行库，dev 不开全程序优化，多链进一些没用到的导入。
+if(CMAKE_BUILD_TYPE STREQUAL "Release" AND ELINKER_LTO)
     add_executable(imports_test tests/imports_test.cpp)
     add_test(NAME imports COMMAND imports_test "$<TARGET_FILE:ELinker>" "${CMAKE_SOURCE_DIR}/tests/allowed_imports.txt")
 endif()
@@ -179,5 +181,16 @@ add_executable(plugin_test tests/plugin_test.cpp)
 target_link_libraries(plugin_test PRIVATE epl_sdk json civetweb comctl32 detours shell32)
 add_test(NAME plugin COMMAND plugin_test "$<TARGET_FILE:ELinker>")
 
-# 这几个测试要量耗时，不和别的测试同时跑。
-set_tests_properties(core compile_tool plugin project_router shared_port PROPERTIES RUN_SERIAL TRUE TIMEOUT 240)
+# 这几个大半时间在等超时和子进程，各用各的端口段，可以同时跑。
+set_tests_properties(core compile_tool plugin project_router shared_port PROPERTIES TIMEOUT 240)
+
+# 测试出错只写 stderr、失败退出，不弹框。放在所有测试目标之后，新加的测试自动带上。
+get_property(targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(target IN LISTS targets)
+    get_target_property(type ${target} TYPE)
+    if(type STREQUAL "EXECUTABLE")
+        target_sources(${target} PRIVATE tests/no_dialogs.cpp)
+        target_link_libraries(${target} PRIVATE detours)
+    endif()
+endforeach()
+

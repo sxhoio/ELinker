@@ -18,6 +18,13 @@ namespace {
 
 constexpr size_t kMaxBody = 16 * 1024 * 1024;
 
+// 要等超时到点的用例用短超时的服务；断言里的余量按超时换算。产品的默认值单独检查。
+static_assert(HttpServer::kRequestTimeout == std::chrono::milliseconds(5000));
+
+HttpResponse Ok(const HttpRequest&) { return HttpResponse{200, "{}"}; }
+
+bool No() { return false; }
+
 int ListenAnywhere(HttpServer& server) {
     for (int port = instances::SharedPort(); port < instances::SharedPort() + instances::kPortCount; ++port) {
         if (server.Listen(port)) return port;
@@ -108,7 +115,11 @@ double SecondsBlockedBy(int port, const std::string& data) {
     return elapsed.count();
 }
 
-void TestStalled(int port) {
+void TestStalled() {
+    using namespace std::chrono_literals;
+    HttpServer server(Ok, No, 500ms);
+    const int port = ListenAnywhere(server);
+    CHECK(port != 0);
     const std::string start = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
                               "\r\nContent-Type: application/json\r\n";
     const double header = SecondsBlockedBy(port, start);
@@ -116,7 +127,7 @@ void TestStalled(int port) {
     const double rejected = SecondsBlockedBy(port, start + "Origin: http://evil.example\r\nContent-Length: 5000\r\n\r\n{");
     const double chunked = SecondsBlockedBy(port, start + "Transfer-Encoding: chunked\r\n\r\n5000\r\n{");
     std::printf("     stalled: header %.1f s, body %.1f s, rejected %.1f s, chunked %.1f s\n", header, body, rejected, chunked);
-    CHECK(header < 7 && body < 7 && rejected < 7 && chunked < 12);
+    CHECK(header < 2.5 && body < 2.5 && rejected < 2.5 && chunked < 3);
 }
 
 // 连上却一直不发数据的连接不占工作线程，别的请求不用等它们。
@@ -155,16 +166,23 @@ bool Closed(SOCKET socket, DWORD limit_ms) {
     return size == 0 || WSAGetLastError() != WSAETIMEDOUT;
 }
 
-// 等着发第一个字节的连接有时间和数量两个上限。
-void TestIdleLimits(int port) {
+// 等着发第一个字节的连接有时间上限。
+void TestIdleTimeout() {
+    using namespace std::chrono_literals;
+    HttpServer server(Ok, No, 1500ms);
+    const int port = ListenAnywhere(server);
+    CHECK(port != 0);
     const SOCKET quiet = Connect(port);
     const auto start = std::chrono::steady_clock::now();
-    CHECK(!Closed(quiet, 3000));
-    CHECK(Closed(quiet, 5000));
+    CHECK(!Closed(quiet, 900));
+    CHECK(Closed(quiet, 2600));
     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
     std::printf("     idle connection closed after %.1f s\n", elapsed.count());
     closesocket(quiet);
+}
 
+// 等着发第一个字节的连接还有数量上限。用默认超时的服务，免得连接是因为到时间才关的。
+void TestIdleCount(int port) {
     std::vector<SOCKET> idle;
     for (int i = 0; i < 40; ++i) idle.push_back(Connect(port));
     CHECK(Closed(idle.front(), 1000));  // 满了关掉最早的
@@ -176,8 +194,16 @@ void TestIdleLimits(int port) {
     for (const SOCKET socket : idle) closesocket(socket);
 }
 
-// 慢客户端：连上后过一会才发，请求头和正文分几次发，每次停顿都不到 5 秒。
-void TestSlow(int port, const std::string& last_body) {
+// 慢客户端：连上后过一会才发，请求头和正文分几次发，每次停顿都不到超时时间（它的八成），加起来远超过。
+void TestSlow() {
+    using namespace std::chrono_literals;
+    std::string last_body;
+    HttpServer server([&](const HttpRequest& request) {
+        last_body = request.body;
+        return HttpResponse{200, "{}"};
+    }, No, 2000ms);
+    const int port = ListenAnywhere(server);
+    CHECK(port != 0);
     const std::string parts[] = {
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\n",
         "Content-Type: application/json\r\nContent-Length: 6\r\n\r\n",
@@ -186,7 +212,7 @@ void TestSlow(int port, const std::string& last_body) {
     };
     const SOCKET socket = Connect(port);
     for (const std::string& part : parts) {
-        Sleep(4000);
+        Sleep(1600);
         send(socket, part.data(), static_cast<int>(part.size()), 0);
     }
     char buffer[1024]{};
@@ -268,7 +294,11 @@ bool GivesUp(int port, const std::string& data, DWORD limit_ms) {
 
 // Windows 的计时有十几毫秒的误差，超时到点时时钟读数可能还没走满。这时不能再等一整个超时。
 // 让 CivetWeb 读到的两个时钟停住，把这种偶发情况变成必然。
-void TestEarlyTimeout(int port) {
+void TestEarlyTimeout() {
+    using namespace std::chrono_literals;
+    HttpServer server(Ok, No, 1500ms);
+    const int port = ListenAnywhere(server);
+    CHECK(port != 0);
     DetourTransactionBegin();
     DetourAttach(&g_read_file_time, FrozenFileTime);
     DetourAttach(&g_read_ticks, FrozenTicks);
@@ -279,10 +309,10 @@ void TestEarlyTimeout(int port) {
 
     const std::string start = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
                               "\r\nContent-Type: application/json\r\n";
-    const bool header = GivesUp(port, start, 8000);
-    const bool body = GivesUp(port, start + "Content-Length: 5000\r\n\r\n{", 8000);
+    const bool header = GivesUp(port, start, 2400);
+    const bool body = GivesUp(port, start + "Content-Length: 5000\r\n\r\n{", 2400);
     // 分块请求要超时两次：读这一块一次，再读一次发现确实没有了。
-    const bool chunked = GivesUp(port, start + "Transfer-Encoding: chunked\r\n\r\n5000\r\n{", 13000);
+    const bool chunked = GivesUp(port, start + "Transfer-Encoding: chunked\r\n\r\n5000\r\n{", 3900);
 
     g_frozen = false;
     DetourTransactionBegin();
@@ -305,7 +335,7 @@ void WINAPI BackwardFileTime(LPFILETIME time) {
 
 // 用户往回调系统时间以后，先让给别的进程的连接照样到时间就接，不发数据的连接照样到时间就关。
 void TestClockSetBack() {
-    HttpServer server([](const HttpRequest&) { return HttpResponse{200, "{}"}; }, [] { return true; });
+    HttpServer server(Ok, [] { return true; }, std::chrono::milliseconds(1000));
     CHECK(ListenAnywhere(server) != 0);
     const SOCKET shared = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     sockaddr_in address = Loopback(0);
@@ -322,7 +352,7 @@ void TestClockSetBack() {
     CHECK(DetourTransactionCommit() == NO_ERROR);
     const std::string request = Request("POST /mcp", "Host: 127.0.0.1:" + std::to_string(port) + "\r\n");
     const bool answered = GivesUp(port, request, 1000) && GivesUp(port, request, 1000);
-    const bool dropped = GivesUp(port, "", 7000);
+    const bool dropped = GivesUp(port, "", 3000);
     DetourTransactionBegin();
     DetourDetach(&g_read_file_time, BackwardFileTime);
     DetourTransactionCommit();
@@ -398,12 +428,13 @@ void TestHttp() {
     CHECK(port != 0);
     TestSecurity(port, handled);
     TestSize(port, handled, last_body);
-    TestStalled(port);
+    TestStalled();
     TestIdle(port);
-    TestIdleLimits(port);
-    TestSlow(port, last_body);
+    TestIdleTimeout();
+    TestIdleCount(port);
+    TestSlow();
     TestStop();
-    TestEarlyTimeout(port);
+    TestEarlyTimeout();
     TestClockSetBack();
     TestDisconnect();
 

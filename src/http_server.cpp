@@ -110,8 +110,8 @@ std::optional<std::string> HttpRequest::Header(std::string_view name) const {
     return found == headers.end() ? std::nullopt : std::optional(found->second);
 }
 
-HttpServer::HttpServer(Handler handler, std::function<bool()> should_yield)
-    : handler_(std::move(handler)), should_yield_(std::move(should_yield)) {
+HttpServer::HttpServer(Handler handler, std::function<bool()> should_yield, std::chrono::milliseconds request_timeout)
+    : handler_(std::move(handler)), should_yield_(std::move(should_yield)), request_timeout_(request_timeout) {
     mg_init_library(0);
 }
 
@@ -127,11 +127,11 @@ bool HttpServer::Listen(int port) {
     port_ = port;  // 监听一成功就可能收到请求，所以要先记下来
     const std::string address = "127.0.0.1:" + std::to_string(port);
     const std::string threads = std::to_string(kMaxThreads);
+    const std::string timeout = std::to_string(request_timeout_.count());
     const char* options[] = {
         "listening_ports", address.c_str(),  // CivetWeb 在 Windows 上固定使用 SO_EXCLUSIVEADDRUSE
         "num_threads", threads.c_str(),
-        // 连续这么久收不到数据就放弃。本机的客户端总是一口气发完，停这么久说明卡住了。
-        "request_timeout_ms", "5000",
+        "request_timeout_ms", timeout.c_str(),
         // 这几项默认是 *，会加到它自己生成的错误页上。我们不返回任何跨域头。
         "access_control_allow_origin", "",
         "access_control_allow_methods", "",

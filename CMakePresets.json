@@ -18,11 +18,17 @@
       "name": "release",
       "inherits": "base",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "dev",
+      "inherits": "release",
+      "cacheVariables": { "ELINKER_LTO": "OFF" }
     }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
-    { "name": "release", "configurePreset": "release" }
+    { "name": "release", "configurePreset": "release" },
+    { "name": "dev", "configurePreset": "dev" }
   ],
   "testPresets": [
     {
@@ -32,6 +38,7 @@
       "execution": { "noTestsAction": "error" }
     },
     { "name": "debug", "inherits": "base", "configurePreset": "debug" },
-    { "name": "release", "inherits": "base", "configurePreset": "release" }
+    { "name": "release", "inherits": "base", "configurePreset": "release" },
+    { "name": "dev", "inherits": "base", "configurePreset": "dev" }
   ]
 }
