@@ -156,7 +156,11 @@ try {
     $buildArgs = @('--build', '--preset', $preset, '--parallel', '16')
     if ($NoTest) { $buildArgs += @('--target') + ($Target -split ',') }
     Invoke-Step cmake $buildArgs
-    if (-not $NoTest) { Invoke-Step ctest @('--preset', $preset, '-j', '8') }
+    if (-not $NoTest) {
+        # 有的测试会检查耗时和端口，核少的机器（如 GitHub）上同时跑会互相拖慢而误报。
+        $jobs = [Math]::Max(1, [Math]::Min(8, [int][Math]::Floor([Environment]::ProcessorCount / 4)))
+        Invoke-Step ctest @('--preset', $preset, '-j', "$jobs")
+    }
     Write-Host "完成：$root\build\$preset\ELinker.fne"
 }
 finally {
