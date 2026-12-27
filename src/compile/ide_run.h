@@ -25,4 +25,7 @@ struct IdeOutcome {
 // IDE 不支持这样编译时抛 Error；编译失败不抛，看 output。
 IdeOutcome CompileInIde(const std::string& path, Target target, bool static_link, const Host& host);
 
+// 编译当前工程并调试运行，程序一启动就返回，有没有启动看 debug_run::GetState。现在不能启动时抛 Error 或 project::Error。
+IdeOutcome RunInIde(const Host& host);
+
 }  // namespace compile

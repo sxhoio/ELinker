@@ -51,6 +51,7 @@ constexpr Expected kTools[] = {
     {"delete_form", "form* form_hash*", 'd'},
     {"save_project", "expected_project_path", 'w'},
     {"compile", "compile_id output_path static target", 'w'},
+    {"debug", "action* cursor wait_seconds", 'w'},
     {"search_commands", "library limit query*", 'r'},
     {"export_project", "folder_path*", 'w'},
 };

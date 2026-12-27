@@ -11,6 +11,8 @@
 #include <mutex>
 #include <optional>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "function_ref.h"
 
@@ -103,6 +105,8 @@ public:
 
     // 作废所有还没开始的任务，并拒绝新任务。之后等待方会立即返回，不再依赖主线程。
     void Stop();
+    // Stop 时调用 action，让正在等别的事情的请求也马上返回。可能调用不止一次，要很快返回。只在主线程调用。
+    void OnStop(std::function<void()> action) { on_stop_.push_back(std::move(action)); }
 
 private:
     struct Job {
@@ -127,8 +131,9 @@ private:
     const std::chrono::milliseconds timeout_;
     const std::chrono::milliseconds brief_wait_;
     HWND window_ = nullptr;
-    bool running_ = false;  // 这两项只在主线程使用
+    bool running_ = false;  // 这三项只在主线程使用
     std::function<void()> after_job_;
+    std::vector<std::function<void()>> on_stop_;
 
     std::mutex mutex_;  // 保护以下成员和所有 Job
     std::condition_variable changed_;

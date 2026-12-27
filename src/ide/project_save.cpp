@@ -17,7 +17,7 @@ using Reason = Error::Reason;
 SaveTarget CheckSavable() {
     const State state = GetState();
     if (state.debugging) {
-        throw Error(Reason::kReadOnly, "IDE 正在调试运行，没有保存。请先结束运行");
+        throw Error(Reason::kReadOnly, "IDE 正在调试运行，没有保存。请先结束运行，可以先用 debug 停止");
     }
     int file_type = 0;
     Protect("读取工程状态", [&] { file_type = Field<int>(kProject, kFileType); });

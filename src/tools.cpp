@@ -8,6 +8,7 @@
 #include "code_tools.h"
 #include "command_tool.h"
 #include "compile_tool.h"
+#include "debug_tool.h"
 #include "export_tool.h"
 #include "ide.h"
 #include "ide/project.h"
@@ -81,6 +82,7 @@ std::vector<Tool> MakeTools(MainThread& main_thread) {
     const auto workspace = std::make_shared<Workspace>(main_thread, ide::MainWindow(), BackupFolder());
     std::ranges::move(MakeCodeTools(main_thread, workspace), std::back_inserter(tools));
     tools.push_back(MakeCompileTool(main_thread, workspace));
+    tools.push_back(MakeDebugTool(main_thread, workspace));
     tools.push_back(MakeCommandTool(main_thread));
     tools.push_back(MakeExportTool(main_thread));
     return tools;

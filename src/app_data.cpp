@@ -99,6 +99,7 @@ Config LoadConfig() {
     read_flag("allow_connections", config.allow_connections);
     read_flag("check_updates", config.check_updates);
     read_flag("allow_save", config.allow_save);
+    read_flag("allow_run", config.allow_run);
     if (const auto found = json.find("last_update_check"); found != json.end() && found->is_number_integer()) {
         config.last_update_check = found->get<long long>();
     }
@@ -112,6 +113,7 @@ void SaveConfig(const Config& config) {
     const nlohmann::json json = JsonObject({{"allow_connections", config.allow_connections},
                                             {"check_updates", config.check_updates},
                                             {"allow_save", config.allow_save},
+                                            {"allow_run", config.allow_run},
                                             {"last_update_check", config.last_update_check},
                                             {"latest_version", config.latest_version}});
     // 写好再换上去，别的 IDE 不会读到写了一半的内容。

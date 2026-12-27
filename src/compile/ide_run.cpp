@@ -6,6 +6,7 @@
 #include <detours.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <optional>
@@ -19,6 +20,8 @@
 #include "ide/access.h"
 #include "ide/entries.h"
 #include "ide/guard.h"
+#include "ide/debug_run.h"
+#include "ide/output_hook.h"
 #include "ide/page_writer.h"
 #include "ide/project.h"
 #include "ide/recovery.h"
@@ -62,8 +65,6 @@ const auto AssignString = reinterpret_cast<void(__thiscall*)(CString* self, cons
 const auto SetString = reinterpret_cast<void(__thiscall*)(CString* self, const char* text)>(0x5BC5AA);
 const auto DestroyString = reinterpret_cast<void(__thiscall*)(CString* self)>(0x5BC421);
 
-// 向输出窗口追加文本；text 为空表示清空，newline 非空时保证以换行结尾。
-auto real_append = reinterpret_cast<void(__thiscall*)(void* host, const char* text, const char* newline)>(0x473EC0);
 // 把编辑器的光标移到第 sub 个子程序的 row 行。IDE 报错时用它定位，此时页面已经打开并激活。
 auto real_go_to = reinterpret_cast<int(__thiscall*)(void* editor, int sub, int row, int column, int by_command)>(0x4D0FE0);
 // 编译以前逐条检查还是原文的语句。
@@ -75,15 +76,12 @@ auto real_create_process = CreateProcessA;  // tools\link.dll 用它启动链接
 struct Entry {
     std::uintptr_t address;
     const char* code;  // 十六进制，?? 不比较
-    int patch_size = 0;  // 见 entries::Entry
 };
 constexpr Entry kEntries[] = {
     {0x5BC196, "56 8B F1 8B 4C 24 08 8B 01 83 78 F4 00 7C 0E 89 06"},
     {0x5BC55A, "56 57 8B 7C 24 0C 8B F1 8B 0E 8B 07 3B C8 74 39"},
     {0x5BC5AA, "56 57 8B 7C 24 0C 8B F1 85 FF 75 04 33 C0 EB 07 57 FF 15 ?? ?? ?? ?? 57 50 8B CE E8 63 FF FF FF"},
     {0x5BC421, "56 8B F1 8B 06 8D 48 F4 3B 0D ?? ?? ?? ?? 74 18"},
-    {0x473EC0, "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 08 53 56 57 8B F9 B8 01 00 "
-               "00 00 39 87 04 0A 00 00", 16},
     {0x4D0290, "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 53 56 57 8B 7C 24 30"},
     {0x4D0FE0, "51 8B 44 24 08 56 8B F1 33 C9 85 C0 89 4C 24 04 7D 04 33 C0 EB 16 8D 4C 24 04"},
     // 下面两处不调用，只确认 IDE 确实按上面说的方式使用这两个变量。
@@ -93,15 +91,19 @@ constexpr Entry kEntries[] = {
 
 // 核对上面的入口。开头是跳转说明有别的插件挂了钩子，它和我们的钩子可以共存，不算不符。
 void CheckEntries() {
-    for (const Entry& entry : kEntries) {
-        constexpr int kJumpSize = 5;
-        if (entries::Compare({"", reinterpret_cast<const void*>(entry.address), entry.code, kJumpSize, entry.patch_size}) !=
-            std::string_view::npos) {
+    const auto require = [](bool same, std::uintptr_t address) {
+        if (!same) {
             char message[100];
-            std::snprintf(message, sizeof(message), "主程序的入口 0x%zX 和预期不同，不能编译", entry.address);
+            std::snprintf(message, sizeof(message), "主程序的入口 0x%zX 和预期不同，不能编译", address);
             throw Error(message);
         }
+    };
+    for (const Entry& entry : kEntries) {
+        constexpr int kJumpSize = 5;
+        require(entries::Compare({"", reinterpret_cast<const void*>(entry.address), entry.code, kJumpSize}) == std::string_view::npos,
+                entry.address);
     }
+    require(output_hook::Verify(), 0x473EC0);  // 它可能被我们自己一直挂着，要另外核对
 }
 
 // ---------------------------------------------------------------- 类型和功能号
@@ -133,9 +135,10 @@ std::string LinkIni() {
 
 // ---------------------------------------------------------------- 编译期间的接管
 
-class Takeover* g_takeover = nullptr;  // 正在进行的接管；为空时钩子什么都不做
+class Takeover* g_takeover = nullptr;  // 正在进行的接管；为空时钩子什么都不做。只在主线程使用
+std::atomic<DWORD> g_takeover_thread = 0;  // 主线程，第一次接管时设好，以后不变
 
-// 从构造到析构，IDE 主线程上的输出、提示框和报错定位都由我们接管。
+// 从构造到析构，IDE 主线程上的输出、提示框和报错定位都由我们接管。path 是编译的输出文件，空的表示调试运行。
 class Takeover {
 public:
     explicit Takeover(const std::string& path);
@@ -148,9 +151,10 @@ public:
 
 private:
     static Takeover* Current() {
-        return g_takeover && GetCurrentThreadId() == g_takeover->thread_ ? g_takeover : nullptr;
+        // 先看线程：主线程清空 g_takeover 时，别的线程可能正在钩子里。
+        return GetCurrentThreadId() == g_takeover_thread ? g_takeover : nullptr;
     }
-    static void __fastcall OnAppend(void* host, void*, const char* text, const char* newline);
+    static void OnAppend(const char* text, const char* newline);
     static int __fastcall OnGoTo(void* editor, void*, int sub, int row, int column, int by_command);
     static int __cdecl OnCheckText(std::uint32_t sub_id, void* sub, int offset, const char* text, int quiet, entries::Buffer* parsed,
                                    void* error, void* formatted, int a, int b, int c, int d, int e);
@@ -160,7 +164,7 @@ private:
                                        BOOL inherit, DWORD flags, LPVOID environment, LPCSTR directory, LPSTARTUPINFOA startup,
                                        LPPROCESS_INFORMATION information);
     static LRESULT CALLBACK OnDialog(int code, WPARAM wparam, LPARAM lparam);
-    static LONG Hook(bool install);
+    LONG Hook(bool install);
 
     int Reply(const std::string& text, UINT type);
     void Dismiss(HWND dialog);
@@ -186,7 +190,6 @@ LONG Takeover::Hook(bool install) {
         void** real;
         void* ours;
     } hooks[] = {
-        {reinterpret_cast<void**>(&real_append), reinterpret_cast<void*>(OnAppend)},
         {reinterpret_cast<void**>(&real_go_to), reinterpret_cast<void*>(OnGoTo)},
         {reinterpret_cast<void**>(&real_check_text), reinterpret_cast<void*>(OnCheckText)},
         {reinterpret_cast<void**>(&real_message_box_a), reinterpret_cast<void*>(OnMessageBoxA)},
@@ -195,7 +198,12 @@ LONG Takeover::Hook(bool install) {
     };
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
+    install ? output_hook::Attach() : output_hook::Detach();
     for (const auto& hook : hooks) {
+        // 调试运行没有链接器要管。而且取消挂钩时，IDE 的调试线程可能正要用这个函数启动程序，不能去改它。
+        if (path_.empty() && hook.ours == reinterpret_cast<void*>(OnCreateProcess)) {
+            continue;
+        }
         if (install) {
             DetourAttach(hook.real, hook.ours);
         } else {
@@ -211,18 +219,25 @@ Takeover::Takeover(const std::string& path) : path_(path) {
         throw Error("不能接管 IDE 的输出，没有开始编译");
     }
     g_takeover = this;
+    g_takeover_thread = thread_;
+    output_hook::g_listener = OnAppend;
     dialog_hook_ = SetWindowsHookExW(WH_CBT, OnDialog, nullptr, thread_);
 
     // 这是 IDE 自己的机制：多文件工程（.epr）可以预设输出文件名，有它时不弹保存框，也不记录成上次编译的位置。
-    auto* const output_name = &At<CString>(kOutputName);
-    CopyString(&output_name_, output_name);
-    SetString(output_name, path.c_str());
+    // 调试运行的临时程序由 IDE 自己起名。
+    if (!path_.empty()) {
+        auto* const output_name = &At<CString>(kOutputName);
+        CopyString(&output_name_, output_name);
+        SetString(output_name, path.c_str());
+    }
     At<int>(kNoFileListDialog) = 1;
 }
 
 Takeover::~Takeover() {
-    AssignString(&At<CString>(kOutputName), &output_name_);
-    DestroyString(&output_name_);
+    if (!path_.empty()) {
+        AssignString(&At<CString>(kOutputName), &output_name_);
+        DestroyString(&output_name_);
+    }
     At<int>(kNoFileListDialog) = no_file_list_dialog_;
     // 编译成别的类型时，IDE 自己临时改工程类型。以下几项它编译完都会恢复，只有中途抛出异常时才需要我们来做。
     At<int>(kProjectType) = project_type_;
@@ -230,12 +245,12 @@ Takeover::~Takeover() {
     At<int>(kMuteOutput) = 0;
 
     UnhookWindowsHookEx(dialog_hook_);
+    output_hook::g_listener = nullptr;
     g_takeover = nullptr;
     Hook(false);
 }
 
-void __fastcall Takeover::OnAppend(void* host, void*, const char* text, const char* newline) {
-    real_append(host, text, newline);
+void Takeover::OnAppend(const char* text, const char* newline) {
     if (Takeover* const takeover = Current()) {
         std::string& output = takeover->outcome.output;
         if (!text) {
@@ -338,13 +353,44 @@ void Takeover::Dismiss(HWND dialog) {
     PostMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
 }
 
+// 接管 IDE，执行 function，结束后恢复原样。path 见 Takeover。
+IdeOutcome Execute(DWORD function, const std::string& path, const Host& host) {
+    IdeOutcome outcome;
+    DWORD exception = 0;
+    void* editor = nullptr;
+    project::UndoPoint point;
+    {
+        Takeover takeover(path);
+        exception = guard::Run([&] { entries::WithOriginalCheck([&] { host.run_function(function, nullptr, nullptr); }); });
+        outcome = std::move(takeover.outcome);
+        editor = takeover.jumped;
+    }
+    if (exception) {
+        // IDE 编译以前先检查还是原文的语句，记作一次修改。在这中间出错，修改没有提交，以后就一直不能编辑和编译。
+        project::access::ClearBusyFlags();
+        guard::Run([&] { point.Return(); });
+        char message[200];
+        std::snprintf(message, sizeof(message), "编译中 IDE 内部出错（0x%08lX）", exception);
+        outcome.crash = message;
+        if (exception == guard::kCppException) {
+            outcome.crash += std::string("，") + (entries::TakeSwapFailure() ? entries::kSwapFailed : "可能是内存不足");
+        } else {
+            project::access::MarkCorrupted();
+            outcome.crash += "。" + recovery::CrashAdvice();
+        }
+    } else if (editor) {
+        outcome.jump = host.locate(editor, Field<int>(editor, kCaretRow));
+    }
+    return outcome;
+}
+
 }  // namespace
 
 Target ProjectTarget() {
     try {
         const project::State state = project::GetState();
         if (state.debugging) {
-            throw Error("IDE 正在调试运行，请先结束调试再编译");
+            throw Error("IDE 正在调试运行，请先结束调试再编译，可以先用 debug 停止");
         }
         if (state.read_only) {
             throw Error("工程处于只读状态，不能编译");
@@ -382,33 +428,14 @@ IdeOutcome CompileInIde(const std::string& path, Target target, bool static_link
     if (!enabled) {
         throw Error(std::string("IDE 现在不能") + (static_link ? "静态编译" : "编译") + "成" + info.name);
     }
-    IdeOutcome outcome;
-    DWORD exception = 0;
-    void* editor = nullptr;
-    project::UndoPoint point;
-    {
-        Takeover takeover(path);
-        exception = guard::Run([&] { entries::WithOriginalCheck([&] { host.run_function(function, nullptr, nullptr); }); });
-        outcome = std::move(takeover.outcome);
-        editor = takeover.jumped;
-    }
-    if (exception) {
-        // IDE 编译以前先检查还是原文的语句，记作一次修改。在这中间出错，修改没有提交，以后就一直不能编辑和编译。
-        project::access::ClearBusyFlags();
-        guard::Run([&] { point.Return(); });
-        char message[200];
-        std::snprintf(message, sizeof(message), "编译中 IDE 内部出错（0x%08lX）", exception);
-        outcome.crash = message;
-        if (exception == guard::kCppException) {
-            outcome.crash += std::string("，") + (entries::TakeSwapFailure() ? entries::kSwapFailed : "可能是内存不足");
-        } else {
-            project::access::MarkCorrupted();
-            outcome.crash += "。" + recovery::CrashAdvice();
-        }
-    } else if (editor) {
-        outcome.jump = host.locate(editor, Field<int>(editor, kCaretRow));
-    }
-    return outcome;
+    return Execute(function, path, host);
+}
+
+IdeOutcome RunInIde(const Host& host) {
+    CheckEntries();
+    debug_run::Watch();
+    debug_run::CheckStartable();
+    return Execute(FN_COMPILE_AND_RUN, {}, host);
 }
 
 }  // namespace compile

@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <vector>
 
 #include "compile/compile.h"
 #include "ide/workspace.h"
@@ -13,6 +14,11 @@
 // 编译工具，字段含义见 docs/mcp-service.md。在 IDE 主线程调用，main_thread 必须比返回的工具活得久。
 // workspace 要和写入用的是同一个，编译以前靠它留下恢复文件。
 Tool MakeCompileTool(MainThread& main_thread, const std::shared_ptr<Workspace>& workspace);
+
+// 编译器需要的外部能力，debug 启动程序时也用。
+compile::Host MakeCompileHost(MainThread& main_thread);
+// 错误和警告的 JSON，警告的总数放进 warnings。
+nlohmann::json DiagnosticsJson(const std::vector<compile::Diagnostic>& diagnostics, int& warnings);
 
 // 编译工具依赖 IDE 的部分，测试时换成假的。
 struct CompileBackend {

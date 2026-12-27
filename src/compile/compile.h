@@ -95,6 +95,16 @@ struct Host {
 // 同一时间只编译一个，已经在编译时立即返回失败。
 Result Run(const Request& request, const Host& host);
 
+// 编译当前工程并调试运行，等同于用户按 F5，程序启动或者编译失败就返回。没有轮到、现在不能启动时抛 std::exception，
+// 这时什么都没做，project::Error 和 on_main_thread 的错误原样抛出。IDE 内部出错也抛异常。用法和 Run 相同。
+struct Started {
+    bool ok = false;
+    std::string error;                    // 没有启动的原因，启动了为空
+    std::vector<Prompt> prompts;
+    std::vector<Diagnostic> diagnostics;  // 启动了也可能有警告
+};
+Started StartDebug(const Host& host);
+
 // 正在编译时返回一句说明，否则返回空。可以在任何线程调用，不等待。
 // 编译期间主线程被占住，其他要用主线程的工具应该先看这里，直接把说明返回给调用者。
 std::string Busy();

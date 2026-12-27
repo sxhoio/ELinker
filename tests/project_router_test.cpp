@@ -32,7 +32,18 @@ constexpr char kSchema[] = R"({"type":"object","additionalProperties":false,"pro
     "ms":{"type":"integer","minimum":0,"maximum":100000},"wait":{"type":"integer","minimum":0,"maximum":100000},
     "dry_run":{"type":"boolean"}}})";
 
+// 装成系统没有给出窗口列表。
+std::atomic<bool> g_no_list = false;
+decltype(&EnumChildWindows) g_enum_windows = EnumChildWindows;
+
+BOOL WINAPI FailingEnumChildWindows(HWND parent, WNDENUMPROC visit, LPARAM argument) {
+    return g_no_list ? FALSE : g_enum_windows(parent, visit, argument);
+}
+
 int RunIde() {
+    DetourTransactionBegin();
+    DetourAttach(&g_enum_windows, FailingEnumChildWindows);
+    DetourTransactionCommit();
     DropPrivileges();
     const HWND window = CreateWindowW(L"STATIC", L"易语言 5.95", WS_OVERLAPPEDWINDOW, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     std::atomic<bool> building = false;
@@ -106,6 +117,8 @@ int RunIde() {
         switch (line->empty() ? '\0' : line->front()) {
             case 'b': building = true; break;
             case 'i': building = false; break;
+            case 'n': g_no_list = true; break;
+            case 'l': g_no_list = false; break;
             case 's': service.Stop(); break;
             case 'r': service.Start(); break;
             case 't': SetWindowTextW(window, FromUtf8(line->substr(1)).c_str()); break;
@@ -267,8 +280,22 @@ std::vector<double> Measure(int port, const json& arguments, DWORD expected) {
     int wrong = 0;
     for (int i = 0; i < 300; ++i) {
         const auto start = Clock::now();
-        wrong += Use(port, "read_page", arguments).pid() != expected;
+        WSASetLastError(0);
+        const Answer answer = Use(port, "read_page", arguments);
+        const int error = WSAGetLastError();
         times.push_back(Milliseconds(Clock::now() - start));
+        const DWORD pid = answer.content.is_object() ? answer.content.value("pid", 0u) : 0;
+        if (pid == expected) continue;
+        // 分清是转给了别的工程，还是没拿到结果：status 0 是连不上或没收到响应，pid 0 是被拒绝或出错。
+        ++wrong;
+        std::printf("     request %d to port %d %s: status %d, socket error %d, %.0f ms, pid %lu (expected %lu) %s %s\n", i, port,
+                    arguments.dump().c_str(), answer.status, error, times.back(), pid, expected, answer.text.c_str(),
+                    answer.content.dump().c_str());
+        for (const instances::Instance& each : instances::List()) {
+            if (each.process_id != pid && each.process_id != expected) continue;
+            std::printf("     %s: pid %lu port %d %s\n", each.process_id == expected ? "expected" : "WRONG PROJECT", each.process_id,
+                        each.port, ToUtf8(instances::WindowTitle(each.ide_window)).c_str());
+        }
     }
     CHECK(wrong == 0);
     return times;
@@ -444,6 +471,27 @@ void TestDuplicates(const Projects& projects) {
     ides.erase(ides.begin());
     CHECK(Use(gateway, "save_project").pid() == ides[0]->id() && ides[0]->Do("w") == 5);
     CHECK(Use(gateway, "save_project", {{"project", second}}).pid() == ides[0]->id() && ides[0]->Do("w") == 6);
+}
+
+// 接到请求的 IDE 查不到打开了哪些：不能当成只开着一个就写，也不能当成没有重名的。
+void TestNoList(const Projects& projects) {
+    const auto a = projects.Create(L"甲.e"), other = projects.Create(L"另一个\\甲.e");
+    const Children ides = StartIdes({a, other});
+    for (const auto& ide : ides) ide->Do("n");
+    for (const auto& ide : ides) {
+        for (const auto& each : ides) each->Do(each == ide ? "i" : "b");  // 轮流由每一个接
+        for (const json& arguments : {json::object(), json{{"project", "甲"}}, json{{"project", Text(a)}}}) {
+            for (const char* tool : {"edit_page", "read_page", "save_project", "get_current_eide_info"}) {
+                CHECK(Use(Gateway(), tool, arguments).Refused("查不到现在打开了哪些易语言"));
+            }
+        }
+        CHECK(Use(ide->port(), "save_project").Refused("查不到现在打开了哪些易语言"));  // 可能还开在别的 IDE 里
+        CHECK(Use(ide->port(), "read_page").pid() == ide->id());                          // 用不着列表
+    }
+    CHECK(ides[0]->Do("w") == 0 && ides[1]->Do("w") == 0);
+    for (const auto& ide : ides) ide->Do("l");
+    CHECK(Use(Gateway(), "edit_page").Refused("没有说明操作哪一个"));
+    CHECK(Use(Gateway(), "edit_page", {{"project", Text(other)}}).pid() == ides[1]->id() && ides[1]->Do("w") == 1);
 }
 
 // 文件名和文件夹名里本来就有 @，末尾的“@数字”才是进程号。
@@ -682,6 +730,7 @@ int main(int argc, char** argv) {
     TestSingle(projects);
     TestChoose(projects);
     TestDuplicates(projects);
+    TestNoList(projects);
     TestAtSign(projects);
     TestMovedPort(projects);
     TestNoGateway(projects);

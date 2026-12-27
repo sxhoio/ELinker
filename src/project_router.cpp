@@ -41,11 +41,6 @@ struct Ide : instances::Instance {
 };
 using Ides = std::vector<Ide>;
 
-Ides ListIdes() {
-    const auto all = instances::List();
-    return {all.begin(), all.end()};
-}
-
 bool HasSameProject(const Ide& a, const Ide& b) {
     return a.port != b.port && a.path && b.path && IsSameFile(*a.path, *b.path);
 }
@@ -165,7 +160,7 @@ std::optional<std::wstring> ShownPath(const std::wstring& title) {
 
 // 会改动 IDE 里的工程，而且确实改了。
 bool ChangedProject(const Tool& tool, const json& arguments, const json& result) {
-    constexpr const char* kOthers[] = {kCompileTool, kSaveTool, "export_project", "export_resource"};
+    constexpr const char* kOthers[] = {kCompileTool, kSaveTool, "debug", "export_project", "export_resource"};
     return !tool.read_only && std::ranges::find(kOthers, tool.name) == std::end(kOthers) &&
            !arguments.value("dry_run", false) && result.value("changed", json(true)) != false;
 }
@@ -194,11 +189,17 @@ ToolOutcome ProjectRouter::Call(const HttpRequest& request, const Tool& tool, js
     // 不用选、不用核对时，不必去取标题和路径：只开着一个，或者从自己的端口来读。
     std::optional<Ides> ides;
     std::optional<Ide> here;
-    if (!project.empty() || ((from_gateway || !tool.read_only) && instances::List().size() > 1)) {
-        ides = ListIdes();
+    if (!project.empty() || from_gateway || !tool.read_only) {
+        const std::vector<instances::Instance> all = instances::List();
         // 按进程号认自己。端口在重新开始服务时会变，原来的可能已经是别的 IDE 在用。
-        if (const auto own = std::ranges::find(*ides, GetCurrentProcessId(), &Ide::process_id); own != ides->end()) {
-            here = *own;
+        const auto own = std::ranges::find(all, GetCurrentProcessId(), &instances::Instance::process_id);
+        if (own == all.end()) {
+            // 没取到列表，或者自己刚启动、正在停止。不能当成只开着一个，否则会写进错误的工程，重名的也发现不了。
+            throw ToolError("暂时查不到现在打开了哪些易语言，没有执行。请直接重试一次。");
+        }
+        if (!project.empty() || all.size() > 1) {
+            ides.emplace(all.begin(), all.end());
+            here = (*ides)[static_cast<std::size_t>(own - all.begin())];
         }
     }
 
@@ -228,7 +229,7 @@ ToolOutcome ProjectRouter::Call(const HttpRequest& request, const Tool& tool, js
             return Forward(request, tool, target->port, target->Name());
         }
     } else if (!project.empty()) {
-        if (!here || Find({*here}, project).empty()) {
+        if (Find({*here}, project).empty()) {
             Refuse("进程 " + std::to_string(GetCurrentProcessId()) + " 现在打开的不是 project 指定的工程（" + project + "），没有执行。可能用户刚换了工程，请先核对，"
                    "现在打开的见 ides。端口 " + std::to_string(ports.own) + " 只能操作这一个易语言，操作别的请连网关端口 " +
                    std::to_string(instances::SharedPort()) + "。", *ides);

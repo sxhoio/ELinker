@@ -53,6 +53,8 @@ add_library(core STATIC
     src/compile/prompts.cpp
     src/compile_job.cpp
     src/compile_tool.cpp
+    src/debug_output.cpp
+    src/debug_tool.cpp
     src/export_files.cpp
     src/export_text.cpp
     src/export_tool.cpp
@@ -66,6 +68,7 @@ add_library(core STATIC
     src/ide.cpp
     src/ide/code_text.cpp
     src/ide/commands.cpp
+    src/ide/debug_run.cpp
     src/ide/entries.cpp
     src/ide/form_edit.cpp
     src/ide/form_format.cpp
@@ -77,6 +80,7 @@ add_library(core STATIC
     src/ide/gbk.cpp
     src/ide/guard.cpp
     src/ide/modules.cpp
+    src/ide/output_hook.cpp
     src/ide/page_manager.cpp
     src/ide/page_writer.cpp
     src/ide/project.cpp
@@ -147,7 +151,7 @@ foreach(name shared_port project_router)
     add_test(NAME ${name} COMMAND ${name}_test)
 endforeach()
 
-foreach(name code_text command_tool compile_tool entries export form_tool form_units line_diff line_regex module_tool page_tool record_tool recovery save_tool)
+foreach(name code_text command_tool compile_tool debug_output entries export form_tool form_units line_diff line_regex module_tool page_tool record_tool recovery save_tool)
     add_executable(${name}_test tests/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE core)
     add_test(NAME ${name} COMMAND ${name}_test)

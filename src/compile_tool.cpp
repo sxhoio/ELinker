@@ -103,29 +103,8 @@ compile::Request MakeRequest(const json& arguments) {
 
 json ToJson(const compile::Result& result) {
     const bool started = result.target != compile::Target::kAuto;
-    json diagnostics = json::array();
     int warnings = 0;
-    for (const compile::Diagnostic& each : result.diagnostics) {
-        if (each.warning && ++warnings > kMaxWarnings) {
-            continue;
-        }
-        json line, first_line, text;
-        if (each.line) {
-            line = *each.line;
-            first_line = each.first_line;
-            std::string joined;
-            for (std::size_t i = 0; i < each.context.size(); ++i) {
-                joined += (i ? "\n" : "") + each.context[i];
-            }
-            text = std::move(joined);
-        }
-        diagnostics.push_back(JsonObject({{"severity", each.warning ? "warning" : "error"},
-                                          {"message", each.message},
-                                          {"page", OrNull(each.page)},
-                                          {"line", std::move(line)},
-                                          {"first_line", std::move(first_line)},
-                                          {"text", std::move(text)}}));
-    }
+    json diagnostics = DiagnosticsJson(result.diagnostics, warnings);
     json prompts = json::array();
     for (const compile::Prompt& prompt : result.prompts) {
         prompts.push_back(JsonObject({{"text", prompt.text}, {"answer", prompt.answer}}));
@@ -172,8 +151,35 @@ void CheckMode(const json& arguments) {
 
 }  // namespace
 
-Tool MakeCompileTool(MainThread& main_thread, const std::shared_ptr<Workspace>& workspace) {
-    const compile::Host host = {
+json DiagnosticsJson(const std::vector<compile::Diagnostic>& diagnostics, int& warnings) {
+    json shown = json::array();
+    warnings = 0;
+    for (const compile::Diagnostic& each : diagnostics) {
+        if (each.warning && ++warnings > kMaxWarnings) {
+            continue;
+        }
+        json line, first_line, text;
+        if (each.line) {
+            line = *each.line;
+            first_line = each.first_line;
+            std::string joined;
+            for (std::size_t i = 0; i < each.context.size(); ++i) {
+                joined += (i ? "\n" : "") + each.context[i];
+            }
+            text = std::move(joined);
+        }
+        shown.push_back(JsonObject({{"severity", each.warning ? "warning" : "error"},
+                                    {"message", each.message},
+                                    {"page", OrNull(each.page)},
+                                    {"line", std::move(line)},
+                                    {"first_line", std::move(first_line)},
+                                    {"text", std::move(text)}}));
+    }
+    return shown;
+}
+
+compile::Host MakeCompileHost(MainThread& main_thread) {
+    return {
         .on_main_thread =
             [&main_thread](const std::function<void()>& work) {
                 try {
@@ -187,6 +193,10 @@ Tool MakeCompileTool(MainThread& main_thread, const std::shared_ptr<Workspace>& 
         .run_function = ide::RunFunction,
         .locate = Locate,
     };
+}
+
+Tool MakeCompileTool(MainThread& main_thread, const std::shared_ptr<Workspace>& workspace) {
+    const compile::Host host = MakeCompileHost(main_thread);
     const HWND ide_window = ide::MainWindow();
     return MakeCompileTool({
         .prepare =

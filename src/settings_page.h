@@ -38,6 +38,7 @@ private:
         bool checked = false;  // 入口核对过了
         std::wstring ide_problem;  // 停用的原因，空表示能用
         bool allow_save = false;  // 磁盘上的设置，别的 IDE 也会改
+        bool allow_run = false;  // 同上
     };
 
     HWND Add(Section section, const wchar_t* class_name, const wchar_t* text, DWORD style, DWORD ex_style = 0);
@@ -70,6 +71,7 @@ private:
     void OnShow(bool shown);
     void OnToggleAllow();
     void OnToggleAllowSave();
+    void OnToggleAllowRun();
     void OnToggleAutoCheck();
     void OnUpdateButton();
     void OnCopy(HWND source, HWND note);
@@ -116,6 +118,7 @@ private:
     HWND line_ = nullptr;
     HWND allow_ = nullptr;
     HWND allow_save_ = nullptr;
+    HWND allow_run_ = nullptr;
     HWND tooltip_ = nullptr;
     // 接入
     HWND tool_label_ = nullptr, tool_ = nullptr;

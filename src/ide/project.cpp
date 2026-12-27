@@ -352,11 +352,15 @@ void DropClosedDesigner() {
 void CheckWritable() {
     CheckAccess();
     if (Field<int>(kProject, kDebugState) != 0) {
-        throw Error(Reason::kReadOnly, "IDE 正在调试运行，请先结束运行再修改");
+        throw Error(Reason::kReadOnly, "IDE 正在调试运行，请先结束运行再修改，可以先用 debug 停止");
     }
     if (Field<int>(kProject, kReadOnly) == 1) {
         throw Error(Reason::kReadOnly, "工程处于只读状态，请让用户在 IDE 里取消只读后再修改");
     }
+    DropStaleDesigner();
+}
+
+void DropStaleDesigner() {
     Protect("清理属性表", DropClosedDesigner);
 }
 

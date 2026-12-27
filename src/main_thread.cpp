@@ -40,13 +40,18 @@ MainThread::~MainThread() {
 }
 
 void MainThread::Stop() {
-    const std::lock_guard lock(mutex_);
-    stopped_ = true;
-    for (const auto& job : jobs_) {
-        job->state = Job::State::kCancelled;
+    {
+        const std::lock_guard lock(mutex_);
+        stopped_ = true;
+        for (const auto& job : jobs_) {
+            job->state = Job::State::kCancelled;
+        }
+        jobs_.clear();
+        changed_.notify_all();
     }
-    jobs_.clear();
-    changed_.notify_all();
+    for (const auto& action : on_stop_) {
+        action();
+    }
 }
 
 // 队列里平时最多放一条我们的消息。每个任务都投一条的话，请求多、机器忙时会积压到系统的上限（一万条），

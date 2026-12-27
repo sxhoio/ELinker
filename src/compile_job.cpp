@@ -33,6 +33,7 @@ struct CompileJobs::Job {
     std::condition_variable changed;
     const RequestScope* request = nullptr;  // 发起编译的请求。它在请求线程的栈上，那个线程离开前会清空
     bool done = false;
+    bool collected = false;  // 结果已经交给一个请求
     json content;
     std::exception_ptr error;
 };
@@ -48,6 +49,9 @@ void CompileJobs::RequireIdleLocked() const {
         return;
     }
     const std::lock_guard lock(latest_->mutex);
+    if (!latest_->done && pending_) {
+        throw ToolError("上一次启动还在编译，" + latest_->Elapsed() + "，这次没有执行。调用 debug 的 read 等它完成。");
+    }
     if (!latest_->done) {
         throw ToolError("IDE 正在编译，" + latest_->Elapsed() + "，这次没有执行。要取那次编译的结果，调用 compile，只给 compile_id：" +
                         latest_->id + "。要重新编译，等它完成后再试。");
@@ -81,7 +85,7 @@ json CompileJobs::Start(const json& project_path, Work work) {
         });
         latest_ = job;
     }
-    return Wait(*job);
+    return Wait(*job, wait_);
 }
 
 void CompileJobs::Run(Job& job, const Work& work, const std::function<void()>& expected) {
@@ -117,16 +121,38 @@ json CompileJobs::Collect(const std::string& id) {
         throw ToolError("没有这个 compile_id 的编译结果。只保留最近一次的，开始新的编译、重新启动易语言或者重新允许 AI 工具连接以后就没有了。"
                         "请核对编号；还需要结果时，用 output_path 重新编译。");
     }
-    return Wait(*job);
+    return Wait(*job, wait_);
 }
 
-json CompileJobs::Wait(Job& job) const {
+std::optional<json> CompileJobs::CollectLatest(std::chrono::milliseconds wait) {
+    std::shared_ptr<Job> job;
+    {
+        const std::lock_guard lock(mutex_);
+        job = latest_;
+    }
+    if (!job) {
+        return std::nullopt;
+    }
+    {
+        const std::lock_guard lock(job->mutex);
+        if (job->collected) {
+            return std::nullopt;
+        }
+    }
+    return Wait(*job, wait);
+}
+
+json CompileJobs::Wait(Job& job, std::chrono::milliseconds wait) const {
     std::unique_lock lock(job.mutex);
-    if (job.changed.wait_for(lock, wait_, [&] { return job.done; })) {
+    if (job.changed.wait_for(lock, wait, [&] { return job.done; })) {
+        job.collected = true;
         if (job.error) {
             std::rethrow_exception(job.error);
         }
         return job.content;
+    }
+    if (pending_) {
+        return pending_(job.Elapsed());
     }
     return JsonObject({{"running", true},
                        {"compile_id", job.id},

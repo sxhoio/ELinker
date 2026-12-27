@@ -96,10 +96,10 @@ void TestAppData(const std::filesystem::path& root) {
 
     CHECK(LoadConfig().allow_connections);  // 没有文件时用默认值
     SaveConfig({false});
-    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":false,"allow_save":false,"check_updates":true,"last_update_check":0,"latest_version":""})");
+    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":false,"allow_run":false,"allow_save":false,"check_updates":true,"last_update_check":0,"latest_version":""})");
     CHECK(!LoadConfig().allow_connections);
     SaveConfig({true});  // 覆盖，不留下旧内容
-    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":true,"allow_save":false,"check_updates":true,"last_update_check":0,"latest_version":""})");
+    CHECK(ReadFileBytes(config, 4096) == R"({"allow_connections":true,"allow_run":false,"allow_save":false,"check_updates":true,"last_update_check":0,"latest_version":""})");
     for (const char* bad : {"", "{", "[false]", R"({"allow_connections":"false"})", R"({"allow_connections":0})"}) {
         CHECK(WriteFileBytes(config, bad) && LoadConfig().allow_connections);
     }
@@ -112,6 +112,19 @@ void TestAppData(const std::filesystem::path& root) {
     EditConfig([](Config& each) { each.allow_save = true; });
     EditConfig([](Config& each) { each.latest_version = "9"; });
     CHECK(LoadConfig().allow_save && LoadConfig().allow_connections && LoadConfig().latest_version == "9");
+
+    // 允许 AI 运行工程：规则相同，和保存那一项互不影响。
+    CHECK(!Config{}.allow_run && !LoadConfig().allow_run);
+    for (const char* bad : {R"({"allow_save":true})", R"({"allow_run":"true"})", R"({"allow_run":1})"}) {
+        CHECK(WriteFileBytes(config, bad) && !LoadConfig().allow_run);
+    }
+    CHECK(WriteFileBytes(config, R"({"allow_save":true})"));
+    EditConfig([](Config& each) { each.allow_run = true; });
+    CHECK(LoadConfig().allow_run && LoadConfig().allow_save);
+    EditConfig([](Config& each) { each.allow_save = false; });
+    CHECK(LoadConfig().allow_run && !LoadConfig().allow_save);
+    EditConfig([](Config& each) { each.allow_run = false; });
+    CHECK(!LoadConfig().allow_run);
 
     // 读写整个文件：任意字节、超过一次读取的大小、追加、限制长度、打不开。
     const std::wstring file = (local / L"数据.bin").wstring();
@@ -633,6 +646,29 @@ void TestNoThread(HWND window) {
     DetourTransactionCommit();
 }
 
+// 别的 IDE 不停登记、取消时，列表也不能漏掉还在的。
+void TestListWhileClosing(HWND window) {
+    const instances::Registration first(window, [] {}), second(window, [] {});
+    first.Announce(1);
+    second.Announce(2);
+    std::atomic<bool> stop = false;
+    std::vector<std::thread> others;
+    for (int i = 0; i < 2; ++i) {
+        others.emplace_back([&] {
+            while (!stop) {
+                const instances::Registration a(window, [] {}), b(window, [] {}), c(window, [] {});
+                Sleep(1);
+            }
+        });
+    }
+    int lists = 0, missed = 0;
+    for (const auto end = Clock::now() + 2s; Clock::now() < end; ++lists) missed += instances::List().size() != 2;
+    stop = true;
+    for (std::thread& other : others) other.join();
+    std::printf("     %d lists while others were closing, %d incomplete\n", lists, missed);
+    CHECK(lists > 100 && missed == 0);
+}
+
 void TestBackground() {
     std::vector<int> order;
     DWORD first_thread = 0;
@@ -693,6 +729,7 @@ int main() {
     TestBackground();
     TestNoThread(window);
     TestHttp();
+    TestListWhileClosing(window);
     TestService(window);
     return Failures();
 }

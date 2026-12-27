@@ -11,6 +11,7 @@
 #include "compile/error.h"
 #include "compile/ide_run.h"
 #include "compile/output_file.h"
+#include "ide/debug_run.h"
 #include "ide/gbk.h"
 #include "ide/project.h"
 #include "main_thread.h"
@@ -59,6 +60,16 @@ bool ReportsSuccess(const std::string& output, const std::string& path) {
 const Diagnostic* FirstError(const Result& result) {
     const auto found = std::ranges::find(result.diagnostics, false, &Diagnostic::warning);
     return found == result.diagnostics.end() ? nullptr : &*found;
+}
+
+// 去掉末尾的空白，转成 UTF-8。
+std::vector<Prompt> ShownPrompts(const std::vector<Prompt>& prompts) {
+    std::vector<Prompt> shown;
+    for (const Prompt& prompt : prompts) {
+        const std::size_t end = prompt.text.find_last_not_of("\r\n ") + 1;  // 全是空白时为 0
+        shown.push_back({GbkToUtf8(prompt.text.substr(0, end)), prompt.answer});
+    }
+    return shown;
 }
 
 std::string FailureReason(const Result& result) {
@@ -115,10 +126,7 @@ void Compile(const Request& request, const Host& host, Result& result) {
     for (std::size_t at = 0; (at = result.output.find(temporary, at)) != std::string::npos;) {
         result.output.replace(at, temporary.size(), ToUtf8(file->path()));  // 临时文件的路径对调用者没有意义
     }
-    for (const Prompt& prompt : outcome.prompts) {
-        const std::size_t end = prompt.text.find_last_not_of("\r\n ") + 1;  // 全是空白时为 0
-        result.prompts.push_back({GbkToUtf8(prompt.text.substr(0, end)), prompt.answer});
-    }
+    result.prompts = ShownPrompts(outcome.prompts);
     result.diagnostics = ParseDiagnostics(result.output, outcome.jump);
     if (!outcome.crash.empty()) {
         throw Error(outcome.crash);
@@ -160,6 +168,51 @@ Result Run(const Request& request, const Host& host) {
         result.error = error.what();
     }
     return result;
+}
+
+Started StartDebug(const Host& host) {
+    const Turn turn;
+    if (!turn.taken()) {
+        throw Error(Busy());
+    }
+    IdeOutcome outcome;
+    Started started;
+    std::exception_ptr error;
+    RequestScope::ConfirmNextCall();  // 会真的执行程序，没人等就不要开始
+    host.on_main_thread([&] {
+        try {
+            outcome = RunInIde(host);
+            // 程序就算马上退出，也要等主线程处理了消息才会清掉状态，所以这时看得准。
+            started.ok = debug_run::GetState() != debug_run::State::kNotRunning;
+        } catch (const project::Error& busy) {
+            if (busy.brief) {
+                throw;  // 什么都还没做，MainThread 过一会儿再试
+            }
+            error = std::current_exception();
+        } catch (...) {
+            error = std::current_exception();  // 不能让异常穿过 IDE 的消息循环
+        }
+    });
+    if (error) {
+        std::rethrow_exception(error);
+    }
+    if (!outcome.crash.empty()) {
+        throw Error(outcome.crash);
+    }
+    Result result;
+    result.output = GbkToUtf8(outcome.output);
+    result.prompts = ShownPrompts(outcome.prompts);
+    result.diagnostics = ParseDiagnostics(result.output, outcome.jump);
+    if (!started.ok) {
+        started.error = FailureReason(result);
+        constexpr std::size_t kShown = 2000;
+        if (result.diagnostics.empty() && result.prompts.empty() && !result.output.empty() && result.output.size() <= kShown) {
+            started.error += "：" + result.output;
+        }
+    }
+    started.prompts = std::move(result.prompts);
+    started.diagnostics = std::move(result.diagnostics);
+    return started;
 }
 
 }  // namespace compile

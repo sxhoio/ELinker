@@ -175,9 +175,13 @@ void SettingsPage::CreateStatus() {
     allow_save_ = Add(kStatus, WC_BUTTONW, L"允许 AI 保存工程", WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE | BS_TOP);
     SendMessageW(allow_save_, BM_SETCHECK, config_.allow_save ? BST_CHECKED : BST_UNCHECKED, 0);
     facts_->allow_save = config_.allow_save;
+    allow_run_ = Add(kStatus, WC_BUTTONW, L"允许 AI 运行工程", WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE | BS_TOP);
+    SendMessageW(allow_run_, BM_SETCHECK, config_.allow_run ? BST_CHECKED : BST_UNCHECKED, 0);
+    facts_->allow_run = config_.allow_run;
     theme_.Add(line_, Theme::kLine);
     theme_.Add(allow_, Theme::kCheckBox);
     theme_.Add(allow_save_, Theme::kCheckBox);
+    theme_.Add(allow_run_, Theme::kCheckBox);
 
     // 鼠标停留在工程路径上时显示完整路径。
     tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0,
@@ -364,7 +368,8 @@ void SettingsPage::LayoutStatus(int y) {
     y += margin;
     Move(line_, margin, y, width_ - 2 * margin, 2);
     y = PlaceCheckBox(allow_, y + 2 + margin);
-    PlaceCheckBox(allow_save_, y);
+    y = PlaceCheckBox(allow_save_, y);
+    PlaceCheckBox(allow_run_, y);
 }
 
 void SettingsPage::LayoutAccess(int y) {
@@ -482,6 +487,7 @@ void SettingsPage::RefreshStatus() {
     // 停用的原因要能发回来，所以整段显示，再给一个复制的链接。
     SetText(version_text_, !facts_->checked ? L"" : facts_->ide_problem.empty() ? L"5.95（已支持）" : facts_->ide_problem);
     SendMessageW(allow_save_, BM_SETCHECK, facts_->allow_save ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(allow_run_, BM_SETCHECK, facts_->allow_run ? BST_CHECKED : BST_UNCHECKED, 0);
     std::wstring project = facts_->project.empty() ? L"无" : facts_->project;
     SetText(project_text_, project);
     TOOLINFOW tool{TTTOOLINFOW_V1_SIZE, TTF_IDISHWND | TTF_SUBCLASS, window_, reinterpret_cast<UINT_PTR>(project_text_)};
@@ -560,14 +566,15 @@ void SettingsPage::RefreshMenu() const {
 void SettingsPage::RequestFacts() {
     background_.Post([facts = facts_, window = window_, title = ide::WindowTitle(ide_window_)] {
         const std::wstring project = ProjectPath(title).value_or(L"");
-        const bool allow_save = LoadConfig().allow_save;
+        const Config config = LoadConfig();
         const std::wstring problem = FromUtf8(project::Enable());
         {
             const std::lock_guard lock(facts->mutex);
             facts->project = project;
             facts->ide_problem = problem;
             facts->checked = true;
-            facts->allow_save = allow_save;
+            facts->allow_save = config.allow_save;
+            facts->allow_run = config.allow_run;
         }
         PostMessageW(window, kRefresh, 0, 0);
     });
@@ -606,6 +613,16 @@ void SettingsPage::OnToggleAllowSave() {
     }
     background_.Post([allow] { EditConfig([&](Config& config) { config.allow_save = allow; }); });
     RequestFacts();  // 排在写盘后面，写不进去时复选框变回磁盘上的样子
+}
+
+void SettingsPage::OnToggleAllowRun() {
+    const bool allow = SendMessageW(allow_run_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    {
+        const std::lock_guard lock(facts_->mutex);
+        facts_->allow_run = allow;
+    }
+    background_.Post([allow] { EditConfig([&](Config& config) { config.allow_run = allow; }); });
+    RequestFacts();  // 同 OnToggleAllowSave
 }
 
 void SettingsPage::OnToggleAutoCheck() {
@@ -821,6 +838,8 @@ LRESULT SettingsPage::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) {
                 OnToggleAllow();
             } else if (control == allow_save_) {
                 OnToggleAllowSave();
+            } else if (control == allow_run_) {
+                OnToggleAllowRun();
             } else if (control == tool_ && HIWORD(wparam) == CBN_SELCHANGE) {
                 Refresh();
             } else if (control == copy_) {

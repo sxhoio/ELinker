@@ -1,6 +1,8 @@
 #include "instances.h"
 
+#include <atomic>
 #include <cstdlib>
+#include <cwchar>
 #include <exception>
 #include <utility>
 
@@ -29,15 +31,38 @@ int ReadSharedPort() {
     return port >= 1024 && port <= 65536 - kPortCount ? port : kDefaultPort;
 }
 
-// 对登记的每个窗口调用 visit。刚查到的窗口正好没了，就没法从它往后找，这时返回 false。
-template <class Visit>
-bool ForEachWindow(Visit visit) {
-    SetLastError(NO_ERROR);
-    for (HWND window = nullptr; (window = FindWindowExW(HWND_MESSAGE, window, kWindowClass, nullptr)) != nullptr;) {
-        visit(window);
-        SetLastError(NO_ERROR);
+// 所有仅消息窗口的上级，一个桌面只有一个，一直都在。
+// 只能从自己的窗口去问：别人的进程可能正在退出，问到的是空的。登记自己的时候记下来。
+std::atomic<HWND> g_message_root = nullptr;
+
+HWND MessageRoot() {
+    if (!g_message_root) {  // 本进程没有登记过，临时建一个来问
+        const HWND own = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, ThisModule(), nullptr);
+        g_message_root = GetAncestor(own, GA_PARENT);
+        DestroyWindow(own);
     }
-    return GetLastError() != ERROR_INVALID_WINDOW_HANDLE;
+    return g_message_root;
+}
+
+BOOL CALLBACK AddRegistered(HWND window, LPARAM found) {
+    wchar_t name[ARRAYSIZE(kWindowClass) + 1];  // 多一个字，更长的类名截断后才不会相等
+    // 仅消息窗口有几百个，先比附加数据的大小：取它比取类名快得多。
+    if (GetClassLongW(window, GCL_CBWNDEXTRA) == kExtraBytes && GetClassNameW(window, name, ARRAYSIZE(name)) != 0 &&
+        std::wcscmp(name, kWindowClass) == 0) {
+        reinterpret_cast<std::vector<HWND>*>(found)->push_back(window);
+    }
+    return TRUE;
+}
+
+// 登记的全部窗口。
+// 不能用 FindWindowExW 一个接一个往后找：刚找到的那个正好在销毁，后面的就全漏了，而且正常销毁时错误码是 0，
+// 和找完了分不清（2026-12-27 实测）。EnumChildWindows 由系统一次取出整份，别的窗口没了不影响其余的。
+std::vector<HWND> RegisteredWindows() {
+    std::vector<HWND> found;
+    if (const HWND root = MessageRoot()) {  // 传空的会变成枚举桌面上的窗口
+        EnumChildWindows(root, AddRegistered, reinterpret_cast<LPARAM>(&found));
+    }
+    return found;
 }
 
 DWORD ProcessOf(HWND window) {
@@ -47,11 +72,11 @@ DWORD ProcessOf(HWND window) {
 }
 
 void MarkCompiling(LONG compiling) {
-    ForEachWindow([&](HWND window) {
+    for (const HWND window : RegisteredWindows()) {
         if (ProcessOf(window) == GetCurrentProcessId()) {
             SetWindowLongW(window, kCompiling, compiling);
         }
-    });
+    }
 }
 
 }  // namespace
@@ -63,18 +88,12 @@ int SharedPort() {
 
 std::vector<Instance> List() {
     std::vector<Instance> found;
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        found.clear();
-        const bool complete = ForEachWindow([&](HWND window) {
-            const LONG ports = GetWindowLongW(window, kPorts);
-            const Instance instance{window, ProcessOf(window), reinterpret_cast<HWND>(GetWindowLongW(window, kIdeWindow)),
-                                    LOWORD(ports), GetWindowLongW(window, kCompiling) != 0};
-            if (HIWORD(ports) == SharedPort() && instance.process_id != 0) {
-                found.push_back(instance);
-            }
-        });
-        if (complete) {
-            break;
+    for (const HWND window : RegisteredWindows()) {
+        const LONG ports = GetWindowLongW(window, kPorts);
+        const Instance instance{window, ProcessOf(window), reinterpret_cast<HWND>(GetWindowLongW(window, kIdeWindow)),
+                                LOWORD(ports), GetWindowLongW(window, kCompiling) != 0};
+        if (HIWORD(ports) == SharedPort() && instance.process_id != 0) {
+            found.push_back(instance);
         }
     }
     return found;
@@ -115,6 +134,7 @@ Registration::Registration(HWND ide_window, std::function<void()> on_notify) : o
     window_class.lpszClassName = kWindowClass;
     RegisterClassW(&window_class);
     window_ = CreateWindowExW(0, kWindowClass, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, window_class.hInstance, nullptr);
+    g_message_root = GetAncestor(window_, GA_PARENT);
     SetWindowLongW(window_, GWLP_USERDATA, reinterpret_cast<LONG>(this));
     SetWindowLongW(window_, kIdeWindow, reinterpret_cast<LONG>(ide_window));
 }
