@@ -468,13 +468,12 @@ void TestService(HWND window) {
 
     // 还在排队：立即作废，不用等主线程。
     const int before = fake.started, queued = fake.queued;
-    const int port = service.Status().port;
     for (const auto each : {std::chrono::milliseconds(kLong), std::chrono::milliseconds(kShort)}) {
         service.Stop();
         wait = each;
         CHECK(StartAndWait(service));
         const int now = fake.queued;
-        std::thread client([&] { reply = Send(port, kStart).Json(); });
+        std::thread client([&] { reply = Send(service.Status().port, kStart).Json(); });
         CHECK(WaitFor([&] { return fake.queued == now + 1; }));
         if (each == kShort) client.join();  // 请求已经返回，只剩编译线程在等
         Sleep(20);
@@ -497,7 +496,7 @@ void TestService(HWND window) {
     CHECK(StartAndWait(service));
     const auto send_only = [&] {
         const std::string body = json{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"}, {"params", {{"name", "compile"}, {"arguments", kStart}}}}.dump();
-        const std::string text = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+        const std::string text = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(service.Status().port) +
                                  "\r\nContent-Type: application/json\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Length: " +
                                  std::to_string(body.size()) + "\r\n\r\n" + body;
         const SOCKET socket = Connect(service.Status().port);
