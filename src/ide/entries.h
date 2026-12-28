@@ -159,6 +159,9 @@ inline const auto SetVarType = reinterpret_cast<void*(__cdecl*)(int cell, void* 
 // 设置子程序（cell 是 687）或 DLL 命令（52）的返回类型，并记入撤销。
 inline const auto SetReturnType = reinterpret_cast<void*(__cdecl*)(int cell, void* object, std::uint32_t id, std::uint32_t type,
                                                                    int unknown)>(0x50D2E0);
+// 设置类的基类编号（0xFFFFFFFF 表示默认基类），并记入撤销。
+inline const auto SetBaseClass =
+    reinterpret_cast<void(__cdecl*)(void* assembly, std::uint32_t id, std::uint32_t base_id)>(0x50D710);
 // 让打开着的页重算布局并重画。type 是只刷新哪种页，0 表示全部。
 inline const auto RefreshEditors = reinterpret_cast<void(__thiscall*)(void* host, int type, void* object, int, int)>(0x4097E0);
 // 刷新主框架里的属性表。designer 是要显示的设计器，为空时清空。

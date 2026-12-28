@@ -514,8 +514,7 @@ std::string Guide(bool final) {
     text += section("删除（窗口用 delete_form，别的用 delete_page）", gone_windows + gone);
     text += section("改名（rename_item，窗口用 edit_form），用到它的地方会一起改。要照这个先后一个一个改", renamed);
     text += section("这些改动没有内容可以照抄，要重新做。用户可能撤销过其中一些，动手以前先问一下", beyond);
-    text += section("新建代码页（add_page，text 只给对应文件的第一行，全部内容在下一步写入）\n"
-                    "   第一行里写了基类的建不了：先不带 text 新建，再请用户在易语言里填上基类", added);
+    text += section("新建代码页（add_page，先不带 text 新建空页，全部内容和基类在下一步写入）", added);
     text += section("用文件里的内容换掉整页（write_page）。先补数据类型、全局变量、DLL命令和常量，再补别的\n"
                     "   常量要用 write_constants 逐个补：文件里是全部常量，长文本也是全文，工程里多出来的是后来删掉的", texts);
     text += "\n用户自己在易语言里改的窗口、图片、声音、易模块和支持库，这里没有列出来。\n";

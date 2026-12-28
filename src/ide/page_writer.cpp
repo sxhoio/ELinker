@@ -81,6 +81,7 @@ const Signature kSignatures[] = {
     {0x4EE210, {"\x56\x8B\x74\x24\x08\x8A\x06\x50\xE8\x83\xFF\xFF\xFF\x83\xC4\x04", 16}},
     {0x4CA1A0, {"\x53\x56\x57\x8B\xF9\x8B\x07\xFF\x90\xDC\x00\x00\x00\x8B\x4F\x1C", 16}},
     {0x4922F0, {"\x53\x55\x56\x8B\x74\x24\x10\x83\xFE\xFF\x8B\xE9\x75\x21\x8B\x45", 16}},
+    {0x50D710, {"\x51\x53\x8B\x5C\x24\x14\x56\x8B\x74\x24\x10\x8B\x46\x44\x3B\xC3", 16}},
 };
 
 // 第一个和预期不同的入口，都一致时为 0。
@@ -1752,6 +1753,158 @@ std::string RowText(void* editor, int row) {
 
 namespace {
 
+constexpr std::uint32_t kNoBaseClass = 0xFFFFFFFF;  // 默认基类（<对象>）
+constexpr std::size_t kAssemblyFlags = 0x08;        // 程序集/类标志，位 0 为公开（仅类有效）
+constexpr std::size_t kAssemblyBase = 0x44;         // 基类编号，0 为普通程序集，非 0 为类
+
+bool SameGbkName(std::string_view a, std::string_view b) {
+    return names::Fold(a) == names::Fold(b);
+}
+
+// 从 GBK 页文本首行（IDE 输出的“.程序集 名称, 基类, ...”）里取出基类这一格。
+std::string BaseFromHead(std::string_view gbk) {
+    std::string_view line = gbk.substr(0, gbk.find('\n'));
+    if (line.ends_with('\r')) {
+        line.remove_suffix(1);
+    }
+    const std::size_t first = line.find(',');
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    line.remove_prefix(first + 1);
+    line = line.substr(0, line.find(','));
+    const std::size_t begin = line.find_first_not_of(' ');
+    return begin == std::string_view::npos ? std::string() : std::string(line.substr(begin, line.find_last_not_of(' ') - begin + 1));
+}
+
+// 把 GBK 文本里“.程序集 ”那一行换成 line（不含换行）。
+void ReplaceAssemblyHead(std::string& gbk, std::string_view line) {
+    static const std::string kPrefix = ToGbk(L".程序集 ");
+    std::size_t at = 0;
+    while (at < gbk.size()) {
+        const std::size_t end = gbk.find('\n', at);
+        const std::size_t len = (end == std::string::npos ? gbk.size() : end) - at;
+        std::string_view current(gbk.data() + at, len);
+        const bool cr = current.ends_with('\r');
+        if (cr) {
+            current.remove_suffix(1);
+        }
+        if (current.starts_with(kPrefix)) {
+            gbk.replace(at, len - (cr ? 1 : 0), line);
+            return;
+        }
+        if (end == std::string::npos) {
+            return;
+        }
+        at = end + 1;
+    }
+}
+
+bool ValidateHead(PageId id, const HeadChange& head, std::string_view self_name_override, std::uint32_t& base_id,
+                  std::string& resolved_base, std::string& problem) {
+    base_id = kNoBaseClass;
+    resolved_base.clear();
+    if (head.empty()) {
+        return true;
+    }
+    if (id.type != PageType::kCode) {
+        problem = "只有程序集和类有“.程序集”行";
+        return false;
+    }
+    const void* const assembly = Table(Part(kAssemblies)).find(id.object);
+    if (!assembly) {
+        problem = "找不到这一页，它可能已经被删除，请重新列出页";
+        return false;
+    }
+    const bool is_class = Field<std::uint32_t>(assembly, kAssemblyBase) != 0;
+    const char* const kind = Field<std::uint32_t>(assembly, 0x40) != 0 ? "窗口程序集" : "普通程序集";
+    if (head.change_base && !is_class) {
+        problem = std::string(kind) + "不能设置基类，只有类才有基类";
+        return false;
+    }
+    if (head.change_public && !is_class) {
+        problem = std::string(kind) + "不能设为公开，只有类可以";
+        return false;
+    }
+    if (head.change_base) {
+        const std::string_view self_name = self_name_override.empty() ? Text(assembly, 0) : self_name_override;
+        return ResolveBaseClass(id.object, self_name, head.base, base_id, resolved_base, problem);
+    }
+    return true;
+}
+
+void ApplyHead(void* assembly, std::uint32_t id, const HeadChange& head, std::uint32_t base_id) {
+    if (head.change_base) {
+        entries::SetBaseClass(assembly, id, base_id);
+    }
+    if (head.change_public) {
+        const bool was_public = (Field<std::uint32_t>(assembly, kAssemblyFlags) & 1u) != 0;
+        if (was_public != head.is_public) {
+            if (At<int>(kUndoTransaction) != -1) {
+#pragma pack(push, 1)
+                struct TogglePublic {
+                    std::uint16_t type;
+                    std::uint32_t size;
+                    std::uint32_t cell;
+                    std::uint32_t id;
+                };
+#pragma pack(pop)
+                static_assert(sizeof(TogglePublic) == 14);
+                constexpr std::uint16_t kUndoToggleClassPublic = 214;
+                constexpr std::uint32_t kClassPublicCell = 583;
+                const TogglePublic record{kUndoToggleClassPublic, 8, kClassPublicCell, id};
+                if (!entries::AppendBuffer(&Field<entries::Buffer>(entries::kUndo, kPendingRecords), &record, sizeof(record))) {
+                    return;
+                }
+            }
+            Field<std::uint32_t>(assembly, kAssemblyFlags) ^= 1u;
+        }
+    }
+    if (head.change_remark) {
+        constexpr int kAssemblyRemarkCell = 581;
+        void* text = nullptr;
+        entries::InitString(&text, head.remark.c_str());
+        guard::Finally([&] { entries::SetObjectName(kAssemblyRemarkCell, assembly, id, &text); },
+                       [&] { entries::FreeString(&text); });
+    }
+}
+
+// 类的基类设上以后，把本类里还没检查过的语句、以及别页里用到新继承方法的语句一起绑定。
+void CollectInheritedBindings(std::uint32_t class_id, std::uint32_t base_id, BindRequest& names) {
+    const Table subs(Part(kSubs));
+    for (std::uint32_t i = 0; i < subs.count; ++i) {
+        if (Field<std::uint32_t>(subs.object(i), 0x0C) == class_id &&
+            std::ranges::none_of(names.code, [&](const NewCode& each) { return each.sub == subs.ids[i]; })) {
+            names.code.push_back({subs.ids[i], {}});
+        }
+    }
+    const Table assemblies(Part(kAssemblies));
+    std::set<std::uint32_t> ancestors;
+    std::set<std::uint32_t> inherited_subs;
+    for (std::uint32_t cur = base_id; cur && cur != kNoBaseClass && ancestors.size() < 32 && ancestors.insert(cur).second;) {
+        const void* const obj = assemblies.find(cur);
+        if (!obj) {
+            break;
+        }
+        const auto count = Field<std::uint32_t>(obj, 0x3C) / 4;
+        const auto* const ids = count ? Field<const std::uint32_t*>(obj, 0x34) : nullptr;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            inherited_subs.insert(ids[i]);
+        }
+        cur = Field<std::uint32_t>(obj, kAssemblyBase);
+    }
+    constexpr std::uint32_t kSubPublic = 8;
+    for (std::uint32_t i = 0; i < subs.count; ++i) {
+        const void* const sub = subs.object(i);
+        if ((ancestors.contains(Field<std::uint32_t>(sub, 0x0C)) || inherited_subs.contains(subs.ids[i])) &&
+            (Field<std::uint32_t>(sub, 0x10) & kSubPublic)) {
+            if (const std::string_view name = Text(sub, 0); !name.empty()) {
+                names.declared.emplace_back(name);
+            }
+        }
+    }
+}
+
 // bind 为假时，新写的语句都留着原文。
 WriteResult Write(PageId id, const std::string& expected, const PageChange& change, const std::string& requested, bool bind) {
     CheckWritable();
@@ -1760,7 +1913,7 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
         std::snprintf(message, sizeof(message), "内部入口 0x%08X 和预期不同，可能被其他插件改过，不能修改代码", static_cast<unsigned>(address));
         throw Error(Reason::kDisabled, message);
     }
-    const std::string wanted = code_text::MoveBlanks(requested, change.moved);
+    std::string wanted = code_text::MoveBlanks(requested, change.moved);
     WriteResult result{false, {}, {}};
     std::string problem;
     Reason reason = Reason::kUnsupported;
@@ -1800,6 +1953,21 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
             reason = Reason::kChanged;
             problem = "这一页的内容已经变了，请重新读取后再修改";
             return;
+        }
+        std::uint32_t resolved_base_id = kNoBaseClass;
+        std::string resolved_base_name;
+        if (!ValidateHead(id, change.head, {}, resolved_base_id, resolved_base_name, problem)) {
+            return;
+        }
+        void* const assembly = id.type == PageType::kCode ? Table(Part(kAssemblies)).find(id.object) : nullptr;
+        std::string expected_head;
+        if (assembly && !change.head.empty()) {
+            const bool was_public =
+                Field<std::uint32_t>(assembly, kAssemblyBase) != 0 && (Field<std::uint32_t>(assembly, kAssemblyFlags) & 1u) != 0;
+            const std::string head_base = change.head.change_base ? resolved_base_name : BaseFromHead(expected);
+            const bool head_public = change.head.change_public ? change.head.is_public : was_public;
+            const std::string head_remark = change.head.change_remark ? change.head.remark : std::string(Text(assembly, 0x04));
+            expected_head = code_text::FormatAssemblyHead(Text(assembly, 0), head_base, head_public, head_remark, true);
         }
         Package vars;
         Package blocks;
@@ -1861,7 +2029,8 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
         void* const current = At<void*>(kCurrentEditor);
         if (const int row = Field<int>(editor, kCaretRow);
             point.typing() && current == editor &&
-            (Overlaps(var_slots, *var_range, row) ||
+            ((!change.head.empty() && row < 2) ||
+             Overlaps(var_slots, *var_range, row) ||
              (id.type == PageType::kCode
                   ? std::ranges::any_of(steps, [&](const SubStep& step) { return Overlaps(slots, slots_of(step), row); })
                   : Overlaps(slots, *range, row)))) {
@@ -1872,6 +2041,7 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
 
         const std::vector<Declared> declared = DeclaredIn(id);
         BindRequest names;
+        const int before_undo = At<int>(kUndoPosition);
         touched = true;
         pause.emplace(editor);
         Position position(editor);
@@ -1913,6 +2083,12 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
             const int removed = part.end > part.begin ? before[part.end - 1].row + before[part.end - 1].rows - first : 0;
             follow(first, removed, row_texts, [&] { return removed + RowCount(editor) - rows; }, work);
         };
+        if (assembly && !change.head.empty()) {
+            ApplyHead(assembly, id.object, change.head, resolved_base_id);
+            ReplaceAssemblyHead(wanted, expected_head);
+            RefreshEditor(editor, 1, 0);
+            entries::MarkTreeChanged(kHost);
+        }
         if (!change.vars.empty()) {
             apply(var_slots, *var_range, kEmptyTableHead,
                   [&] { ChangeVars(editor, var_slots, *var_range, kTableHead, change.vars.added > 0, vars); });
@@ -2006,6 +2182,9 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
         result.matched = unchecked.empty() && code_text::SameCode(result.text, wanted);
         if (result.matched && bind) {
             CompareDeclared(id, declared, names);
+            if (change.head.change_base && resolved_base_id != kNoBaseClass) {
+                CollectInheritedBindings(id.object, resolved_base_id, names);
+            }
             names.typing = TypingPage(point);
             names.carets = UnfinishedRows(editor, position.row());
             BindResult bound = BindNames(names);
@@ -2058,6 +2237,7 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
                 problem = "撤销没有变化的写入时内容变了。请让用户检查这一页，必要时用备份恢复";
             }
         }
+        result.step_added = result.matched && At<int>(kUndoPosition) > before_undo;
         pause.reset();
     });
     if (code != 0) {
@@ -2073,6 +2253,81 @@ WriteResult Write(PageId id, const std::string& expected, const PageChange& chan
 }
 
 }  // namespace
+
+bool ResolveBaseClass(std::uint32_t self_id, std::string_view self_name, std::string_view base_gbk,
+                      std::uint32_t& base_id, std::string& resolved_name, std::string& problem) {
+    base_id = kNoBaseClass;
+    resolved_name.clear();
+    if (base_gbk.empty()) {
+        return true;
+    }
+    static const std::string kDefaultAngle = ToGbk(L"<对象>");
+    static const std::string kDefaultFull = ToGbk(L"〈对象〉");
+    if (base_gbk == kDefaultAngle || base_gbk == kDefaultFull) {
+        problem = "默认基类不用写“" + GbkToUtf8(base_gbk) + "”，请把基类那一格留空";
+        return false;
+    }
+    if (!self_name.empty() && SameGbkName(base_gbk, self_name)) {
+        problem = "类“" + GbkToUtf8(self_name) + "”不能以自己为基类";
+        return false;
+    }
+    const std::string target(base_gbk);
+    const std::uint32_t found =
+        entries::FindType(kProject, target.c_str(), self_id ? self_id : kNoBaseClass, 1, 0, 1);
+    const Table assemblies(Part(kAssemblies));
+    const void* const object = found ? assemblies.find(found) : nullptr;
+    if (!object || Field<std::uint32_t>(object, kAssemblyBase) == 0) {
+        for (std::uint32_t i = 0; i < assemblies.count; ++i) {
+            if (assemblies.ids[i] != self_id && SameGbkName(Text(assemblies.object(i), 0), base_gbk) &&
+                Field<std::uint32_t>(assemblies.object(i), kAssemblyBase) == 0) {
+                problem = "“" + GbkToUtf8(Text(assemblies.object(i), 0)) + "”是程序集，不是类，不能作为基类";
+                return false;
+            }
+        }
+        problem = "找不到名为“" + GbkToUtf8(base_gbk) + "”的类，不能设为基类。基类必须是当前工程或已导入模块里的类";
+        return false;
+    }
+    std::set<std::uint32_t> visited;
+    for (std::uint32_t cur = found; cur && cur != kNoBaseClass;) {
+        if (self_id != 0 && cur == self_id) {
+            problem = "不能把“" + GbkToUtf8(Text(object, 0)) + "”设为“" + GbkToUtf8(self_name) + "”的基类，会形成循环继承";
+            return false;
+        }
+        if (!visited.insert(cur).second) {
+            problem = "类“" + GbkToUtf8(Text(object, 0)) + "”的继承链里已经有循环继承，不能设为基类";
+            return false;
+        }
+        const void* const node = assemblies.find(cur);
+        cur = node ? Field<std::uint32_t>(node, kAssemblyBase) : 0;
+    }
+    base_id = found;
+    resolved_name = std::string(Text(object, 0));
+    return true;
+}
+
+std::string CheckPageHead(PageId id, const HeadChange& head, std::string_view self_name) {
+    if (head.empty()) {
+        return {};
+    }
+    CheckAccess();
+    std::string problem;
+    std::uint32_t base_id = kNoBaseClass;
+    std::string resolved;
+    Protect("检查程序集头", [&] { ValidateHead(id, head, self_name, base_id, resolved, problem); });
+    return problem;
+}
+
+std::string CheckNewClassBase(std::string_view self_name, std::string_view base_gbk) {
+    if (base_gbk.empty()) {
+        return {};
+    }
+    CheckAccess();
+    std::string problem;
+    std::uint32_t base_id = kNoBaseClass;
+    std::string resolved;
+    Protect("检查基类", [&] { ResolveBaseClass(0, self_name, base_gbk, base_id, resolved, problem); });
+    return problem;
+}
 
 WriteResult WritePage(PageId id, const std::string& expected, const PageChange& change, const std::string& requested) {
     return Write(id, expected, change, requested, true);
@@ -2099,6 +2354,13 @@ WriteResult CheckNewPage(PageId id, const std::string& text) {
         names.carets = UnfinishedRows();
         for (const std::uint32_t sub : names.added) {
             names.code.push_back({sub, {}});
+        }
+        if (id.type == PageType::kCode) {
+            if (const void* const assembly = Table(Part(kAssemblies)).find(id.object)) {
+                if (const std::uint32_t base = Field<std::uint32_t>(assembly, kAssemblyBase); base && base != kNoBaseClass) {
+                    CollectInheritedBindings(id.object, base, names);
+                }
+            }
         }
         touched = true;
         BeginOwnStep(nullptr);

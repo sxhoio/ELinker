@@ -459,6 +459,14 @@ bool Workspace::WriteRenamed(Writing& writing, const Target& page, const std::st
         !problem.empty()) {
         throw Problem(problem + "。没有修改");
     }
+    if (!plan.head.empty()) {
+        const std::string_view new_self =
+            edit.changes.front().kind == NameKind::kAssembly ? std::string_view(edit.changes.front().new_name) : std::string_view();
+        if (const std::string problem = main_thread_.Call([&] { return project::CheckPageHead(page.id, plan.head, new_self); });
+            !problem.empty()) {
+            throw Problem(problem + "。没有修改");
+        }
+    }
 
     PreparedRename prepared = PrepareRename(writing, edit.changes, dry_run, false);
     prepared.request.moves_last = std::ranges::any_of(plan.blocks.subs, [](const project::SubChange& sub) { return !sub.in_place && !sub.unchanged; });
@@ -484,14 +492,16 @@ bool Workspace::WriteRenamed(Writing& writing, const Target& page, const std::st
             try {
                 project::PageChange change;
                 problem = code_text::PlanChange(page.id.type, now, wanted, change);
-                if (problem.empty() && !(change.vars.empty() && change.blocks.empty())) {
+                if (problem.empty() && !change.empty()) {
                     std::string unused;
                     project::WriteResult outcome =
                         project::WritePage(page.id, raw, change, Utf8ToGbk(wanted, unused).value_or(std::string()));
                     if (outcome.matched) {
                         raw = std::move(outcome.text);
                         notes = std::move(outcome.notes);
-                        project::JoinLastSteps();
+                        if (outcome.step_added) {
+                            project::JoinLastSteps();
+                        }
                     } else {
                         problem = MismatchProblem(wanted, ToText(outcome.text));
                     }

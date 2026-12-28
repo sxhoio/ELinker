@@ -617,7 +617,13 @@ Workspace::WriteResult Workspace::Write(const std::string& name, bool dry_run,
         if (const std::string problem = code_text::PlanChange(page.id.type, old_text, new_text, plan); !problem.empty()) {
             throw Problem(problem + "。没有修改");
         }
-        if (const bool same = plan.vars.empty() && plan.blocks.empty(); dry_run || same) {
+        if (!plan.head.empty()) {
+            if (const std::string problem = main_thread_.Call([&] { return project::CheckPageHead(page.id, plan.head); });
+                !problem.empty()) {
+                throw Problem(problem + "。没有修改");
+            }
+        }
+        if (const bool same = plan.empty(); dry_run || same) {
             const std::string& text = same ? old_text : new_text;
             result.hash = checks::Sha256(text);
             result.hunks = Diff(old_text, text);

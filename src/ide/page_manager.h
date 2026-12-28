@@ -10,8 +10,12 @@ namespace project {
 struct NewPage {
     std::string name;
     bool is_class = false;
-    std::string source;  // 完整的页文本，包括“.程序集”行，GBK，以 \r\n 分行
-    int var_count = 0;   // source 里程序集变量和子程序的个数，用来核对解析结果
+    std::string base_class;    // 类可选基类名（GBK），空串表示默认基类
+    bool is_public = false;    // 类是否公开
+    std::string remark;        // 备注（GBK）
+    std::string parse_source;  // 交给 IDE 解析的文本（首行不含基类），GBK，以 \r\n 分行
+    std::string source;        // 期望得到的完整页文本，包括“.程序集”行，GBK，以 \r\n 分行
+    int var_count = 0;         // source 里程序集变量和子程序的个数，用来核对解析结果
     int sub_count = 0;
 };
 

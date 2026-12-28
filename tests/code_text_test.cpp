@@ -498,7 +498,91 @@ void TestSoundCode() {
     }
 }
 
+// “.程序集”行的解析、格式化和改动规划。
+void TestAssemblyHead() {
+    using code_text::AssemblyHead;
+    using code_text::FormatAssemblyHead;
+    using code_text::ParseAssemblyHead;
+
+    AssemblyHead head;
+    CHECK(ParseAssemblyHead(".程序集 集1", head).empty() && head.name == "集1" && head.base.empty() && !head.is_public &&
+          head.remark.empty());
+    CHECK(ParseAssemblyHead(".程序集 类1, 基类1, 公开, 备注, 带逗号(1)", head).empty() && head.name == "类1" &&
+          head.base == "基类1" && head.is_public && head.remark == "备注, 带逗号(1)");
+    CHECK(ParseAssemblyHead(".程序集 类1, , 公开, 备注", head).empty() && head.base.empty() && head.is_public &&
+          head.remark == "备注");
+    CHECK(ParseAssemblyHead(".程序集 集1, , , ", head).empty() && head.base.empty() && !head.is_public && head.remark.empty());
+    CHECK(!ParseAssemblyHead(".程序集 类1, 基类1, 私有", head).empty());
+    CHECK(!ParseAssemblyHead(".程序集 类1, 基类1, , \t", head).empty());
+    CHECK(!ParseAssemblyHead(std::string(".程序集 类1, 基类1, , \x01"), head).empty());
+    CHECK(!ParseAssemblyHead(std::string(".程序集 类1, 基类1, , \x7F"), head).empty());
+    CHECK(!ParseAssemblyHead(".子程序 子1", head).empty());
+    CHECK(!ParseAssemblyHead(".程序集 类1, 基类1, , 😀", head).empty());
+    // 非严格模式允许解析工程里已有的制表符/控制字符，不拦住后续修改或清理。
+    CHECK(ParseAssemblyHead(".程序集 类1, 基类1, , \t旧注", head, 1, false).empty() && head.base == "基类1" &&
+          head.remark == "\t旧注");
+
+    CHECK(FormatAssemblyHead("集1", "", false, "") == ".程序集 集1");
+    CHECK(FormatAssemblyHead("类1", "基1", false, "") == ".程序集 类1, 基1");
+    CHECK(FormatAssemblyHead("类1", "", true, "") == ".程序集 类1, , 公开");
+    CHECK(FormatAssemblyHead("类1", "基1", true, "") == ".程序集 类1, 基1, 公开");
+    CHECK(FormatAssemblyHead("集1", "", false, "注") == ".程序集 集1, , , 注");
+    CHECK(FormatAssemblyHead("类1", "基1", false, "注") == ".程序集 类1, 基1, , 注");
+    CHECK(FormatAssemblyHead("类1", "", true, "注") == ".程序集 类1, , 公开, 注");
+    CHECK(FormatAssemblyHead("类1", "基1", true, "注, 含逗号") == ".程序集 类1, 基1, 公开, 注, 含逗号");
+    CHECK(FormatAssemblyHead(ToGbk(L"类1"), ToGbk(L"基1"), true, ToGbk(L"注"), true) == ToGbk(L".程序集 类1, 基1, 公开, 注"));
+
+    // 备注带括号时逗号旁空格仍正常归一化（UTF-8 和 GBK 两种编码）。
+    CHECK(code_text::SameCode(".程序集 类1, 基1, , 备注(1)\n", ".程序集 类1,基1,,备注(1)\n"));
+    CHECK(code_text::SameCode(ToGbk(L".程序集 类1, 基1, , 备注(1)\n"), ToGbk(L".程序集 类1,基1,,备注(1)\n")));
+    // NarrowSpaces：声明里的全角空格换半角，备注里的不动。
+    CHECK(code_text::NarrowSpaces(".程序集 类1\n", ".程序集 类1,　基1,　公开, 注　释\n") == ".程序集 类1, 基1, 公开, 注　释\n");
+
+    // PlanChange：基类、公开、备注分别和组合改动，以及名称改动被拒绝。
+    {
+        project::PageChange change;
+        CHECK(code_text::PlanChange(project::PageType::kCode, ".程序集 类1\n", ".程序集 类1, 基1, 公开, 说明\n", change).empty());
+        CHECK(!change.empty() && change.vars.empty() && change.blocks.empty());
+        CHECK(change.head.change_base && change.head.base == ToGbk(L"基1"));
+        CHECK(change.head.change_public && change.head.is_public);
+        CHECK(change.head.change_remark && change.head.remark == ToGbk(L"说明"));
+    }
+    {
+        project::PageChange change;
+        CHECK(code_text::PlanChange(project::PageType::kCode, ".程序集 类1, 基1, 公开, 旧\n", ".程序集 类1\n", change).empty());
+        CHECK(change.head.change_base && change.head.base.empty());
+        CHECK(change.head.change_public && !change.head.is_public);
+        CHECK(change.head.change_remark && change.head.remark.empty());
+    }
+    {
+        // 只加了末尾空逗号或基类仅英文大小写不同，不算改动。
+        project::PageChange change;
+        CHECK(code_text::PlanChange(project::PageType::kCode, ".程序集 类1, BaseA\n", ".程序集 类1, basea, , \n", change).empty());
+        CHECK(change.empty());
+    }
+    {
+        // 原来备注里带制表符时，允许改基类或清掉制表符。
+        project::PageChange change;
+        CHECK(code_text::PlanChange(project::PageType::kCode, ".程序集 类1, , , \t旧注\n", ".程序集 类1, 基1, , 新注\n", change).empty());
+        CHECK(change.head.change_base && change.head.base == ToGbk(L"基1"));
+        CHECK(change.head.change_remark && change.head.remark == ToGbk(L"新注"));
+    }
+    {
+        // 名称改动必须走改名工具。
+        project::PageChange change;
+        const std::string err = code_text::PlanChange(project::PageType::kCode, ".程序集 类1\n", ".程序集 类2\n", change);
+        CHECK(err.find("程序集") != std::string::npos && err.find("rename_item") != std::string::npos);
+    }
+    {
+        // 公开格写错字被拒。
+        project::PageChange change;
+        const std::string err = code_text::PlanChange(project::PageType::kCode, ".程序集 类1\n", ".程序集 类1, , 错字\n", change);
+        CHECK(err.find("公开") != std::string::npos);
+    }
+}
+
 int main() {
+    TestAssemblyHead();
     TestSoundCode();
     TestMismatchProblem();
     TestFindInLines();

@@ -91,6 +91,21 @@ std::string AddGaps(std::string_view text);
 // 把第 first 行的空行挪到第 second 行后面，总行数不变。UTF-8 和 GBK 都可以。
 std::string MoveBlanks(std::string_view text, const std::vector<std::pair<int, int>>& moves);
 
+// “.程序集 名称, 基类, 公开, 备注”一行拆出来的四项（UTF-8）。
+struct AssemblyHead {
+    std::string name;
+    std::string base;
+    bool is_public = false;
+    std::string remark;
+};
+
+// 解析“.程序集”行。strict 为真时检查制表符、控制字符、公开项和 GBK。成功返回空串，否则返回原因（UTF-8）。
+std::string ParseAssemblyHead(std::string_view line, AssemblyHead& head, int line_number = 1, bool strict = true);
+
+// 照 IDE 的格式拼出“.程序集”行（不含换行）。gbk 为真时输入和输出都是 GBK，否则为 UTF-8。
+std::string FormatAssemblyHead(std::string_view name, std::string_view base, bool is_public, std::string_view remark,
+                               bool gbk = false);
+
 // 比较修改前后的整页文本，得出最小的声明块改动，并转成 GBK。
 // 分隔用的空行因为插入了别的行而不在原处时，会放回去，记在 change.moved 里，不会变成多出来的空行。
 // 有任何一处不能写入就返回原因，说明是第几行；可以写入时返回空。

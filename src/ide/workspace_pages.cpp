@@ -92,14 +92,30 @@ auto MayHaveChanged(const char* check, Work work) {
 Workspace::WriteResult Workspace::AddPage(bool is_class, const std::string& name, const std::string& text) {
     const std::string gbk_name = checks::Name(name);
     const std::string source = Compose(is_class, name, text);
-    const std::string head = source.substr(0, source.find('\n') + 1);
+    const std::string head_line = source.substr(0, source.find('\n'));
+    code_text::AssemblyHead parsed_head;
+    if (const std::string problem = code_text::ParseAssemblyHead(head_line, parsed_head, 1); !problem.empty()) {
+        throw Problem(problem + "。没有新建");
+    }
+    if (!is_class && !parsed_head.base.empty()) {
+        throw Problem("普通程序集不能设置基类，只有类才有基类。没有新建");
+    }
+    if (!is_class && parsed_head.is_public) {
+        throw Problem("普通程序集不能设为公开，只有类可以。没有新建");
+    }
+    const std::string head = head_line + "\n";
     // 和只有声明行的页比较，得到“全部是新增”的改动，顺便检查每一行能不能写入。
     project::PageChange plan;
     if (const std::string problem = code_text::PlanChange(PageType::kCode, head, source, plan); !problem.empty()) {
         throw Problem(problem + "。没有新建（行号按补全“.程序集”行和类的必需方法以后的代码算）");
     }
-    project::NewPage page{gbk_name, is_class, {}, plan.vars.added, plan.blocks.added};
-    page.source = checks::Gbk(head.substr(0, head.size() - 1), "“.程序集”行") + "\r\n" + plan.vars.text + "\r\n" + plan.blocks.text;
+    const std::string base_gbk = checks::Gbk(parsed_head.base, "基类");
+    const std::string remark_gbk = checks::Gbk(parsed_head.remark, "备注");
+    const std::string body = "\r\n" + plan.vars.text + "\r\n" + plan.blocks.text;
+    const std::string parse_head = code_text::FormatAssemblyHead(gbk_name, {}, parsed_head.is_public, remark_gbk, true);
+    const std::string full_head = code_text::FormatAssemblyHead(gbk_name, base_gbk, parsed_head.is_public, remark_gbk, true);
+    project::NewPage page{gbk_name, is_class, base_gbk, parsed_head.is_public, remark_gbk,
+                          parse_head + body, full_head + body, plan.vars.added, plan.blocks.added};
     if (!plan.blocks.masked.empty() || HasWideSpace(page.source)) {
         throw Problem("新建时的代码里不能有被屏蔽的流程语句或全角空格，没有新建。请先不带 text 新建，再用 write_page 写入");
     }
@@ -112,7 +128,13 @@ Workspace::WriteResult Workspace::AddPage(bool is_class, const std::string& name
             throw Problem("已经有名为“" + existing.name + "”的页面，请换一个名称");
         }
     }
-    main_thread_.Call([] { return project::CheckWritable(), true; });
+    if (const std::string problem = main_thread_.Call([&] {
+            project::CheckWritable();
+            return is_class && !base_gbk.empty() ? project::CheckNewClassBase(gbk_name, base_gbk) : std::string();
+        });
+        !problem.empty()) {
+        throw Problem(problem + "。没有新建");
+    }
     WriteResult result;
     result.backup = writing.Backup();
     RequireIdle();

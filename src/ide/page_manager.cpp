@@ -52,6 +52,7 @@ const Signature kSignatures[] = {
     {0x50BE10, {"\x8B\x41\x30\x83\xC1\x20\x85\xC0\x75\x04\x33\xC0\xEB\x03\x8B\x41\x08", 17}, "xxxxxxxxxxxxxxxxx"},
     {0x50EFB0, {"\x55\x8B\xEC\x6A\xFF\x68\x00\x00\x00\x00\x64\xA1\x00\x00\x00\x00\x50", 17}, "xxxxxx????xxxxxxx"},
     {0x4E9220, {"\x56\x57\x8B\x7C\x24\x0C\x8D\x44\x24\x0C\x6A\x00\x50\x8B\xF1\x57\xE8", 17}, "xxxxxxxxxxxxxxxxx"},
+    {0x50D710, {"\x51\x53\x8B\x5C\x24\x14\x56\x8B\x74\x24\x10\x8B\x46\x44\x3B\xC3", 16}, "xxxxxxxxxxxxxxxx"},
 };
 
 void CheckSignatures() {
@@ -88,7 +89,7 @@ constexpr std::uint32_t kNoBaseClass = 0xFFFFFFFF;  // 基类是“<对象>”
 
 // 解析新页的文本，确认里面只有这一个程序集。返回空表示成功。
 std::string Parse(const NewPage& page, Package& package) {
-    const std::string source = ToGbk(L".版本 2\r\n") + page.source;
+    const std::string source = ToGbk(L".版本 2\r\n") + (page.parse_source.empty() ? page.source : page.parse_source);
     entries::Buffer buffer;
     entries::InitBuffer(&buffer);
     const bool parsed = entries::AppendBuffer(&buffer, source.c_str(), static_cast<int>(source.size()) + 1) &&
@@ -158,6 +159,12 @@ AddResult AddPage(const NewPage& page) {
                 return;
             }
         }
+        std::uint32_t base_id = kNoBaseClass;
+        std::string resolved_base;
+        if (page.is_class && !page.base_class.empty() &&
+            !ResolveBaseClass(0, page.name, page.base_class, base_id, resolved_base, problem)) {
+            return;
+        }
         Package package;
         problem = Parse(page, package);
         if (!problem.empty()) {
@@ -169,15 +176,28 @@ AddResult AddPage(const NewPage& page) {
         BeginOwnStep(nullptr);
         MarkTreeChanged(kHost);
         MergePackage(kHost, kProject, package.get(), nullptr, 0, 1);
+        const Table merged(Part(kAssemblies));
+        if (page.is_class && base_id != kNoBaseClass && merged.count == old_count + 1) {
+            entries::SetBaseClass(merged.object(old_count), merged.ids[old_count], base_id);
+        }
         RefreshEditors(kHost, 0, nullptr, 0, 0);
         entries::CommitUndo(entries::kUndo, nullptr);
 
+        std::string expected_source = page.source;
+        if (page.is_class && base_id != kNoBaseClass && resolved_base != page.base_class) {
+            const std::size_t newline = expected_source.find('\n');
+            const std::size_t line_end = newline == std::string::npos
+                                             ? expected_source.size()
+                                             : (newline > 0 && expected_source[newline - 1] == '\r' ? newline - 1 : newline);
+            expected_source.replace(0, line_end,
+                                    code_text::FormatAssemblyHead(page.name, resolved_base, page.is_public, page.remark, true));
+        }
         const Table after(Part(kAssemblies));
         if (after.count == old_count + 1) {
             result.id.object = after.ids[old_count];
             const bool is_class = result.id.object & kClassKind;
             result.matched = FormatPage(result.id, result.text) && is_class == page.is_class &&
-                             code_text::SameCode(result.text, page.source);
+                             code_text::SameCode(result.text, expected_source);
         }
         if (!result.matched) {
             point.Return();

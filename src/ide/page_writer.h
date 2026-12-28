@@ -54,20 +54,47 @@ struct BlockChange {
     bool empty() const { return removed == 0 && added == 0; }
 };
 
+// “.程序集”行的改动（名称走 rename_item，不在这里改）。字段都是 GBK。
+struct HeadChange {
+    bool change_base = false;
+    bool change_public = false;
+    bool change_remark = false;
+    std::string base;    // 空串表示默认基类（0xFFFFFFFF）
+    bool is_public = false;
+    std::string remark;
+    bool empty() const { return !change_base && !change_public && !change_remark; }
+};
+
 struct PageChange {
     int var_count = 0;    // 改动前程序集变量的个数，只用于代码页
     int block_count = 0;  // 改动前子程序、数据类型、DLL 命令或全局变量的个数
+    HeadChange head;
     BlockChange vars;
     BlockChange blocks;
     // 希望得到的整页内容里，分隔用的空行有几个不在该在的地方：第 first 行的应该在第 second 行后面。见 code_text::MoveBlanks。
     std::vector<std::pair<int, int>> moved;
+    bool empty() const { return head.empty() && vars.empty() && blocks.empty(); }
 };
 
 struct WriteResult {
     bool matched;      // false 表示 IDE 得到的内容和 wanted 不同，已经恢复成原来的内容
     std::string text;  // IDE 实际得到的整页内容
     std::vector<std::string> notes;  // 新写的代码用到的名称不止一个时，说明现在指的是哪一个。UTF-8
+    bool step_added = false;         // 这次写入实际留下了新的撤销步骤（改动后与原内容相同时会退回，为 false）
 };
+
+// 只读核对“.程序集”行改动是否合法（是不是类、基类存不存在、会不会循环继承），dry_run 也会调。
+// self_name 不为空时用作本类名称（GBK，例如 edit_code_item 同时改名时检查是否以自己为基类）。
+// 返回空串表示合法，否则返回原因（UTF-8）。只能在主线程调用。
+std::string CheckPageHead(PageId id, const HeadChange& head, std::string_view self_name = {});
+
+// 只读核对新建类的基类是否合法（存在且无循环继承），在备份与建页前调用。只能在主线程调用。
+std::string CheckNewClassBase(std::string_view self_name, std::string_view base_gbk);
+
+// 解析基类名称并检查循环继承，供 page_writer 和 page_manager 共用。只能在 guard::Run 里调用。
+// self_id 为 0 表示尚未建出的新类。base_gbk 为空时给出 0xFFFFFFFF。
+bool ResolveBaseClass(std::uint32_t self_id, std::string_view self_name, std::string_view base_gbk,
+                      std::uint32_t& base_id, std::string& resolved_name, std::string& problem);
 
 // 只能在主线程调用。change 由 code_text::PlanChange 得出，wanted 是希望得到的整页内容（分隔可以不在原处），都是 GBK。
 // expected 是调用者以为的当前内容，对不上就抛 kChanged。

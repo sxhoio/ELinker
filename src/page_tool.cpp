@@ -29,7 +29,7 @@ json DeletePage(Workspace& workspace, const json& arguments) {
 constexpr WorkspaceTool kTools[] = {
     {"add_page", "新建页面",
      "新建一个普通程序集或类，返回它的名称和 hash。可以用 text 同时给出代码（程序集变量和子程序），格式和 read_page 的一致；"
-     "“.程序集”行里的名称以 name 为准。新建的类会自动带上 _初始化 和 _销毁。"
+     "“.程序集”行里的名称以 name 为准，可在该行写基类、公开（仅类）和备注。新建的类会自动带上 _初始化 和 _销毁。"
      "text 里不能有被屏蔽的流程语句和全角空格，会被拒绝；需要时先不带 text 新建，再用 write_page 写入。"
      "不会打开新页，只修改 IDE 里的内容，不保存工程文件，用户可以撤销。",
      R"({"additionalProperties":false,"required":["type","name"],"type":"object","properties":{

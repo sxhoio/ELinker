@@ -258,7 +258,7 @@ constexpr WorkspaceTool kTools[] = {
        "start_line":{"description":"从第几行开始，默认 1","maximum":1000000,"minimum":1,"type":"integer"}}})",
      ReadPage},
     {"read_code_item", "读取声明",
-     "读取一个或多个完整声明：子程序（含参数、局部变量和代码）、程序集变量、数据类型、DLL 命令或全局变量。常量用 read_constants。"
+     "读取一个或多个完整声明：子程序（含参数、局部变量和代码）、程序集（.程序集行）、程序集变量、数据类型、DLL 命令或全局变量。常量用 read_constants。"
      "只看或只改几个子程序时用它，比读整页省；要看多个就一次给全。不确定在哪一页时先用 search_code 查找。"
      "items 按请求的顺序返回，某一项读不到时它只带 error，其他照常。"
      "item_hash 是这个声明的 SHA-256，用 edit_code_item 修改时要带上。lines 是它的行数，按行修改时从它的第一行数起为 1；"
@@ -291,7 +291,7 @@ constexpr WorkspaceTool kTools[] = {
        )" NAME_PROPERTY R"(,
        )" OCCURRENCE_PROPERTY R"(,
        )" PAGE_PROPERTY R"(,
-       "text":{"description":"整个声明的新内容，从“.子程序”那一行开始。为空时删除这个声明","type":"string"}}})",
+       "text":{"description":"整个声明的新内容，从声明行（如“.子程序”或“.程序集”）开始。为空时删除这个声明","type":"string"}}})",
      EditCodeItem, kChanges | kNeedsNoDialog},
     {"rename_item", "改名",
      "给子程序、类方法、程序集变量、全局变量、数据类型、DLL 命令、常量、程序集或类改名，所有用到的地方一起变，不用自己找。"
@@ -325,7 +325,7 @@ constexpr WorkspaceTool kTools[] = {
      EditPage, kChanges | kNeedsNoDialog},
     {"write_page", "写入整页",
      "用新的内容替换整页，会覆盖整页，所以要核对整页的 hash。只在大范围重写时用，平时用 edit_code_item 和 edit_page。"
-     "text 要包含完整的一页，格式和 read_page 返回的一致；程序集和类的“.程序集”那一行不能改。"
+     "text 要包含完整的一页，格式和 read_page 返回的一致；“.程序集”行可改基类、公开（仅类）和备注，名称不能改。"
      "对不上时错误里带有最新的内容。它不会更新别处的引用，改名用 rename_item。其他同 edit_page。",
      R"({"additionalProperties":false,"required":["page","base_hash","text"],"type":"object","properties":{
        )" BASE_HASH_PROPERTY R"(,

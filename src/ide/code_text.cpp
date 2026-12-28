@@ -55,13 +55,19 @@ std::string FixMaskedSwitch(std::string_view line) {
     return std::string(line);
 }
 
+// 这一行是不是“.程序集”声明（UTF-8 或 GBK）。备注里可能有括号，仍要按声明行归一化逗号旁的空格。
+bool IsAssemblyHeadLine(std::string_view line) {
+    static const std::string kAssemblyGbk = ToGbk(L".程序集");
+    return IsDeclaration(line, kAssembly) || IsDeclaration(line, kAssemblyGbk);
+}
+
 // 去掉 IDE 会重新排版的部分。空行得到空串。
 std::string Normalize(std::string_view line) {
     if (line.ends_with('\r')) {
         line.remove_suffix(1);
     }
     line = Trim(line);
-    if (!line.starts_with('.') || line.find('(') != std::string_view::npos) {
+    if (!line.starts_with('.') || (!IsAssemblyHeadLine(line) && line.find('(') != std::string_view::npos)) {
         return FixMaskedSwitch(line);
     }
     // 声明行：去掉逗号两边的空格，再去掉末尾多余的逗号。流程语句都有括号，不会走到这里。
@@ -249,8 +255,9 @@ struct Block {
 };
 
 struct Declarations {
-    std::string_view head;       // “.程序集”那一行，只有代码页有
-    std::vector<Block> vars;     // 程序集变量，每个一行
+    std::string_view head;  // “.程序集”那一行，只有代码页有
+    int head_line = 0;
+    std::vector<Block> vars;  // 程序集变量，每个一行
     std::vector<Block> blocks;
 };
 
@@ -288,6 +295,7 @@ std::string Split(project::PageType type, std::string_view text, Declarations& p
             page.blocks.back().lines.push_back({line, number});
         } else if (is_code && page.head.empty() && IsDeclaration(line, kAssembly)) {
             page.head = line;
+            page.head_line = number;
         } else if (is_code && !page.head.empty() && IsDeclaration(line, kAssemblyVar)) {
             page.vars.push_back({{{line, number}}});
         } else if (!Trim(line).empty() && !(page.head.empty() && IsDeclaration(line, ".版本"))) {
@@ -1155,6 +1163,70 @@ std::vector<std::vector<BodyLine>> Bodies(std::string_view text, bool complete) 
     return bodies;
 }
 
+std::string ParseAssemblyHead(std::string_view line, AssemblyHead& head, int line_number, bool strict) {
+    if (line.ends_with('\r')) {
+        line.remove_suffix(1);
+    }
+    if (strict) {
+        for (const char c : line) {
+            if (c == '\t') {
+                return At(line_number) + "有制表符，IDE 会把它改掉。请换成空格";
+            }
+            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) {
+                return At(line_number) + "有控制字符，IDE 会从这里截断。请去掉它";
+            }
+        }
+        std::string bad;
+        if (!Utf8ToGbk(line, bad)) {
+            return At(line_number) + "的“" + bad + "”不在 GBK 字符集里，易语言源码不能保存它";
+        }
+    }
+    if (!IsDeclaration(line, kAssembly)) {
+        return At(line_number) + "不是“.程序集”行";
+    }
+    std::string_view fields[4];
+    std::string_view rest = Trim(line.substr(kAssembly.size()));
+    for (int i = 0; i < 3; ++i) {
+        const std::size_t comma = rest.find(',');
+        if (comma == std::string_view::npos) {
+            fields[i] = Trim(rest);
+            rest = {};
+            break;
+        }
+        fields[i] = Trim(rest.substr(0, comma));
+        rest.remove_prefix(comma + 1);
+    }
+    fields[3] = Trim(rest);
+    if (strict && !fields[2].empty() && fields[2] != "公开") {
+        return At(line_number) + "的“.程序集”行格式不对：公开那一格只能留空或写“公开”，不能写“" + std::string(fields[2]) + "”";
+    }
+    head = {std::string(fields[0]), std::string(fields[1]), fields[2] == "公开", std::string(fields[3])};
+    return {};
+}
+
+std::string FormatAssemblyHead(std::string_view name, std::string_view base, bool is_public, std::string_view remark,
+                               bool gbk) {
+    static const std::string kHeadGbk = ToGbk(L".程序集 ");
+    static const std::string kPublicGbk = ToGbk(L"公开");
+    std::string line = (gbk ? kHeadGbk : std::string(".程序集 ")) + std::string(name);
+    int commas = 1;
+    const auto put = [&](std::string_view field) {
+        if (field.empty()) {
+            ++commas;
+            return;
+        }
+        while (commas-- > 0) {
+            line += ", ";
+        }
+        commas = 1;
+        line += field;
+    };
+    put(base);
+    put(is_public ? (gbk ? std::string_view(kPublicGbk) : std::string_view("公开")) : std::string_view());
+    put(remark);
+    return line;
+}
+
 std::string PlanChange(project::PageType type, std::string_view old_text, std::string_view new_text,
                        project::PageChange& change) {
     if (type == project::PageType::kConstant) {
@@ -1174,8 +1246,31 @@ std::string PlanChange(project::PageType type, std::string_view old_text, std::s
     if (std::string problem = Split(type, new_text, after); !problem.empty()) {
         return problem;
     }
-    if (Normalize(before.head) != Normalize(after.head)) {
-        return "不能通过写入页面修改“.程序集”行（名称、基类、公开和备注），请保留原来的内容：" + std::string(before.head);
+    if (type == project::PageType::kCode && before.head != after.head) {
+        AssemblyHead old_head;
+        AssemblyHead new_head;
+        if (std::string problem = ParseAssemblyHead(before.head, old_head, before.head_line, false); !problem.empty()) {
+            return "这一页原来的“.程序集”行无法解析：" + problem;
+        }
+        if (std::string problem = ParseAssemblyHead(after.head, new_head, after.head_line, true); !problem.empty()) {
+            return problem;
+        }
+        if (old_head.name != new_head.name) {
+            return "不能通过写入页面修改程序集或类的名称，请改用 rename_item 或 edit_code_item";
+        }
+        std::string unused;
+        if (AsciiLower(old_head.base) != AsciiLower(new_head.base)) {
+            change.head.change_base = true;
+            change.head.base = Utf8ToGbk(new_head.base, unused).value_or(std::string());
+        }
+        if (old_head.is_public != new_head.is_public) {
+            change.head.change_public = true;
+            change.head.is_public = new_head.is_public;
+        }
+        if (old_head.remark != new_head.remark) {
+            change.head.change_remark = true;
+            change.head.remark = Utf8ToGbk(new_head.remark, unused).value_or(std::string());
+        }
     }
     if (std::string problem = CheckMasks(old_text, new_text); !problem.empty()) {
         return problem;

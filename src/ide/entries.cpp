@@ -120,6 +120,8 @@ const Entry kEntries[] = {
      "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 53 56 57 8B 7C 24 30"},
     {"设置变量类型", Address(SetVarType), "83 EC 14 8B 44 24 24 8B 4C 24 1C 6A 00 6A 00 50 E8 ?? ?? ?? ?? 85 C0 89 44 24 00 0F 84"},
     {"设置返回类型", Address(SetReturnType), "8B 44 24 04 83 EC 18 83 F8 34 74 41 3D AF 02 00 00"},
+    {"设置类基类", Address(SetBaseClass),
+     "51 53 8B 5C 24 14 56 8B 74 24 10 8B 46 44 3B C3 0F 84 ?? ?? ?? ?? 83 3D 5C 62 67 00 FF"},
     {"开始撤销事务", Address(BeginUndo),
      "53 55 56 8B F1 57 8D 7E 20 8B CF E8 ?? ?? ?? ?? 6A 01 8B CF C7 46 34 00 00 00 00"},
     {"提交撤销事务", Address(CommitUndo),
