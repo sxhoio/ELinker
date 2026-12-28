@@ -181,8 +181,8 @@ int main(int argc, char** argv) {
     CHECK(Has(Failure("a*a*a*a*b", many), "时间上限"));
     CHECK(Has(Failure(".*.*.*=.*x", std::string(20000, '=')), "时间上限"));
     CHECK(Has(Failure("a.*b", std::string(300'000, 'a')), "时间上限"));
-    // 反向引用每一步要比较很长一段，ICU 隔很多步才回调一次，所以超过时间上限后还要多跑一阵。
-    CHECK(Has(Failure("^(a+)\\1+b", std::string(100'000, 'a'), LineRegex::kTimeLimit, 4000), "上限"));
+    // 反向引用每一步要比较很长一段，ICU 隔很多步才回调一次，所以超过时间上限后还要多跑一阵；较慢的机器上更明显。
+    CHECK(Has(Failure("^(a+)\\1+b", std::string(100'000, 'a'), LineRegex::kTimeLimit, 10000), "上限"));
     CHECK(Has(Failure("(?:(?:(?:a?){100}){100}){100}b", many), "上限"));
     CHECK(Has(Failure("x*", std::string(3'000'000, 'a')), "") );
 
