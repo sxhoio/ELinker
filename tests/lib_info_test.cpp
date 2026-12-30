@@ -51,7 +51,7 @@ void CheckLibInfo(const LIB_INFO& info) {
     ExpectInt("m_dwLibFormatVer", info.m_dwLibFormatVer, 20000101);
     ExpectText("m_szGuid", info.m_szGuid, "01A29CB16094762F9E0A5F794AF1C2CF");
     ExpectInt("m_nMajorVersion", info.m_nMajorVersion, 1);
-    ExpectInt("m_nMinorVersion", info.m_nMinorVersion, 7);
+    ExpectInt("m_nMinorVersion", info.m_nMinorVersion, 8);
     ExpectInt("m_nBuildNumber", info.m_nBuildNumber, 2);
     ExpectInt("m_nRqSysMajorVer", info.m_nRqSysMajorVer, 5);
     ExpectInt("m_nRqSysMinorVer", info.m_nRqSysMinorVer, 0);
@@ -116,7 +116,7 @@ void CheckStartLog(PFN_NOTIFY_LIB notify) {
             std::ifstream file(log, std::ios::binary);
             text.assign(std::istreambuf_iterator<char>(file), {});
         }
-        const std::u8string line = std::u8string(u8"] ELinker 1.7.1 开始运行，允许 AI 工具连接：") + (allow ? u8"开" : u8"关") + u8"\r\n";
+        const std::u8string line = std::u8string(u8"] ELinker 1.8.0 开始运行，允许 AI 工具连接：") + (allow ? u8"开" : u8"关") + u8"\r\n";
         const std::string expected(line.begin(), line.end());
         const std::size_t first = text.find(expected);
         Report(allow ? "start is logged, connections on" : "start is logged, connections off",
