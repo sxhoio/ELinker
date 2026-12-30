@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "ide.h"
+#include "ide/ide_version.h"
 #include "ide/project.h"
 #include "ide_info.h"
 #include "instances.h"
@@ -485,7 +486,8 @@ void SettingsPage::RefreshStatus() {
 
     const std::lock_guard lock(facts_->mutex);
     // 停用的原因要能发回来，所以整段显示，再给一个复制的链接。
-    SetText(version_text_, !facts_->checked ? L"" : facts_->ide_problem.empty() ? L"5.95（已支持）" : facts_->ide_problem);
+    SetText(version_text_, !facts_->checked ? L"" : facts_->ide_problem.empty() ? ide_version::Name(ide_version::Current()) + std::wstring(L"（已支持）")
+                                                                                         : facts_->ide_problem);
     SendMessageW(allow_save_, BM_SETCHECK, facts_->allow_save ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(allow_run_, BM_SETCHECK, facts_->allow_run ? BST_CHECKED : BST_UNCHECKED, 0);
     std::wstring project = facts_->project.empty() ? L"无" : facts_->project;

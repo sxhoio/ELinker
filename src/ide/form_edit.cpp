@@ -45,54 +45,54 @@ struct Collection {
     void* project;
 };
 static_assert(sizeof(Collection) == 0x20);
-void* const kFormCollectionVtable = reinterpret_cast<void*>(0x5F7A5C);
+void* const kFormCollectionVtable = reinterpret_cast<void*>(ide_version::Moved(0x5F7A5C));
 
 // 以下几个既改数据又记撤销，不需要设计器。id 为 0 表示窗口自己。
 const auto SetItemText = reinterpret_cast<void(__stdcall*)(void* form, std::uint32_t form_id, std::uint32_t id,
-                                                           const void* text, int what)>(0x510E10);
+                                                           const void* text, int what)>(ide_version::Moved(0x510E10));
 const auto SetGeometry = reinterpret_cast<void(__stdcall*)(void* form, std::uint32_t form_id, std::uint32_t id, int value,
-                                                           int property)>(0x511520);
+                                                           int property)>(ide_version::Moved(0x511520));
 const auto SetState = reinterpret_cast<void(__stdcall*)(void* form, std::uint32_t form_id, std::uint32_t id, int property,
-                                                        int value)>(0x511280);
+                                                        int value)>(ide_version::Moved(0x511280));
 const auto SetTabIndex =
-    reinterpret_cast<void(__stdcall*)(void* form, std::uint32_t form_id, std::uint32_t id, int value)>(0x511410);
+    reinterpret_cast<void(__stdcall*)(void* form, std::uint32_t form_id, std::uint32_t id, int value)>(ide_version::Moved(0x511410));
 const auto SetCursorData = reinterpret_cast<void(__stdcall*)(void* form, std::uint32_t form_id, std::uint32_t id,
-                                                             const void* data, int size)>(0x5110F0);
+                                                             const void* data, int size)>(ide_version::Moved(0x5110F0));
 
 // 记录集合的操作，不记撤销。
-const auto SerializeRecord = reinterpret_cast<int(__thiscall*)(void* records, std::uint32_t id, entries::Buffer*)>(0x4E7060);
+const auto SerializeRecord = reinterpret_cast<int(__thiscall*)(void* records, std::uint32_t id, entries::Buffer*)>(ide_version::Moved(0x4E7060));
 const auto SerializeRange =
-    reinterpret_cast<int(__thiscall*)(const void* records, int first, int count, entries::Buffer*)>(0x4E6F80);
-const auto RemoveRecord = reinterpret_cast<void(__thiscall*)(void* records, std::uint32_t id)>(0x4E6D40);
-const auto RemoveRange = reinterpret_cast<void(__thiscall*)(void* records, int first, int last)>(0x4E6D80);
+    reinterpret_cast<int(__thiscall*)(const void* records, int first, int count, entries::Buffer*)>(ide_version::Moved(0x4E6F80));
+const auto RemoveRecord = reinterpret_cast<void(__thiscall*)(void* records, std::uint32_t id)>(ide_version::Moved(0x4E6D40));
+const auto RemoveRange = reinterpret_cast<void(__thiscall*)(void* records, int first, int last)>(ide_version::Moved(0x4E6D80));
 const auto InsertRecords =
-    reinterpret_cast<void(__thiscall*)(void* records, int index, const Collection* source, int first, int count)>(0x4E7220);
+    reinterpret_cast<void(__thiscall*)(void* records, int index, const Collection* source, int first, int count)>(ide_version::Moved(0x4E7220));
 const auto RemoveBytes =
-    reinterpret_cast<void(__thiscall*)(void* records, std::uint32_t id, int offset, int size)>(0x4E6EE0);
+    reinterpret_cast<void(__thiscall*)(void* records, std::uint32_t id, int offset, int size)>(ide_version::Moved(0x4E6EE0));
 const auto InsertBytes =
-    reinterpret_cast<void(__thiscall*)(void* records, std::uint32_t id, int offset, const void* data, int size)>(0x4E6F30);
+    reinterpret_cast<void(__thiscall*)(void* records, std::uint32_t id, int offset, const void* data, int size)>(ide_version::Moved(0x4E6F30));
 
 // 设计器。
-const auto RebuildDesigner = reinterpret_cast<int(__thiscall*)(void* designer, int reset, int first)>(0x515E50);
-const auto SyncGeometry = reinterpret_cast<void(__thiscall*)(void* designer)>(0x5193E0);
-const auto RebuildMenu = reinterpret_cast<void(__thiscall*)(void* designer)>(0x51D690);
+const auto RebuildDesigner = reinterpret_cast<int(__thiscall*)(void* designer, int reset, int first)>(ide_version::Moved(0x515E50));
+const auto SyncGeometry = reinterpret_cast<void(__thiscall*)(void* designer)>(ide_version::Moved(0x5193E0));
+const auto RebuildMenu = reinterpret_cast<void(__thiscall*)(void* designer)>(ide_version::Moved(0x51D690));
 // 按记录里的先后，把一个活动组件放到正确的上下次序。
-const auto RestackUnit = reinterpret_cast<void(__thiscall*)(void* designer, std::uint32_t id)>(0x51D6E0);
+const auto RestackUnit = reinterpret_cast<void(__thiscall*)(void* designer, std::uint32_t id)>(ide_version::Moved(0x51D6E0));
 // 窗口上菜单条的高度。
-const auto GetMenuHeight = reinterpret_cast<int(__thiscall*)(void* designer)>(0x51D630);
+const auto GetMenuHeight = reinterpret_cast<int(__thiscall*)(void* designer)>(ide_version::Moved(0x51D630));
 
 // 窗口和事件子程序。
-const auto FormsAllowed = reinterpret_cast<int(__thiscall*)(void* project)>(0x467110);
-const auto InsertForm = reinterpret_cast<int(__thiscall*)(void* host, void* project, int index)>(0x50EA70);
+const auto FormsAllowed = reinterpret_cast<int(__thiscall*)(void* project)>(ide_version::Moved(0x467110));
+const auto InsertForm = reinterpret_cast<int(__thiscall*)(void* host, void* project, int index)>(ide_version::Moved(0x50EA70));
 // 新建事件子程序，没有窗口程序集时先建一个。名义上要一个编辑器对象，实际只读窗口和工程两个字段。
-const auto AddEvent = reinterpret_cast<void(__thiscall*)(entries::PageView*, std::uint32_t id, int event)>(0x5107E0);
-const auto CloseEditors = reinterpret_cast<void(__thiscall*)(void* host, int type, void* object)>(0x409950);
+const auto AddEvent = reinterpret_cast<void(__thiscall*)(entries::PageView*, std::uint32_t id, int event)>(ide_version::Moved(0x5107E0));
+const auto CloseEditors = reinterpret_cast<void(__thiscall*)(void* host, int type, void* object)>(ide_version::Moved(0x409950));
 const auto RecordRemoval =
-    reinterpret_cast<void(__thiscall*)(void* host, void* project, PageType type, std::uint32_t id)>(0x50E210);
-const auto DeleteFormObject = reinterpret_cast<void(__thiscall*)(void* table, std::uint32_t id, int keep_name)>(0x4E9E60);
+    reinterpret_cast<void(__thiscall*)(void* host, void* project, PageType type, std::uint32_t id)>(ide_version::Moved(0x50E210));
+const auto DeleteFormObject = reinterpret_cast<void(__thiscall*)(void* table, std::uint32_t id, int keep_name)>(ide_version::Moved(0x4E9E60));
 // 放弃还没提交的撤销事务，只丢掉记录，不还原数据。
-const auto AbandonUndo = reinterpret_cast<void(__thiscall*)(void* undo)>(0x50BF00);
-const auto RefreshTitles = reinterpret_cast<void(__thiscall*)(void* host)>(0x46DA10);
+const auto AbandonUndo = reinterpret_cast<void(__thiscall*)(void* undo)>(ide_version::Moved(0x50BF00));
+const auto RefreshTitles = reinterpret_cast<void(__thiscall*)(void* host)>(ide_version::Moved(0x46DA10));
 
 constexpr std::uintptr_t kMainFrame = 0x67602C;
 constexpr std::size_t kPropertyPane = 0x594;     // 主框架里的属性表窗口对象
@@ -103,7 +103,7 @@ constexpr std::size_t kNextControlId = 0x98;     // 设计器：下一个活动�
 constexpr std::size_t kFormSelected = 0x78;      // 设计器：选中了窗口自己
 constexpr std::size_t kSelection = 0x7C;         // 设计器：选中的组件编号，缓冲区
 constexpr std::size_t kPendingUndo = 0x20;       // 撤销对象里还没提交的记录
-constexpr std::size_t kIdCounter = 0x1F0;        // 工程里已经用掉的编号
+const std::size_t kIdCounter = ide_version::ProjectField(0x1F0);        // 工程里已经用掉的编号
 constexpr std::size_t kAssemblyForm = 0x40;      // 程序集：对应的窗口
 constexpr std::uintptr_t kDefaultFormWidth = 0x6755A4;
 constexpr std::uintptr_t kDefaultFormHeight = 0x6755A8;
@@ -150,9 +150,11 @@ const Signature kSignatures[] = {
 
 void CheckEntries() {
     for (const Signature& signature : kSignatures) {
+        const bool moved = ide_version::Current() != ide_version::Id::k595;
+        const bool changed = moved && !entries::Unchanged(signature.address);  // 上面的机器码是 5.95 的
         const auto* code = reinterpret_cast<const char*>(signature.address);
         for (std::size_t i = 0; i < signature.mask.size(); ++i) {
-            if (signature.mask[i] == 'x' && code[i] != signature.bytes[i]) {
+            if (moved ? changed : signature.mask[i] == 'x' && code[i] != signature.bytes[i]) {
                 char message[140];
                 std::snprintf(message, sizeof(message), "内部入口 0x%08X 和预期不同，可能被其他插件改过，不能修改窗口",
                               static_cast<unsigned>(signature.address));
@@ -535,14 +537,59 @@ std::vector<TouchedItem> ItemsInNextStep(bool undo) {
 // 撤销和重做由 IDE 执行，它会销毁和重新创建活动组件，所以前后要用 KeptUnits。挂在改记录的那两个函数上：
 // 改好记录以后，它们的调用者才刷新设计器。
 using StepRecords = int(__fastcall*)(void* undo, void*, void* change, char* context, entries::Buffer* view);
-StepRecords undo_records = reinterpret_cast<StepRecords>(0x50C190);
-StepRecords redo_records = reinterpret_cast<StepRecords>(0x50C2C0);
+StepRecords undo_records = reinterpret_cast<StepRecords>(ide_version::Moved(0x50C190));
+StepRecords redo_records = reinterpret_cast<StepRecords>(ide_version::Moved(0x50C2C0));
+
+// 撤销和重做可能删掉正选中的组件。同一步里菜单也变了时，窗口大小一变设计器就在 IDE 的撤销函数里马上重画，那时组件的记录已经
+// 没了，选中的组件却还没有更新，画选框时会用到空的记录而崩溃，例如一步里加了选择夹（加好后是选中的）和菜单，然后撤销。
+// 所以这一步涉及的组件先不选中，做完再把还在的选回来。
+class PausedSelection {
+public:
+    PausedSelection(void* form, const std::vector<TouchedItem>& touched) : designer_(DesignerOf(form)) {
+        if (!designer_) {
+            return;
+        }
+        const auto& selection = Field<entries::Buffer>(designer_, kSelection);
+        const auto* const ids = reinterpret_cast<const std::uint32_t*>(selection.data);
+        selected_.assign(ids, ids + selection.length / sizeof(std::uint32_t));
+        std::vector<std::uint32_t> rest = selected_;
+        paused_ = std::erase_if(rest, [&](std::uint32_t id) { return std::ranges::find(touched, id, &TouchedItem::id) != touched.end(); }) > 0;
+        if (paused_) {
+            Select(rest);
+        }
+    }
+    // form 是撤销以后的同一个窗口，没有了就是空的。
+    void Resume(const void* form) {
+        if (!paused_ || !form || DesignerOf(form) != designer_) {
+            return;
+        }
+        const FormRecords records(form);
+        std::erase_if(selected_, [&](std::uint32_t id) {
+            return std::find(records.ids, records.ids + records.count, id) == records.ids + records.count;
+        });
+        Select(selected_);
+    }
+
+private:
+    void Select(const std::vector<std::uint32_t>& ids) const {
+        auto& selection = Field<entries::Buffer>(designer_, kSelection);
+        entries::FreeBuffer(&selection);
+        entries::AppendBuffer(&selection, ids.data(), static_cast<int>(ids.size() * sizeof(std::uint32_t)));
+        Field<int>(designer_, kFormSelected) = ids.empty();
+    }
+
+    void* const designer_;
+    std::vector<std::uint32_t> selected_;
+    bool paused_ = false;
+};
 
 int Step(bool undo, void* log, void* change, char* context, entries::Buffer* view) {
     std::list<KeptUnits> kept;
+    std::list<std::pair<std::uint32_t, PausedSelection>> paused;
     guard::Run([&] {
         std::set<std::uint32_t> forms;
-        for (const TouchedItem& item : ItemsInNextStep(undo)) {
+        const std::vector<TouchedItem> touched = ItemsInNextStep(undo);
+        for (const TouchedItem& item : touched) {
             void* const form = FormObject(item.form);
             if (!form) {
                 continue;
@@ -557,9 +604,16 @@ int Step(bool undo, void* log, void* change, char* context, entries::Buffer* vie
         }
         for (const std::uint32_t id : forms) {
             kept.emplace_back(FormObject(id), id);
+            paused.emplace_back(std::piecewise_construct, std::forward_as_tuple(id),
+                                std::forward_as_tuple(FormObject(id), touched));
         }
     });
     const int done = (undo ? undo_records : redo_records)(log, nullptr, change, context, view);
+    guard::Run([&] {
+        for (auto& [id, selection] : paused) {
+            selection.Resume(FormObject(id));
+        }
+    });
     for (KeptUnits& units : kept) {
         guard::Run([&] { units.PutBack(context); });
     }

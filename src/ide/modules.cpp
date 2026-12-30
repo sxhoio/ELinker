@@ -26,8 +26,8 @@ namespace {
 
 using namespace project::access;
 
-constexpr std::size_t kModules = 0x1B8;
-constexpr std::size_t kModuleCount = 0x1BC;
+const std::size_t kModules = ide_version::ProjectField(0x1B8);
+const std::size_t kModuleCount = ide_version::ProjectField(0x1BC);
 constexpr std::size_t kProjectLibraryNames = 0x98;  // 工程引用的支持库：文本指针数组，后面是个数
 constexpr std::size_t kProjectLibraryInfos = 0xAC;  // 同样的顺序，LIB_INFO* 数组和个数，没加载的是空指针
 constexpr std::size_t kStarts = 0x130;
@@ -181,7 +181,7 @@ BOOL WINAPI Silencer::OnPostMessageA(HWND window, UINT message, WPARAM wparam, L
     Silencer* const silencer = Current();
     if (silencer && message == WM_COMMAND && wparam == kShowPendingMessage && window == ide::MainWindow()) {
         silencer->refused = true;
-        silencer->prompts.push_back(std::string(Text(reinterpret_cast<const void*>(kPendingMessage), 0)));
+        silencer->prompts.push_back(std::string(Text(reinterpret_cast<const void*>(ide_version::Moved(kPendingMessage)), 0)));
         return TRUE;
     }
     return real_post_message_a(window, message, wparam, lparam);

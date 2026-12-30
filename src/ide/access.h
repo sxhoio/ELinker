@@ -8,15 +8,17 @@
 #include <utility>
 
 #include "ide/guard.h"
+#include "ide/ide_version.h"
 #include "ide/project.h"
 
 // src/ide 内部共用：读取 IDE 的数据，保护对 IDE 的调用。只能在主线程使用。
 //
 namespace project::access {
 
+// address 是 5.95 的地址。
 template <class T>
 T& At(std::uintptr_t address) {
-    return *reinterpret_cast<T*>(address);
+    return *reinterpret_cast<T*>(ide_version::Moved(address));
 }
 
 template <class T>
@@ -24,27 +26,27 @@ T& Field(const void* object, std::size_t offset) {
     return *reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(object) + offset);
 }
 
-void* const kHost = reinterpret_cast<void*>(0x6756E0);
-void* const kProject = reinterpret_cast<void*>(0x6757A0);
+void* const kHost = reinterpret_cast<void*>(ide_version::Moved(0x6756E0));
+void* const kProject = reinterpret_cast<void*>(ide_version::Moved(0x6757A0));
 
 // 工程对象里的偏移。解析文本得到的“文本包”是同一个类，偏移相同。
 constexpr std::size_t kFileType = 0x10;       // 1 = 普通源程序
 constexpr std::size_t kLibraries = 0xF8;      // 字符串数组
-constexpr std::size_t kLooseBlocks = 0x1F4;   // 仅文本包：没有归属的语句块，指针数组
-constexpr std::size_t kDataTypes = 0x228;     // 对象表
-constexpr std::size_t kGlobalVars = 0x244;    // 记录集合
-constexpr std::size_t kSubs = 0x264;          // 对象表
-constexpr std::size_t kAssemblies = 0x280;    // 对象表
-constexpr std::size_t kDllCommands = 0x29C;   // 对象表
-constexpr std::size_t kForms = 0x2B8;         // 对象表
-constexpr std::size_t kConstants = 0x2D4;     // 记录集合
-constexpr std::size_t kFlags = 0x338;         // 位 0 = 有工程
-constexpr std::size_t kPath = 0x33C;
-constexpr std::size_t kPassword = 0x348;
-constexpr std::size_t kDebugState = 0x350;    // 0 = 没有调试
-constexpr std::size_t kReadOnly = 0x354;      // 1 = 只读
-constexpr std::size_t kForceModified = 0x358;
-constexpr std::size_t kSavedUndoPosition = 0x35C;
+inline const std::size_t kLooseBlocks = ide_version::ProjectField(0x1F4);   // 仅文本包：没有归属的语句块，指针数组
+inline const std::size_t kDataTypes = ide_version::ProjectField(0x228);     // 对象表
+inline const std::size_t kGlobalVars = ide_version::ProjectField(0x244);    // 记录集合
+inline const std::size_t kSubs = ide_version::ProjectField(0x264);          // 对象表
+inline const std::size_t kAssemblies = ide_version::ProjectField(0x280);    // 对象表
+inline const std::size_t kDllCommands = ide_version::ProjectField(0x29C);   // 对象表
+inline const std::size_t kForms = ide_version::ProjectField(0x2B8);         // 对象表
+inline const std::size_t kConstants = ide_version::ProjectField(0x2D4);     // 记录集合
+inline const std::size_t kFlags = ide_version::ProjectField(0x338);         // 位 0 = 有工程
+inline const std::size_t kPath = ide_version::ProjectField(0x33C);
+inline const std::size_t kPassword = ide_version::ProjectField(0x348);
+inline const std::size_t kDebugState = ide_version::ProjectField(0x350);    // 0 = 没有调试
+inline const std::size_t kReadOnly = ide_version::ProjectField(0x354);      // 1 = 只读
+inline const std::size_t kForceModified = ide_version::ProjectField(0x358);
+inline const std::size_t kSavedUndoPosition = ide_version::ProjectField(0x35C);
 
 constexpr std::uintptr_t kParsing = 0x682660;          // 1 = IDE 正在解析文本
 constexpr std::uintptr_t kQuiet = 0x676194;            // 1 = IDE 正在安静地检查语句：不提示错误，有几个相符时也不弹框，取第一个

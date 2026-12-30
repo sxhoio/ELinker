@@ -62,13 +62,13 @@ int RowCount(void* editor) {
 
 // 把缓冲区里从 offset 起的 old_size 字节换成 data，并记入撤销。用在子程序的代码上，撤销和重做时 IDE 会自己重建索引。
 const auto ReplaceBytes = reinterpret_cast<void(__thiscall*)(entries::Buffer* code, int offset, int old_size, const void* data,
-                                                             int size, std::uint32_t sub_id)>(0x50C440);
+                                                             int size, std::uint32_t sub_id)>(ide_version::Moved(0x50C440));
 // 代码里一个单元的字节数：语句的全部数据，或者 1 字节的标记。
-const auto GetUnitSize = reinterpret_cast<int(__stdcall*)(const char* unit)>(0x4EE210);
+const auto GetUnitSize = reinterpret_cast<int(__stdcall*)(const char* unit)>(ide_version::Moved(0x4EE210));
 // 内容变了以后重算布局并重画，all 为 1 时其他打开着的页也重画。
-const auto RefreshEditor = reinterpret_cast<int(__thiscall*)(void* editor, int all, int now)>(0x4CA1A0);
+const auto RefreshEditor = reinterpret_cast<int(__thiscall*)(void* editor, int all, int now)>(ide_version::Moved(0x4CA1A0));
 // 从缓冲区里去掉一段，剩下的往前移。
-const auto RemoveBytes = reinterpret_cast<int(__thiscall*)(entries::Buffer*, int offset, int size)>(0x4922F0);
+const auto RemoveBytes = reinterpret_cast<int(__thiscall*)(entries::Buffer*, int offset, int size)>(ide_version::Moved(0x4922F0));
 
 struct Signature {
     std::uintptr_t address;
@@ -87,7 +87,11 @@ const Signature kSignatures[] = {
 // 第一个和预期不同的入口，都一致时为 0。
 std::uintptr_t ChangedEntry() {
     for (const Signature& signature : kSignatures) {
-        if (std::memcmp(reinterpret_cast<const void*>(signature.address), signature.bytes.data(), signature.bytes.size()) != 0) {
+        const bool same = ide_version::Current() != ide_version::Id::k595  // 上面的机器码是 5.95 的
+                              ? entries::Unchanged(signature.address)
+                              : std::memcmp(reinterpret_cast<const void*>(signature.address), signature.bytes.data(),
+                                            signature.bytes.size()) == 0;
+        if (!same) {
             return signature.address;
         }
     }

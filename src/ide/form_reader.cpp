@@ -19,7 +19,7 @@ namespace {
 // 得到的是组件在窗口里的位置和事件号，前两个输出用不着，传空。
 const auto MatchEvent =
     reinterpret_cast<const void*(__thiscall*)(const void* sub, void*, void*, int* event, std::uint32_t* index,
-                                              const void* assembly, const void* form)>(0x4EF050);
+                                              const void* assembly, const void* form)>(ide_version::Moved(0x4EF050));
 
 constexpr std::size_t kRecordName = 24;             // 组件名称在记录里的位置
 constexpr std::uintptr_t kCommonEvents = 0x66DDA8;  // EVENT_INFO 数组，所有可视组件都有的事件
@@ -28,7 +28,10 @@ constexpr std::uintptr_t kCommonEventCount = 0x66DE98;
 void CheckEntry() {
     // 防止入口被别的插件改过。第一次用到时 Enable 已经核对过，这里防的是后来才改的。
     constexpr char kCode[] = "\x6A\xFF\x68\xA0\x12\x5F\x00\x64\xA1\x00\x00\x00\x00\x50\x64\x89\x25";
-    if (std::memcmp(reinterpret_cast<const void*>(MatchEvent), kCode, sizeof(kCode) - 1) != 0) {
+    const bool same = ide_version::Current() != ide_version::Id::k595
+                          ? entries::Unchanged(0x4EF050)
+                          : std::memcmp(reinterpret_cast<const void*>(MatchEvent), kCode, sizeof(kCode) - 1) == 0;
+    if (!same) {
         throw Error(Reason::kDisabled, "内部入口 0x004EF050 和预期不同，可能被其他插件改过，不能读取窗口");
     }
 }
@@ -48,7 +51,7 @@ std::string EventName(std::uint32_t type, int event) {
     if (event < 0) {
         const int index = -event - 1;
         return index < At<int>(kCommonEventCount)
-                   ? LibraryText(reinterpret_cast<const EVENT_INFO*>(kCommonEvents)[index].m_szName)
+                   ? LibraryText(reinterpret_cast<const EVENT_INFO*>(ide_version::Moved(kCommonEvents))[index].m_szName)
                    : std::string();
     }
     const LIB_DATA_TYPE_INFO* info = FindComponentType(type);

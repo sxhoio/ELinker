@@ -34,6 +34,12 @@
 ctest --test-dir build\debug --output-on-failure
 ```
 
+改了 `src\ide\ide_version.cpp`（5.93 的地址表）以后，用真的 `e.exe` 逐处核对，不用打开 IDE：
+
+```powershell
+build\debug\ide_version_test.exe src "C:\易语言5.93\e.exe"
+```
+
 使用 clangd 检查单个源文件（需先编译一次 Debug 生成编译数据库）：
 
 ```powershell

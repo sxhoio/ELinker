@@ -14,12 +14,12 @@ namespace output_hook {
 namespace {
 
 // 向输出窗口追加文本；text 为空表示清空，newline 非空时保证以换行结尾。
-auto real_append = reinterpret_cast<void(__thiscall*)(void* host, const char* text, const char* newline)>(0x473EC0);
+auto real_append = reinterpret_cast<void(__thiscall*)(void* host, const char* text, const char* newline)>(ide_version::Moved(0x473EC0));
 
 constexpr std::size_t kJumpSize = 5;
-const entries::Entry kEntry{"输出一行", reinterpret_cast<const void*>(real_append),
+const entries::Entry kEntry = entries::ForThisIde({"输出一行", reinterpret_cast<const void*>(real_append),
                             "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 08 53 56 57 8B F9 B8 01 00 "
-                            "00 00 39 87 04 0A 00 00", kJumpSize, 16};
+                            "00 00 39 87 04 0A 00 00", kJumpSize, 16});
 
 bool g_kept = false;
 std::array<unsigned char, 38> g_rest;  // 常驻时，我们的跳转后面、特征码管到的内容

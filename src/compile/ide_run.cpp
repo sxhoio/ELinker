@@ -36,7 +36,7 @@ namespace {
 
 template <class T>
 T& At(std::uintptr_t address) {
-    return *reinterpret_cast<T*>(address);
+    return *reinterpret_cast<T*>(ide_version::Moved(address));
 }
 
 template <class T>
@@ -60,13 +60,13 @@ constexpr std::size_t kCaretRow = 0x74;            // 编辑器的光标行
 struct CString {
     char* data;
 };
-const auto CopyString = reinterpret_cast<void(__thiscall*)(CString* self, const CString* source)>(0x5BC196);
-const auto AssignString = reinterpret_cast<void(__thiscall*)(CString* self, const CString* source)>(0x5BC55A);
-const auto SetString = reinterpret_cast<void(__thiscall*)(CString* self, const char* text)>(0x5BC5AA);
-const auto DestroyString = reinterpret_cast<void(__thiscall*)(CString* self)>(0x5BC421);
+const auto CopyString = reinterpret_cast<void(__thiscall*)(CString* self, const CString* source)>(ide_version::Moved(0x5BC196));
+const auto AssignString = reinterpret_cast<void(__thiscall*)(CString* self, const CString* source)>(ide_version::Moved(0x5BC55A));
+const auto SetString = reinterpret_cast<void(__thiscall*)(CString* self, const char* text)>(ide_version::Moved(0x5BC5AA));
+const auto DestroyString = reinterpret_cast<void(__thiscall*)(CString* self)>(ide_version::Moved(0x5BC421));
 
 // 把编辑器的光标移到第 sub 个子程序的 row 行。IDE 报错时用它定位，此时页面已经打开并激活。
-auto real_go_to = reinterpret_cast<int(__thiscall*)(void* editor, int sub, int row, int column, int by_command)>(0x4D0FE0);
+auto real_go_to = reinterpret_cast<int(__thiscall*)(void* editor, int sub, int row, int column, int by_command)>(ide_version::Moved(0x4D0FE0));
 // 编译以前逐条检查还是原文的语句。
 auto real_check_text = entries::CheckText;
 auto real_message_box_a = MessageBoxA;
@@ -100,10 +100,12 @@ void CheckEntries() {
     };
     for (const Entry& entry : kEntries) {
         constexpr int kJumpSize = 5;
-        require(entries::Compare({"", reinterpret_cast<const void*>(entry.address), entry.code, kJumpSize}) == std::string_view::npos,
-                entry.address);
+        const std::uintptr_t address = ide_version::Moved(entry.address);
+        require(entries::Compare(entries::ForThisIde({"", reinterpret_cast<const void*>(address), entry.code, kJumpSize})) ==
+                    std::string_view::npos,
+                address);
     }
-    require(output_hook::Verify(), 0x473EC0);  // 它可能被我们自己一直挂着，要另外核对
+    require(output_hook::Verify(), ide_version::Moved(0x473EC0));  // 它可能被我们自己一直挂着，要另外核对
 }
 
 // ---------------------------------------------------------------- 类型和功能号

@@ -24,6 +24,11 @@ constexpr std::size_t kWindowHandle = 0x1C;  // 支持库返回的组件是 CWnd
 // 数据源、数据列这几种，lib2.h 只在注释里提到，没有给出宏。值都是文本。
 constexpr short kFirstDatabaseText = 1018;
 constexpr short kLastDatabaseText = 1022;
+constexpr short kDataSourceName = 1018;    // 值是同一个窗口里组件的名称
+constexpr short kDataProviderName = 1019;
+// lib2.h 里没有的组件类型标志，核心库自己靠它们认出数据源和数据提供者。
+constexpr DWORD kIsDataSource = 1 << 18;
+constexpr DWORD kIsDataProvider = 1 << 19;
 
 // 以空串结尾的若干个字符串。
 std::vector<std::string> Choices(const char* text) {
@@ -83,10 +88,26 @@ std::uint32_t UnusedId() {
 std::set<HWND> g_hosted;  // 现在的全部临时组件。组件只在主线程创建，问的也是主线程
 
 using IsComponent = BOOL(__thiscall*)(void* host, HWND window);
-IsComponent is_component = reinterpret_cast<IsComponent>(0x475C60);  // NAS_IS_EWIN 的实现，在全部窗口的记录里找活动组件
+IsComponent is_component = reinterpret_cast<IsComponent>(ide_version::Moved(0x475C60));  // NAS_IS_EWIN 的实现，在全部窗口的记录里找活动组件
 
 BOOL __fastcall OnIsComponent(void* host, void*, HWND window) {
     return g_hosted.contains(window) || is_component(host, window);
+}
+
+// 核心库创建、销毁和数据有关的组件（表格、数据源、数据提供者……）时，会按窗口编号逐个找窗口里的数据提供者，直接使用记录里的
+// 活动组件指针，不检查是不是空的。设计器没有开着这个窗口时都是空的，会在窗口过程里崩溃，guard::Run 拦不住，整个 IDE 退出
+// （实测：5.93 自带的核心库，表格绑定数据源、数据源绑定通用提供者）。
+bool FollowsData(const LIB_DATA_TYPE_INFO& type) {
+    if (type.m_dwState & (kIsDataSource | kIsDataProvider)) {
+        return true;
+    }
+    for (int i = 0; type.m_pPropertyBegin && i < std::min(type.m_nPropertyCount, kMaxProperties); ++i) {
+        const short kind = type.m_pPropertyBegin[i].m_shtType;
+        if (kind == kDataSourceName || kind == kDataProviderName) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -181,6 +202,12 @@ HUNIT Host::Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::u
     }
     if (!window_ || !create) {
         return 0;
+    }
+    if (form != 0 && FollowsData(type)) {
+        const void* const object = access::FindForm({PageType::kForm, form});
+        if (!object || !access::DesignerOpen(object)) {
+            form = 0;  // 找不到窗口它就不再往下找
+        }
     }
     // 支持库不会修改这份数据，参数只是没写 const。
     auto* const bytes = data.empty() ? nullptr : reinterpret_cast<LPBYTE>(const_cast<char*>(data.data()));

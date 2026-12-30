@@ -38,7 +38,7 @@ SaveTarget CheckSavable() {
 
 SaveOutcome Save(const SaveTarget& target) {
     constexpr int kSaveFile = 0x03010004;  // FN_SAVE_FILE，菜单“保存”用的也是它
-    void* const errors = reinterpret_cast<void*>(0x6761A0);
+    void* const errors = reinterpret_cast<void*>(ide_version::Moved(0x6761A0));
     constexpr std::size_t kErrorCount = 0x08;
     const SaveTarget now = CheckSavable();
     if (now.identity != target.identity || now.path != target.path) {

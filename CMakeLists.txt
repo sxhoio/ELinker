@@ -79,6 +79,7 @@ add_library(core STATIC
     src/ide/form_values.cpp
     src/ide/gbk.cpp
     src/ide/guard.cpp
+    src/ide/ide_version.cpp
     src/ide/modules.cpp
     src/ide/output_hook.cpp
     src/ide/page_manager.cpp
@@ -160,6 +161,11 @@ endforeach()
 # 这两个测试要拦住系统函数，装成没有这些功能的旧系统。
 target_link_libraries(line_regex_test PRIVATE detours)
 add_test(NAME line_regex_without_icu COMMAND line_regex_test --no-icu)
+
+# 源码里写死的主程序地址，在别的版本的换算表里都要有。
+add_executable(ide_version_test tests/ide_version_test.cpp)
+target_link_libraries(ide_version_test PRIVATE core)
+add_test(NAME ide_version COMMAND ide_version_test "${CMAKE_SOURCE_DIR}/src")
 
 # 工具清单、参数和 AI 用法说明要和文档一致。
 add_executable(tools_list_test tests/tools_list_test.cpp)

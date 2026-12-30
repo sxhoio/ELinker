@@ -28,22 +28,22 @@ struct Collection {
 };
 static_assert(sizeof(Collection) == 0x20);
 
-void* const kCollectionVtable = reinterpret_cast<void*>(0x5F7B8C);
+void* const kCollectionVtable = reinterpret_cast<void*>(ide_version::Moved(0x5F7B8C));
 
 // 把“将要插入”“将要删除”记入撤销。
 const auto RecordInsertion =
-    reinterpret_cast<void(__thiscall*)(void* host, int opcode, int index, const Collection*, int first, int count)>(0x50F370);
+    reinterpret_cast<void(__thiscall*)(void* host, int opcode, int index, const Collection*, int first, int count)>(ide_version::Moved(0x50F370));
 const auto RecordRemoval =
-    reinterpret_cast<void(__thiscall*)(void* host, void* project, PageType type, std::uint32_t id)>(0x50E210);
+    reinterpret_cast<void(__thiscall*)(void* host, void* project, PageType type, std::uint32_t id)>(ide_version::Moved(0x50E210));
 // 把 source 的 count 条记录插到 index 前面，编号不变。
 const auto InsertRecords =
-    reinterpret_cast<void(__thiscall*)(Collection*, int index, const Collection* source, int first, int count)>(0x4E7220);
-const auto RemoveRecords = reinterpret_cast<void(__thiscall*)(Collection*, int first, int last)>(0x4E6D80);
+    reinterpret_cast<void(__thiscall*)(Collection*, int index, const Collection* source, int first, int count)>(ide_version::Moved(0x4E7220));
+const auto RemoveRecords = reinterpret_cast<void(__thiscall*)(Collection*, int first, int last)>(ide_version::Moved(0x4E6D80));
 // 让打开着的页重算布局并重画，代码页里显示的常量名称也会更新。
-const auto RefreshEditors = reinterpret_cast<void(__thiscall*)(void* host, int, void*, int, int)>(0x4097E0);
+const auto RefreshEditors = reinterpret_cast<void(__thiscall*)(void* host, int, void*, int, int)>(ide_version::Moved(0x4097E0));
 
 constexpr int kInsertOpcode = 0x133;
-constexpr std::size_t kIdCounter = 0x1F0;  // 工程里已经用掉的编号
+const std::size_t kIdCounter = ide_version::ProjectField(0x1F0);  // 工程里已经用掉的编号
 
 struct Signature {
     std::uintptr_t address;
@@ -62,9 +62,11 @@ const Signature kSignatures[] = {
 
 void CheckSignatures() {
     for (const Signature& signature : kSignatures) {
+        const bool moved = ide_version::Current() != ide_version::Id::k595;
+        const bool changed = moved && !entries::Unchanged(signature.address);  // 上面的机器码是 5.95 的
         const auto* code = reinterpret_cast<const char*>(signature.address);
         for (std::size_t i = 0; i < signature.bytes.size(); ++i) {
-            if (signature.mask[i] == 'x' && code[i] != signature.bytes[i]) {
+            if (moved ? changed : signature.mask[i] == 'x' && code[i] != signature.bytes[i]) {
                 char message[140];
                 std::snprintf(message, sizeof(message), "内部入口 0x%08X 和预期不同，可能被其他插件改过，不能修改常量和资源",
                               static_cast<unsigned>(signature.address));

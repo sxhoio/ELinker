@@ -55,6 +55,7 @@ public:
     // id 是组件编号，一般不要给：这时每次用一个工程里没有的。有的支持库按窗口和组件的编号记着它创建过的组件，再用同样的编号创建，
     // 就当成 IDE 在重新创建那一个，会关掉原来的窗口。例如“扩展界面支持库一”，用真的编号创建临时组件，设计器里的那个就没了，
     // IDE 接着刷新设计器时崩溃。窗口编号要给真的：核心库按它找“数据源”指的组件。
+    // 设计器没有开着那个窗口时不能找，Create 会自己换成 0。
     HUNIT Create(const LIB_DATA_TYPE_INFO& type, std::string_view data, std::uint32_t form, int width, int height,
                  std::uint32_t id = 0);
     // 照设计器打开窗口时的做法，把 Create 创建的组件摆成上下级：先都创建好，再 Nest，最后按创建的先后各 Settle 一次。

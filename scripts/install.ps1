@@ -1,6 +1,6 @@
 ﻿<#
 把 ELinker.fne 装进易语言并勾选启用；-Uninstall 移除；-DryRun 只显示会做什么。
-启用列表是 HKCU\Software\FlySky\E\EInf40\SaveStr40 里 7 组字符串中的第 5 组。
+启用列表是 HKCU\Software\FlySky\E\EInf40\SaveStr40 里几组字符串中的第 5 组：5.95 有 7 组，5.93 的补丁版有 6 组。
 #>
 [CmdletBinding()]
 param(
@@ -25,6 +25,7 @@ $ErrorActionPreference = 'Stop'
 
 $LibraryName = 'ELinker'
 $LibraryGroup = 4                                   # 启用的支持库名称在这一组
+$GroupCounts = 6, 7
 $TestLock = $env:ELINKER_TEST_LOCK
 $ProjectDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $Windows = if ($WindowsVersion) { [Version]$WindowsVersion } else { [Environment]::OSVersion.Version }
@@ -84,13 +85,15 @@ function Invoke-Crypt([byte[]]$Data, [int]$Size) {
 
 function ConvertFrom-LibraryValue([byte[]]$Raw) {
     $bad = '支持库启用列表的格式和预期不同，没有改动它。'
-    if ($Raw.Length -lt 12 -or [BitConverter]::ToInt32($Raw, 4) -ne $Raw.Length -or [BitConverter]::ToInt32($Raw, 8) -ne 7) { throw $bad }
+    if ($Raw.Length -lt 12 -or [BitConverter]::ToInt32($Raw, 4) -ne $Raw.Length) { throw $bad }
+    $groupCount = [BitConverter]::ToInt32($Raw, 8)
+    if ($GroupCounts -notcontains $groupCount) { throw $bad }
     $body = New-Object byte[] ($Raw.Length - 12)
     [Array]::Copy($Raw, 12, $body, 0, $body.Length)
     $data = Invoke-Crypt $body $Raw.Length
     $pos = 0
     $groups = New-Object 'System.Collections.Generic.List[object]'
-    for ($g = 0; $g -lt 7; $g++) {
+    for ($g = 0; $g -lt $groupCount; $g++) {
         if ($pos + 4 -gt $data.Length) { throw $bad }
         $count = [BitConverter]::ToInt32($data, $pos); $pos += 4
         $group = New-Object System.Collections.ArrayList
@@ -105,7 +108,7 @@ function ConvertFrom-LibraryValue([byte[]]$Raw) {
         $groups.Add($group)
     }
     if ($pos -ne $data.Length) { throw $bad }
-    for ($g = 0; $g -lt 7; $g++) {
+    for ($g = 0; $g -lt $groupCount; $g++) {
         if ($g -ne $LibraryGroup -and @($groups[$g] | Where-Object { $Latin1.GetString($_) -ieq 'spec' }).Count) { throw $bad }
     }
     @{ Version = [BitConverter]::ToInt32($Raw, 0); Groups = $groups }
@@ -123,7 +126,7 @@ function ConvertTo-LibraryValue($List) {
     $result = New-Object byte[] $size
     [Array]::Copy([BitConverter]::GetBytes([int]$List.Version), 0, $result, 0, 4)
     [Array]::Copy([BitConverter]::GetBytes([int]$size), 0, $result, 4, 4)
-    [Array]::Copy([BitConverter]::GetBytes([int]7), 0, $result, 8, 4)
+    [Array]::Copy([BitConverter]::GetBytes([int]$List.Groups.Count), 0, $result, 8, 4)
     [Array]::Copy((Invoke-Crypt $body $size), 0, $result, 12, $body.Length)
     , $result
 }

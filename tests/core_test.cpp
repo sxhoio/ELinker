@@ -56,6 +56,10 @@ void TestTitle() {
     CHECK(parse(LR"(易语言 - \\nas\share\b.e [无编译条件] - Windows动态链接库)") == LR"(\\nas\share\b.e)");
     CHECK(parse(L"易语言-加密狗版 - Windows窗口程序 - [起始页]") == L"-");
     CHECK(parse(L"") == L"-");
+    // 老版本没有编译条件
+    CHECK(parse(LR"(易语言-加密狗版 - D:\工程\a.e - Windows窗口程序 - [窗口: 窗口1])") == LR"(D:\工程\a.e)");
+    CHECK(parse(LR"(易语言 [正在运行] - D:\工程\a.e - Windows窗口程序)") == LR"(D:\工程\a.e)");
+    CHECK(parse(LR"(易语言 - D:\a [v1] - b\c.e - Windows动态链接库 - [常量数据表])") == LR"(D:\a [v1] - b\c.e)");
     // 只有一种切法时不查文件：可能在连不上的网络盘上。有几种切法、又都不存在时，不猜。
     int checks = 0;
     const auto count = [&](const std::wstring& title) {

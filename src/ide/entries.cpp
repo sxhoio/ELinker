@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -19,11 +21,11 @@ const void* Address(Function function) {
 }
 
 const void* At(std::uintptr_t address) {
-    return reinterpret_cast<const void*>(address);
+    return reinterpret_cast<const void*>(ide_version::Moved(address));
 }
 
 // 能不能用只看这张表，不看主程序文件的哈希：加密狗版、学习版的文件各不相同，我们用到的地方一样就能用。
-// 所以源码里新写一个主程序的地址，必须同时加到这里。只取和我们有关的字节；绝对地址和跳转距离一般不比较，
+// 所以源码里新写一个主程序的地址，必须同时加到这里和 ide_version.cpp 的表里，这里写 5.95 的机器码。只取和我们有关的字节；绝对地址和跳转距离一般不比较，
 // 除非要靠它确认数据的位置，或者区分开头相同的两个函数。
 
 // 检查语句时补丁会改写文字的两处，见 WithOriginalCheck。
@@ -54,7 +56,7 @@ const Entry kEntries[] = {
     {"取语句长度", Address(GetStatementSize),
      "56 8B 74 24 08 8A 06 50 E8 ?? ?? ?? ?? 83 C4 04 85 C0 75 07 B8 01 00 00 00 5E C3 57 8D 7E 01", 5},
     {"检查名称", Address(IsValidName), "8B 44 24 08 53 8B 5C 24 08 55 56 57 85 C0 74 02 89 18", 5},
-    {"查找数据类型", Address(FindType),
+    {"查找数据类型", Address(FindTypeEntry),
      "83 EC 0C 53 8B 5C 24 14 55 56 57 8B E9 53 89 6C 24 1C E8 ?? ?? ?? ?? 83 C4 04 83 F8 01 0F 84", 8},
     {"查工程类型", At(0x4670C0), "53 56 57 8B D9 E8 ?? ?? ?? ?? 8B F0 85 F6 74 34 8B 7C 24 10", 5},
     {"能不能有窗口", At(0x467110), "6A 00 E8 A9 FF FF FF C3", 7},
@@ -108,7 +110,7 @@ const Entry kEntries[] = {
     {"改对象名称", Address(SetObjectName),
      "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 51 A1 ?? ?? ?? ?? 53 55 56 57 89 44 24 10 8B 6C 24 "
      "24 8B 5C 24 2C"},
-    {"改变量名称", Address(SetVarName),
+    {"改变量名称", Address(SetVarNameEntry),
      "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 53 56 8B 74 24 1C 57 8B 7C 24 28 6A 00 6A 00 57 8B "
      "CE E8 ?? ?? ?? ?? 85 C0 0F 84 ?? ?? ?? ?? 8B 16 50 8B CE FF 52 14"},
     {"改失效编号的名称", Address(SetLostName),
@@ -444,7 +446,7 @@ CheckResult Check(std::span<const Entry> entries) {
         result.problem += "e.exe 文件被改过，请换回原版的 e.exe。";
     }
     if (result.problem.empty()) {
-        result.problem = "e.exe 和易语言 5.95 原版不同，可能是别的版本，也可能被改过，请换成 5.95 原版的 e.exe。";
+        result.problem = "e.exe 和 ELinker 支持的易语言 5.95、5.93 都不同，可能是别的版本，也可能被改过，请换成这两个版本的 e.exe。";
     }
     result.problem += "还不行就把这段话发给 ELinker 的作者。不符的有 " + std::to_string(count) + " 处：" + details;
     if (count > kShown) {
@@ -455,17 +457,43 @@ CheckResult Check(std::span<const Entry> entries) {
 
 CheckResult Check() {
     if (GetModuleHandleW(nullptr) != reinterpret_cast<HMODULE>(0x400000)) {
-        return {"主程序没有装在 0x400000，不是易语言 5.95 的 e.exe。请把这段话发给 ELinker 的作者", {}};
+        return {"主程序没有装在 0x400000，不是 ELinker 支持的 e.exe。请把这段话发给 ELinker 的作者", {}};
     }
-    return Check(kEntries);
+    return Check(Table());
 }
 
 std::span<const Entry> Table() {
-    return kEntries;
+    static const auto table = [] {
+        auto copy = std::to_array(kEntries);
+        std::ranges::transform(copy, copy.begin(), ForThisIde);
+        return copy;
+    }();
+    return table;
 }
 
 std::span<const Entry> CheckingCode() {
-    return kCheckingCode;
+    static const auto table = [] {
+        auto copy = std::to_array(kCheckingCode);
+        std::ranges::transform(copy, copy.begin(), ForThisIde);
+        return copy;
+    }();
+    return table;
+}
+
+Entry ForThisIde(Entry entry) {
+    entry.signature = ide_version::MovedCode(reinterpret_cast<std::uintptr_t>(entry.address), entry.signature);
+    return entry;
+}
+
+bool Unchanged(std::uintptr_t address_595) {
+    const void* const address = At(address_595);
+    for (Entry entry : Table()) {
+        if (entry.address == address) {
+            entry.hook_size = 0;
+            return Compare(entry) == std::string_view::npos;
+        }
+    }
+    return false;
 }
 
 bool TakeSwapFailure() {

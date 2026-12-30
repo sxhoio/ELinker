@@ -22,19 +22,19 @@ namespace {
 
 // 把文本包里的程序集和子程序并入工程，并记入撤销。
 const auto MergePackage =
-    reinterpret_cast<void(__thiscall*)(void* host, void* project, entries::Package*, void*, int, int)>(0x4AA570);
+    reinterpret_cast<void(__thiscall*)(void* host, void* project, entries::Package*, void*, int, int)>(ide_version::Moved(0x4AA570));
 // 让打开着的页重算布局并重画。参数是只刷新哪种页，0 表示全部。
-const auto RefreshEditors = reinterpret_cast<void(__thiscall*)(void* host, int, void*, int, int)>(0x4097E0);
+const auto RefreshEditors = reinterpret_cast<void(__thiscall*)(void* host, int, void*, int, int)>(ide_version::Moved(0x4097E0));
 // 程序树等空闲时重建。
-const auto MarkTreeChanged = reinterpret_cast<void(__thiscall*)(void* host)>(0x469AD0);
+const auto MarkTreeChanged = reinterpret_cast<void(__thiscall*)(void* host)>(ide_version::Moved(0x469AD0));
 // 关掉显示某个对象的页，type 为 1 是程序集。
-const auto CloseEditors = reinterpret_cast<void(__thiscall*)(void* host, int type, void* object)>(0x409950);
+const auto CloseEditors = reinterpret_cast<void(__thiscall*)(void* host, int type, void* object)>(ide_version::Moved(0x409950));
 // 改写当前事务开头的视图状态，撤销时 IDE 会用它重新打开这一页。
-const auto SetUndoView = reinterpret_cast<void(__thiscall*)(void* undo, entries::Buffer* view)>(0x50BE10);
+const auto SetUndoView = reinterpret_cast<void(__thiscall*)(void* undo, entries::Buffer* view)>(ide_version::Moved(0x50BE10));
 const auto RecordRemoval =
-    reinterpret_cast<void(__thiscall*)(void* host, void* project, void* assembly, int index, std::uint32_t id)>(0x50EFB0);
+    reinterpret_cast<void(__thiscall*)(void* host, void* project, void* assembly, int index, std::uint32_t id)>(ide_version::Moved(0x50EFB0));
 // 从程序集表里删除一项，连同它的子程序。
-const auto RemoveAssembly = reinterpret_cast<void(__thiscall*)(void* table, std::uint32_t id, int keep_name)>(0x4E9220);
+const auto RemoveAssembly = reinterpret_cast<void(__thiscall*)(void* table, std::uint32_t id, int keep_name)>(ide_version::Moved(0x4E9220));
 
 struct Signature {
     std::uintptr_t address;
@@ -57,9 +57,11 @@ const Signature kSignatures[] = {
 
 void CheckSignatures() {
     for (const Signature& signature : kSignatures) {
+        const bool moved = ide_version::Current() != ide_version::Id::k595;
+        const bool changed = moved && !entries::Unchanged(signature.address);  // 上面的机器码是 5.95 的
         const auto* code = reinterpret_cast<const char*>(signature.address);
         for (std::size_t i = 0; i < signature.bytes.size(); ++i) {
-            if (signature.mask[i] == 'x' && code[i] != signature.bytes[i]) {
+            if (moved ? changed : signature.mask[i] == 'x' && code[i] != signature.bytes[i]) {
                 char message[120];
                 std::snprintf(message, sizeof(message), "内部入口 0x%08X 和预期不同，可能被其他插件改过，不能新建或删除页面",
                               static_cast<unsigned>(signature.address));

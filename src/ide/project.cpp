@@ -168,15 +168,15 @@ void NoteCallStack(void* const* frame) {
     // 主程序是 MFC 写的，会给主线程上新建的每个顶层窗口套一层自己的窗口过程，用 CallWindowProcA 转给原来的。
     // 这一层只是转发，跳过。它和系统内部的函数都有标准栈帧，沿着 EBP 往外走，
     // 再遇到的第一个主程序里的返回地址就说明是谁派发的。
-    constexpr std::uintptr_t kAfterForward = 0x5BE076;   // _AfxActivationWndProc 里 CallWindowProcA 的返回地址
-    constexpr std::uintptr_t kAfterDispatch = 0x5C1917;  // PumpMessage 里 DispatchMessageA 的返回地址
+    static const std::uintptr_t kAfterForward = ide_version::Moved(0x5BE076);   // _AfxActivationWndProc 里 CallWindowProcA 的返回地址
+    static const std::uintptr_t kAfterDispatch = ide_version::Moved(0x5C1917);  // PumpMessage 里 DispatchMessageA 的返回地址
     // 增强补丁把那条 6 个字节的 call 换成了 5 个字节的加一个 nop，它的函数最后直接跳进 DispatchMessageA，栈没有变。
     // 原版的这个地址在指令中间，不会是返回地址。
-    constexpr std::uintptr_t kAfterPatchedDispatch = 0x5C1916;
-    constexpr std::uintptr_t kAfterPump = 0x47DC12;      // Run 里 PumpMessage 的返回地址
+    static const std::uintptr_t kAfterPatchedDispatch = ide_version::Moved(0x5C1916);
+    static const std::uintptr_t kAfterPump = ide_version::Moved(0x47DC12);      // Run 里 PumpMessage 的返回地址
     constexpr int kPumpSlots = 4;  // 两个返回地址相隔：消息参数、保存的 edi、保存的 esi
-    constexpr std::uintptr_t kCodeBegin = 0x401000;
-    constexpr std::uintptr_t kCodeEnd = 0x5F7000;
+    static const std::uintptr_t kCodeBegin = ide_version::Moved(0x401000);
+    static const std::uintptr_t kCodeEnd = ide_version::Moved(0x5F7000);
 
     access::g_from_main_loop = false;
     void* const* const end = static_cast<void* const*>(reinterpret_cast<const NT_TIB*>(NtCurrentTeb())->StackBase);
@@ -523,7 +523,7 @@ bool HasPassword() {
 }
 
 bool SaveEncrypted(const std::string& path) {
-    void* const errors = reinterpret_cast<void*>(0x6761A0);
+    void* const errors = reinterpret_cast<void*>(ide_version::Moved(0x6761A0));
     constexpr std::size_t kErrorCount = 0x08;
     bool saved = false;
     Export("备份工程", true, [&] {

@@ -25,6 +25,16 @@ std::optional<std::wstring> ParseProjectPath(const std::wstring& title,
     }
     start += kSeparator.size();
 
+    // 去掉页面标题和工程类型，前面不是“]”就是没有编译条件的老版本。
+    std::wstring_view body = title;
+    if (body.ends_with(L']')) {
+        body = body.substr(0, body.rfind(L" - ["));
+    }
+    body = body.substr(0, body.rfind(kSeparator));
+    if (body.size() > start && !body.ends_with(L']')) {
+        return std::wstring(body.substr(start));
+    }
+
     // 从最长的候选开始。
     std::vector<std::wstring> candidates;
     size_t end = title.rfind(L"] - ");

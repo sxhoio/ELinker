@@ -307,11 +307,11 @@ constexpr std::size_t kFormName = 0x0C;
 constexpr std::size_t kFormRecords = 0x14;
 // 改组件或窗口的名称，并记入撤销。id 为 0 表示窗口自己，what 为 0 表示名称。
 const auto SetFormName = reinterpret_cast<void(__stdcall*)(void* form, std::uint32_t form_id, std::uint32_t id, const void* name,
-                                                           int what)>(0x510E10);
+                                                           int what)>(ide_version::Moved(0x510E10));
 // 为 1 时，上面的函数会顺带把“_旧名_”开头的子程序也改名，但不改代码里的引用。用户可以在“系统配置”里改这个开关。
 constexpr std::uintptr_t kRenameEventSubs = 0x675550;
 
-constexpr std::size_t kLostNames = 0x2F4;  // 工程里的“失效编号 → 名称”对照表
+const std::size_t kLostNames = ide_version::ProjectField(0x2F4);  // 工程里的“失效编号 → 名称”对照表
 
 template <class Result, class... Arguments>
 Result Virtual(void* object, std::size_t slot, Arguments... arguments) {
@@ -1438,7 +1438,8 @@ void Renamer::Write() const {
             entries::SetObjectName(cell, target.object, target.id, name.get());
         }
     }
-    const void* const place[] = {nullptr, nullptr, nullptr, kProject};  // 只用到最后一项
+    const void* place[24]{};  // 见 SetLostName
+    place[3] = place[23] = kProject;
     for (const Lost& lost : lost_) {
         entries::SetLostName(place, lost.id, pairs_.at(Fold(lost.name)).c_str());
     }

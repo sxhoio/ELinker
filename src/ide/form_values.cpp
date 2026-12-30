@@ -105,7 +105,7 @@ void AddOwnEvents(const LIB_DATA_TYPE_INFO& type, std::vector<ComponentClass::Ev
 
 void AddCommonEvents(std::vector<ComponentClass::Event>& events) {
     for (int i = 0; i < At<int>(kCommonEventCount); ++i) {
-        events.push_back(DescribeEvent(reinterpret_cast<const void*>(kCommonEvents), i));
+        events.push_back(DescribeEvent(reinterpret_cast<const void*>(ide_version::Moved(kCommonEvents)), i));
     }
 }
 

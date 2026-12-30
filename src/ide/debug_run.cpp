@@ -30,7 +30,7 @@ constexpr std::uintptr_t kProcessId = 0x675C24;
 
 // 不放进 entries 的总表：那张表有一处不符，读写和编译就全部停用。
 const void* Address(std::uintptr_t address) {
-    return reinterpret_cast<const void*>(address);
+    return reinterpret_cast<const void*>(ide_version::Moved(address));
 }
 const entries::Entry kEntries[] = {
     {"启动调试运行", Address(0x40A190),
@@ -54,7 +54,7 @@ const entries::Entry kEntries[] = {
 };
 
 // 主窗口处理“运行结束”的消息：输出一句话，把状态清 0。没有参数，只在主线程执行。
-auto real_finish = reinterpret_cast<void(__thiscall*)(void* self)>(0x42FDF0);
+auto real_finish = reinterpret_cast<void(__thiscall*)(void* self)>(ide_version::Moved(0x42FDF0));
 auto real_create_process = CreateProcessA;  // 调试线程用它启动程序
 auto real_wait_for_debug_event = WaitForDebugEvent;  // 调试线程用它等程序的调试事件
 
@@ -78,7 +78,7 @@ std::atomic<bool> g_watching = false;
 DWORD g_main_thread = 0;
 
 int StateValue() {
-    return *reinterpret_cast<const volatile int*>(kState);
+    return *reinterpret_cast<const volatile int*>(ide_version::Moved(kState));
 }
 
 // ---------------------------------------------------------------- 钩子
@@ -145,7 +145,7 @@ BOOL WINAPI OnCreateProcess(LPCSTR program, LPSTR command, LPSECURITY_ATTRIBUTES
                             LPPROCESS_INFORMATION information) {
     const BOOL created =
         real_create_process(program, command, process, thread, inherit, flags, environment, directory, startup, information);
-    if (information != reinterpret_cast<LPPROCESS_INFORMATION>(kProcess)) {
+    if (information != reinterpret_cast<LPPROCESS_INFORMATION>(ide_version::Moved(kProcess))) {
         return created;
     }
     const DWORD error = GetLastError();
@@ -210,7 +210,7 @@ void CheckEntries() {
     }
     for (const entries::Entry& entry : kEntries) {
         bool same = false;
-        guard::Run([&] { same = entries::Compare(entry) == std::string_view::npos; });
+        guard::Run([&] { same = entries::Compare(entries::ForThisIde(entry)) == std::string_view::npos; });
         if (!same) {
             char message[200];
             std::snprintf(message, sizeof(message),
@@ -371,7 +371,7 @@ Run LastRun() {
 }
 
 DWORD ProcessId() {
-    return *reinterpret_cast<const volatile DWORD*>(kProcessId);
+    return *reinterpret_cast<const volatile DWORD*>(ide_version::Moved(kProcessId));
 }
 
 }  // namespace debug_run
