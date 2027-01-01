@@ -37,7 +37,8 @@ const Entry kCheckingCode[] = {
 
 const Entry kEntries[] = {
     // 一、可以被挂钩。查询、界面、内存和字符串：IDE 自己也从这里进去，经过别人的钩子和用户自己操作时一样。
-    // AutoLinker 会挂存成文件、清空错误列表，都转调原函数；输出一行、跳到代码行我们只在编译期间挂，编译完就取消。
+    // AutoLinker 会挂存成文件、清空错误列表，都转调原函数；InlineAssembler 等会挂屏蔽语句、检查语句文字，
+    // 写后核对会兜底，检查语句文字我们只在编译期间挂、编译完就取消；输出一行、跳到代码行也只在编译期间挂。
     {"构造缓冲区", Address(InitBuffer), "8B C1 33 C9 C7 00 ?? ?? ?? ?? C7 40 04", 10},
     {"释放缓冲区", Address(FreeBuffer), "56 8B F1 8B 46 08 50 E8 ?? ?? ?? ?? 33 C0 89 46 08", 6},
     {"追加缓冲区", Address(AppendBuffer), "56 57 8B 7C 24 10 85 FF 7E 3D 8B 71 10 8D 04 3E 50 E8 ?? ?? ?? ?? 85 C0", 6},
@@ -86,6 +87,10 @@ const Entry kEntries[] = {
     {"存成文件", Address(SaveProject),
      "55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC A8 00 00 00 53 56 8B D9", 5},
     {"宿主命令", Address(RunHostCommand), "55 8B EC 8B 81 A4 08 00 00 53 85 C0 74 0A B8 01 00 00 00", 9},
+    {"屏蔽语句", Address(MaskStatements),
+     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 44 57", 7},
+    {"检查语句文字", Address(CheckText),
+     "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 53 56 57 8B 7C 24 30", 6},
     // 二、不可以，下面几组都是。这一组会改工程的内容或撤销记录，别人的钩子多做一步，就可能丢代码，撤销也不能复原。
     {"解析文本", Address(ParseText),
      "8B 44 24 04 C7 05 ?? ?? ?? ?? 01 00 00 00 50 E8 ?? ?? ?? ?? C7 05 ?? ?? ?? ?? 00 00 00 00"},
@@ -98,8 +103,6 @@ const Entry kEntries[] = {
     {"插入空 DLL 命令", Address(InsertDllCommand),
      "51 56 6A 00 6A 00 8D 44 24 0C 6A 00 8B F1 50 6A 00 8B 4E 74 6A 00 6A 00 6A 00 51 8B CE C7 44 24 28 FF "
      "FF FF FF E8 A6 7C FF FF"},
-    {"屏蔽语句", Address(MaskStatements),
-     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 44 57"},
     {"检查语句", Address(CheckStatement),
      "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 83 EC 14 8D 44 24 04 8D 54 24 0C 53 55 56 8B 5C "
      "24 30"},
@@ -118,8 +121,6 @@ const Entry kEntries[] = {
     {"改记录名称", Address(SetRecordName),
      "8B 44 24 04 53 57 6A 00 6A 00 8B F9 50 E8 ?? ?? ?? ?? 8B D8 85 DB 74 36 8B 17 55 56 53 8B CF FF 52 14"},
     {"改对照表里的名称", Address(SetLostNameQuietly), "8B 44 24 08 83 EC 14 85 C0 53 55 56 57 8B F9 0F 84"},
-    {"检查语句文字", Address(CheckText),
-     "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 53 56 57 8B 7C 24 30"},
     {"设置变量类型", Address(SetVarType), "83 EC 14 8B 44 24 24 8B 4C 24 1C 6A 00 6A 00 50 E8 ?? ?? ?? ?? 85 C0 89 44 24 00 0F 84"},
     {"设置返回类型", Address(SetReturnType), "8B 44 24 04 83 EC 18 83 F8 34 74 41 3D AF 02 00 00"},
     {"设置类基类", Address(SetBaseClass),

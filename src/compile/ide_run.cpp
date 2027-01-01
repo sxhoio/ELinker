@@ -76,13 +76,14 @@ auto real_create_process = CreateProcessA;  // tools\link.dll 用它启动链接
 struct Entry {
     std::uintptr_t address;
     const char* code;  // 十六进制，?? 不比较
+    int hook_size = 5;
 };
 constexpr Entry kEntries[] = {
     {0x5BC196, "56 8B F1 8B 4C 24 08 8B 01 83 78 F4 00 7C 0E 89 06"},
     {0x5BC55A, "56 57 8B 7C 24 0C 8B F1 8B 0E 8B 07 3B C8 74 39"},
     {0x5BC5AA, "56 57 8B 7C 24 0C 8B F1 85 FF 75 04 33 C0 EB 07 57 FF 15 ?? ?? ?? ?? 57 50 8B CE E8 63 FF FF FF"},
     {0x5BC421, "56 8B F1 8B 06 8D 48 F4 3B 0D ?? ?? ?? ?? 74 18"},
-    {0x4D0290, "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 53 56 57 8B 7C 24 30"},
+    {0x4D0290, "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 53 56 57 8B 7C 24 30", 6},
     {0x4D0FE0, "51 8B 44 24 08 56 8B F1 33 C9 85 C0 89 4C 24 04 7D 04 33 C0 EB 16 8D 4C 24 04"},
     // 下面两处不调用，只确认 IDE 确实按上面说的方式使用这两个变量。
     {0x43105D, "00 00 8B 55 0C 8B 02 8B 48 F8 85 C9 75 0E 8D 8E 04 04 00 00 51 8B CA E8"},
@@ -99,9 +100,8 @@ void CheckEntries() {
         }
     };
     for (const Entry& entry : kEntries) {
-        constexpr int kJumpSize = 5;
         const std::uintptr_t address = ide_version::Moved(entry.address);
-        require(entries::Compare(entries::ForThisIde({"", reinterpret_cast<const void*>(address), entry.code, kJumpSize})) ==
+        require(entries::Compare(entries::ForThisIde({"", reinterpret_cast<const void*>(address), entry.code, entry.hook_size})) ==
                     std::string_view::npos,
                 address);
     }

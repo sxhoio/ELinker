@@ -348,6 +348,33 @@ void TestOriginalCode(const void* plugin) {
     }
 }
 
+// InlineAssembler 等插件会挂屏蔽语句和检查语句文字，核对表允许它们带或不带填充字节。
+void TestPluginHooks(const void* plugin) {
+    constexpr std::uintptr_t kMaskStatements = 0x511B50;
+    constexpr std::uintptr_t kCheckText = 0x4D0290;
+    for (const std::initializer_list<int> mask_fill : {std::initializer_list<int>{}, {0x90, 0x90}, {0xCC, 0xCC}}) {
+        for (const std::initializer_list<int> check_fill : {std::initializer_list<int>{}, {0x90}, {0xCC}}) {
+            FakeIde ide;
+            Hook(ide.At(kMaskStatements), plugin, mask_fill);
+            Hook(ide.At(kCheckText), plugin, check_fill);
+            const CheckResult result = ide.Check();
+            CHECK(result.problem.empty());
+            CHECK(Has(result.hooked, "屏蔽语句（KERNEL32.DLL）") && Has(result.hooked, "检查语句文字（KERNEL32.DLL）"));
+        }
+    }
+    // 填充超出被截断的指令边界时仍然报错
+    {
+        FakeIde ide;
+        Hook(ide.At(kMaskStatements), plugin, {0x90, 0x90, 0x90});
+        CHECK(Has(ide.Check().problem, "屏蔽语句"));
+    }
+    {
+        FakeIde ide;
+        Hook(ide.At(kCheckText), plugin, {0x90, 0x90});
+        CHECK(Has(ide.Check().problem, "检查语句文字"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -449,5 +476,6 @@ int main() {
     TestPatched(plugin);
     TestOriginalCode(plugin);
     TestCheckingCode(plugin);
+    TestPluginHooks(plugin);
     return Failures();
 }
